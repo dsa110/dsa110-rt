@@ -68,7 +68,8 @@ ANTS = [1, 2, 3, 4, 5, 102, 104, 106]
 def _svc(tmp_path: Path, store: FakeStore) -> S.ElevationCalService:
     cfg = S.ServiceConfig(base_dir=str(tmp_path), corr_dir=str(tmp_path / "corr"),
                           est_step_s=0.05, dwell_s=0.0, step_timeout_s=2, first_move_timeout_s=2,
-                          return_timeout_s=2, readback_timeout_s=3, bp_minutes=0.01)
+                          return_timeout_s=2, readback_timeout_s=3, bp_minutes=0.01,
+                          repoint_spacing_s=0.0)
     svc = S.ElevationCalService(store, cfg)
     svc.correlator_antennas = lambda: list(ANTS)
     return svc
@@ -122,6 +123,10 @@ def test_combine_run_mutes_skips_slews_applies_and_alternates(tmp_path, monkeypa
     slew_moves = [v["val"] for k, v in st.puts if k == f"/cmd/ant/{plan.moving[0]}"]
     assert slew_moves[:3] == plan.positions and slew_moves[3] == 69.04
     assert all(st.kv[f"/cal/ant/{a}"]["cal_table"][3] == 0.1 for a in ANTS)
+    # after the offsets are written every dish is re-pointed twice (stragglers)
+    ref_moves = [v["val"] for k, v in st.puts if k == f"/cmd/ant/{first_refs[0]}"]
+    assert ref_moves == [69.04, 69.04]
+    assert slew_moves[4:] == [69.04, 69.04]
     assert svc.run == {} and svc.state["current"] is None
     assert svc.state["next_ref_pair"] != S.REF_PAIRS.index(first_refs)
     assert svc.state["next_direction"] != first_dir

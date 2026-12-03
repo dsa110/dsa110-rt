@@ -114,6 +114,11 @@ class ServiceConfig:
     data_timeout_min: float = 75.0
     workers: int = 8
     readback_timeout_s: float = 120.0
+    #: after new offsets are written, the re-point is sent this many times,
+    #: ``repoint_spacing_s`` apart, to catch dishes that miss a move
+    #: (2026-12-03: ant 48 halted 0.5 deg short after the first run)
+    repoint_repeats: int = 2
+    repoint_spacing_s: float = 10.0
     stale_telemetry_s: float = 30.0
 
 
@@ -399,9 +404,18 @@ class ElevationCalService:
         return {"written": len(tables), "confirmed": len(tables) - len(pending),
                 "unconfirmed": sorted(pending)}
 
-    def repoint(self, plan: Plan, ants: Sequence[int]) -> float:
-        self.move(ants, plan.observing_el, plan.dry_run)
+    def repoint(self, plan: Plan, ants: Sequence[int], repeats: int = 1) -> float:
+        """Command ``ants`` to the observing elevation ``repeats`` times
+        (``repoint_spacing_s`` apart), then wait for them to settle."""
+        for k in range(max(1, int(repeats))):
+            if k:
+                time.sleep(0.0 if plan.dry_run else self.cfg.repoint_spacing_s)
+            self.move(ants, plan.observing_el, plan.dry_run)
         return self.wait_acquired(ants, plan.observing_el, self.cfg.return_timeout_s, plan.dry_run)
+
+    def repoint_applied(self, plan: Plan, ants: Sequence[int]) -> float:
+        """Re-point after new offsets were written (twice by default)."""
+        return self.repoint(plan, ants, repeats=self.cfg.repoint_repeats)
 
     # --------------------------------------------------------------- a run
     def _execute(self, plan: Plan) -> None:
@@ -429,7 +443,7 @@ class ElevationCalService:
                 rb = self.write_tables(zero, dry)
                 zeroed = True
                 self.run["reset_readback"] = rb
-                frac = self.repoint(plan, all_ants)
+                frac = self.repoint_applied(plan, all_ants)
                 self._set(message=f"reset: {rb['confirmed']}/{rb['written']} confirmed, "
                                   f"{frac:.0%} re-pointed")
                 collim_used = {a: 0.0 for a in before}
@@ -500,8 +514,9 @@ class ElevationCalService:
                 self._set("applying", f"writing {len(new_tables)} tables")
                 rb = self.write_tables(new_tables, dry)
                 self.run["apply_readback"] = rb
-                self._set("repointing", f"{rb['confirmed']}/{rb['written']} confirmed; re-pointing every dish")
-                frac = self.repoint(plan, all_ants)
+                self._set("repointing", f"{rb['confirmed']}/{rb['written']} confirmed; re-pointing every dish "
+                                        f"(x{c.repoint_repeats}, {c.repoint_spacing_s:.0f} s apart)")
+                frac = self.repoint_applied(plan, all_ants)
                 self.run["applied"] = True
                 final = "done"
                 msg = (f"applied: {summ['n_measured_ok']} measured, median δ {summ['delta_median']:+.3f}°, "
@@ -512,7 +527,7 @@ class ElevationCalService:
                 msg = ("DRY RUN: nothing applied" if dry else f"HELD for review: {summ['hold_reason']}")
                 if zeroed and not dry:
                     rb = self.write_tables({a: t for a, t in before.items()}, dry)
-                    self.repoint(plan, all_ants)
+                    self.repoint_applied(plan, all_ants)
                     msg += f"; reset undone ({rb['confirmed']}/{rb['written']})"
                     zeroed = False
             self.state["last"] = {"run_id": plan.run_id, "state": final, "message": msg,
@@ -566,7 +581,7 @@ class ElevationCalService:
                 notes.append("dishes returned to the observing elevation")
             if zeroed and before_tables:
                 rb = self.write_tables(before_tables, dry)
-                self.repoint(plan, sorted(before_tables))
+                self.repoint_applied(plan, sorted(before_tables))
                 notes.append(f"reset undone ({rb['confirmed']}/{rb['written']})")
             if self.status.get("state") in ("scheduled", "bandpass") and not zeroed and \
                     plan.mode != "reset" and not dry:
@@ -639,7 +654,7 @@ class ElevationCalService:
             run = json.loads((rdir / "run.json").read_text())
             plan = Plan(**run["plan_full"])
             rb = self.write_tables(tables, False)
-            frac = self.repoint(plan, sorted(set(plan.moving) | set(plan.refs)))
+            frac = self.repoint_applied(plan, sorted(set(plan.moving) | set(plan.refs)))
             with open(rdir / f"{what}.json", "w") as fh:
                 json.dump({"readback": rb, "repointed_frac": frac, "time": time.time(),
                            "actor": cmd.get("actor")}, fh)
