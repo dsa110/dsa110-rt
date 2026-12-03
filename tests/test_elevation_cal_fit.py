@@ -124,3 +124,13 @@ def test_transit_elevation_is_of_date():
     # 0521+166 on 2026-09-02: J2000 gives 69.406, of date 69.434 (precession)
     t = G.next_transit(80.29119175416665, 16.639458672222222, 61285.5)
     assert G.transit_elevation(80.29119175416665, 16.639458672222222, t) == pytest.approx(69.434, abs=0.003)
+
+
+def test_calibrator_codes_allow_p_or_s_in_compact_configs():
+    from dsart.elevation_cal.calibrators import suitable
+    assert suitable({"flux_jy": 10.0, "code": "XXSS"})          # 2253+161
+    assert suitable({"flux_jy": 8.47, "code": "XSPP"})          # 0521+166
+    assert suitable({"flux_jy": 7.81, "code": "PPPP"})
+    assert not suitable({"flux_jy": 9.0, "code": "PPPW"})
+    assert not suitable({"flux_jy": 9.0, "code": "PPXP"})
+    assert not suitable({"flux_jy": 4.0, "code": "SPPP"})       # too faint

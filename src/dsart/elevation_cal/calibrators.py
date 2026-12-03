@@ -1,8 +1,12 @@
 """Which calibrator to use: the next transit of a source the SEFD page
 uses at the current pointing dec (``sefd_sources.resolve_sources_for_dec``
 - the calibration service's own selection, flux > 2 Jy) that is also
-bright (``min_flux_jy``) and a good bandpass calibrator at L band: VLA
-20 cm code "P" in the compact configurations (C and D letters).
+bright (``min_flux_jy``) and a usable calibrator at L band: VLA 20 cm
+code "P" or "S" in the compact configurations (C and D letters). "S"
+(slightly resolved) is fine here: each baseline is normalised to its own
+pre-slew level and the slew changes only the pointing, so resolution
+scales a baseline's amplitude by a constant and does not move the beam
+peak (2026-12-03: admits 2253+161, 10 Jy, XXSS).
 """
 
 from __future__ import annotations
@@ -39,10 +43,13 @@ def sources_for_dec(pt_dec_deg: float) -> Dict[str, Dict[str, object]]:
     return sefd_sources.resolve_sources_for_dec(pt_dec_deg)
 
 
+GOOD_CODES = ("P", "S")
+
+
 def suitable(info: Dict[str, object], min_flux_jy: float = MIN_FLUX_JY) -> bool:
     code = str(info.get("code") or "")
     return float(info.get("flux_jy", 0.0)) >= min_flux_jy and len(code) >= 4 \
-        and code[2] == "P" and code[3] == "P"
+        and code[2] in GOOD_CODES and code[3] in GOOD_CODES
 
 
 def upcoming(pt_dec_deg: float, after_mjd: float, *, min_flux_jy: float = MIN_FLUX_JY,
