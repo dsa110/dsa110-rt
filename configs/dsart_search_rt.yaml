@@ -1010,6 +1010,10 @@ coinc:
   # sidereal vetoes, so the storm guard is a last-resort backstop and
   # can afford the headroom.
   cluster_rate_max: 400
+  # 2026-12-03: sidereal (l,m) registry veto OFF (operator decision: not needed). C2 neither learns
+  # new positions nor suppresses dumps; the registry code, /cmd/c2/sidereal_vetos_clear and
+  # /mon/c2/sidereal_vetos remain (default in code is true - set true here to re-enable).
+  sidereal_veto_enabled: false
   # 2026-06-15 broadband-RFI ("DM comb") veto. An impulsive terrestrial signal deposits power at every
   # dispersion delay -> many trial DMs fire at the SAME (l,m)+time; the time-only clusterer splits the
   # non-adjacent firing trials into several co-located clusters, so the per-cluster dm_iqr cap never sees

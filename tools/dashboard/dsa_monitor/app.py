@@ -310,7 +310,10 @@ def _publish_sky_sefd(key: str, payload: dict) -> None:
 
 
 sky_mon = SkyMonitor(
-    veto_provider=_active_sidereal_vetos,
+    # 2026-12-03: sidereal vetos are off (coinc.sidereal_veto_enabled:
+    # false) and no longer overlaid; _active_sidereal_vetos / /sky/vetos
+    # stay for if they are ever turned back on.
+    veto_provider=None,
     armed_mjd_provider=_capture_armed_mjd,
     sefd_publisher=_publish_sky_sefd,
 )
