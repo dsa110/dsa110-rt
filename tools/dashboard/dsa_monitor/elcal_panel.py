@@ -78,7 +78,7 @@ def status(store) -> Dict[str, Any]:
         cand_err = ""
     except Exception as exc:                                       # noqa: BLE001
         cands, cand_err = [], repr(exc)
-    age = time.time() - float(mon.get("updated_unix", 0) or 0)
+    age = time.time() - float(mon.get("heartbeat_unix", mon.get("updated_unix", 0)) or 0)
     return {"mon": mon, "service_alive": age < 60, "mon_age_s": round(age),
             "pointing_dec": pt_dec, "candidates": cands, "candidates_error": cand_err,
             "history": history()}

@@ -200,6 +200,7 @@ class ElevationCalService:
         doc["next"] = {"refs": REF_PAIRS[int(self.state.get("next_ref_pair", 0)) % 2],
                        "direction": self.state.get("next_direction", "up")}
         doc["last"] = self.state.get("last")
+        doc["heartbeat_unix"] = time.time()
         try:
             self.store.put_dict(MON_KEY, doc)
         except Exception:                                          # noqa: BLE001
