@@ -213,3 +213,17 @@ def test_plan_centres_the_slew_on_transit(tmp_path, monkeypatch):
     assert p.t_bp1_mjd < p.t_first_step_mjd and p.t_bp0_mjd < p.t_bp1_mjd
     assert p.observing_el == pytest.approx(69.04)
     assert p.refs == [1, 102]                      # first run measures 104
+
+
+def test_nan_statistics_still_publish(tmp_path):
+    # a dry run (stationary dishes) has NaN statistics; strict-JSON etcd
+    # rejected them and /mon/elcal froze at "analysing" (2026-12-03)
+    class Strict(FakeStore):
+        def put_dict(self, key, val):
+            json.dumps(val, allow_nan=False)
+            super().put_dict(key, val)
+    st = Strict(ANTS)
+    svc = _svc(tmp_path, st)
+    svc.state["last"] = {"delta_median": float("nan"), "n": np.int64(3), "x": [np.float32("inf")]}
+    svc.publish()
+    assert st.kv[S.MON_KEY]["last"] == {"delta_median": None, "n": 3, "x": [None]}

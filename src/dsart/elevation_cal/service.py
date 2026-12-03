@@ -65,6 +65,22 @@ ACTIVE = ("scheduled", "resetting", "bandpass", "slewing", "returning",
           "waiting_data", "analysing", "applying", "repointing")
 
 
+def _clean(x):
+    """JSON-safe copy: NaN/inf -> None, numpy scalars -> Python (etcd's
+    put_dict is strict JSON; a NaN statistic once froze /mon/elcal)."""
+    if isinstance(x, dict):
+        return {str(k): _clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_clean(v) for v in x]
+    if isinstance(x, (float, np.floating)):
+        return float(x) if np.isfinite(x) else None
+    if isinstance(x, np.integer):
+        return int(x)
+    if isinstance(x, np.bool_):
+        return bool(x)
+    return x
+
+
 def _now_mjd() -> float:
     return time.time() / 86400.0 + 40587.0
 
@@ -164,7 +180,7 @@ class ElevationCalService:
     def _save_state(self) -> None:
         p = self.base / "state.json"
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, indent=1, default=str))
+        tmp.write_text(json.dumps(_clean(self.state), indent=1, default=str))
         os.replace(tmp, p)
 
     def _set(self, state: Optional[str] = None, message: Optional[str] = None, **kw) -> None:
@@ -188,7 +204,7 @@ class ElevationCalService:
         d = Path(self.run["dir"])
         d.mkdir(parents=True, exist_ok=True)
         tmp = d / "run.json.tmp"
-        tmp.write_text(json.dumps(self.run, indent=1, default=str))
+        tmp.write_text(json.dumps(_clean(self.run), indent=1, default=str))
         os.replace(tmp, d / "run.json")
         self.state["current"] = {"run_id": self.run["run_id"], "dir": self.run["dir"],
                                  "phase": self.status.get("state")}
@@ -202,7 +218,7 @@ class ElevationCalService:
         doc["last"] = self.state.get("last")
         doc["heartbeat_unix"] = time.time()
         try:
-            self.store.put_dict(MON_KEY, doc)
+            self.store.put_dict(MON_KEY, _clean(doc))
         except Exception:                                          # noqa: BLE001
             LOG.warning("could not publish %s", MON_KEY, exc_info=True)
 
@@ -575,7 +591,7 @@ class ElevationCalService:
                "applied": self.run.get("applied", False), "dir": self.run["dir"],
                "finished_unix": time.time()}
         with open(self.base / "history.jsonl", "a") as fh:
-            fh.write(json.dumps(rec, default=str) + "\n")
+            fh.write(json.dumps(_clean(rec), default=str) + "\n")
         self.state["current"] = None
         self._save_state()
         self.run = {}
