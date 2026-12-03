@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}Elevation cal {{ v.run_id }} – DSA Monitor{% endblock %}
+
+{% block head_extra %}
+<style>
+    .elc-head { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: baseline; }
+    .elc-state { font-weight: 700; padding: 2px 8px; border-radius: 10px; font-size: 12px; }
+    .elc-state.done { background: #d4f5dd; color: #1e7b34; }
+    .elc-state.held { background: #fff1c2; color: #8a6100; }
+    .elc-state.failed, .elc-state.aborted { background: #fde0dc; color: #a52714; }
+    .elc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin: 10px 0; }
+    .elc-stat { background: #f6f7fb; border-radius: 6px; padding: 8px 10px; }
+    .elc-stat .k { font-size: 11px; color: #636e72; text-transform: uppercase; letter-spacing: 0.04em; }
+    .elc-stat .v { font-size: 18px; font-weight: 700; }
+    .elc-fig { width: 100%; height: auto; border: 1px solid #e3e5ea; border-radius: 6px; margin: 8px 0; }
+    .elc-small { font-size: 12px; color: #636e72; }
+    .elc-scroll { max-height: 420px; overflow: auto; }
+    table.metric td.bad { color: #a52714; }
+</style>
+{% endblock %}
+
+{% block content %}
+{% set s = (v.summary or {}).get('summary', {}) %}
+{% set run = v.run or {} %}
+{% set plan = run.get('plan', {}) %}
+<div class="card">
+    <div class="elc-head">
+        <h2 style="margin:0;">Elevation calibration — {{ plan.get('source', '?') }}</h2>
+        {% set st = (run.get('phases') or [['?']])[-1][0] %}
+        <span class="elc-state {{ st }}">{{ st }}</span>
+        <span class="elc-small">{{ v.run_id }}</span>
+        <a class="elc-small" href="/control#panel-elcal">← Control tab</a>
+    </div>
+    <p class="elc-small" style="margin:6px 0 0;">
+        transit {{ plan.get('transit_utc') }} UTC at {{ plan.get('source_el') }}° ·
+        references {{ plan.get('refs') }} · slew {{ plan.get('direction') }} ({{ plan.get('n_steps') }} steps) ·
+        mode <b>{{ plan.get('mode') }}</b>{% if plan.get('dry_run') %} · <b>DRY RUN</b>{% endif %} ·
+        observing elevation {{ plan.get('observing_el') }}°
+    </p>
+    {% if run.get('log') %}<p style="margin:6px 0 0;">{{ run.get('log')[-1][1] }}</p>{% endif %}
+
+    {% if s %}
+    <div class="elc-grid">
+        <div class="elc-stat"><div class="k">applied</div>
+            <div class="v">{{ 'yes' if run.get('applied') else ('held: ' ~ s.get('hold_reason') if not s.get('apply') else 'no') }}</div></div>
+        <div class="elc-stat"><div class="k">dishes measured</div>
+            <div class="v">{{ s.get('n_measured_ok') }} / {{ s.get('n_non_reference') }}</div></div>
+        <div class="elc-stat"><div class="k">median offset δ</div>
+            <div class="v">{{ '%+.3f' % s.get('delta_median') if s.get('delta_median') is not none else '–' }}°</div></div>
+        <div class="elc-stat"><div class="k">spread (robust σ)</div>
+            <div class="v">{{ '%.3f' % s.get('delta_mad_std') if s.get('delta_mad_std') is not none else '–' }}°</div></div>
+        <div class="elc-stat"><div class="k">range</div>
+            <div class="v">{{ '%+.2f' % s.get('delta_min') if s.get('delta_min') is not none else '–' }} … {{ '%+.2f' % s.get('delta_max') if s.get('delta_max') is not none else '–' }}°</div></div>
+        <div class="elc-stat"><div class="k">tables changed</div>
+            <div class="v">{{ s.get('n_tables_changed') }}</div></div>
+    </div>
+    <p class="elc-small">
+        <b>Failed / not measured</b> (filled from physical neighbours within 60 m, else kept):
+        {% for a, why in (s.get('failed') or {}).items() %}{{ a }} ({{ why }}){% if not loop.last %}, {% endif %}{% else %}none{% endfor %}.
+        <b>Single polarisation:</b> {{ s.get('single_pol') or 'none' }}.
+        <b>Unusual vs neighbours (review):</b> {{ (s.get('unusual_vs_neighbours') or {}).keys() | list or 'none' }}.
+        <b>Flagged:</b> {{ '%.1f' % (100 * (s.get('flag_frac') or 0)) }}% of the data;
+        bands judged contaminated: {% for b, fr in (s.get('band_contaminated_frac') or {}).items() %}{{ b }} {{ '%.0f' % (100*fr) }}%{% if not loop.last %}, {% endif %}{% endfor %}.
+    </p>
+    {% endif %}
+</div>
+
+{% for img in v.images %}
+<div class="card"><img class="elc-fig" src="/elcal/{{ v.run_id }}/{{ img }}" alt="{{ img }}"></div>
+{% endfor %}
+
+{% if v.summary %}
+<div class="card">
+    <h3 style="margin-top:0;">Per antenna <a class="elc-small" href="/elcal/{{ v.run_id }}/offsets.csv">offsets.csv</a></h3>
+    <div class="elc-scroll">
+    <table class="metric">
+        <tr><th>ant</th><th>δ (deg)</th><th>±</th><th>collim before</th><th>after</th><th>how</th><th>why</th><th>bands</th></tr>
+        {% for r in v.summary.get('antennas', []) %}
+        <tr>
+            <td>{{ r.ant }}</td>
+            <td class="value">{{ '%+.3f' % r.delta if r.delta is not none else '–' }}</td>
+            <td>{{ '%.3f' % r.delta_err if r.delta_err is not none else '' }}</td>
+            <td>{{ '%+.2f' % r.collim_before if r.collim_before is not none else '–' }}</td>
+            <td class="value">{{ '%+.2f' % r.new }}</td>
+            <td class="{{ 'bad' if r.source != 'measured' else '' }}">{{ r.source }}{% if r.neighbours %} ({{ r.neighbours | join(',') }}){% endif %}</td>
+            <td>{{ r.reason }}</td>
+            <td class="elc-small">{{ r.bands_used }}</td>
+        </tr>
+        {% endfor %}
+    </table>
+    </div>
+</div>
+{% endif %}
+
+{% if run.get('log') %}
+<div class="card"><h3 style="margin-top:0;">Run log</h3>
+<pre class="elc-small" style="white-space:pre-wrap;">{% for t, m in run.get('log') %}{{ m }}
+{% endfor %}</pre></div>
+{% endif %}
+{% endblock %}

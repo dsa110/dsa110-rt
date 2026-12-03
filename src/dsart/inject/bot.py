@@ -665,6 +665,14 @@ class InjectBot:
         always returned so the caller can report what it skipped.
         """
         now = self._time()
+        # C2 is muted (elevation calibration slewing the dishes): an
+        # injection now would be scored as a miss.
+        mute = self._get_dict("/cmd/c2/mute") or {}
+        try:
+            if float(mute.get("until_unix", 0.0)) > now:
+                return False, f"c2_muted: {mute.get('reason') or 'muted'}", ()
+        except (TypeError, ValueError):
+            pass
         live: List[int] = []
         stale: List[int] = []
         for cg in ALL_CHGROUPS:

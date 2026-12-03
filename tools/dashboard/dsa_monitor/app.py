@@ -3899,6 +3899,76 @@ def control_antenna():
                     "scope": scope, "keys": keys})
 
 
+@app.route("/control/elcal", methods=["GET", "POST"])
+def control_elcal():
+    """Elevation calibration (``dsart_elcal`` service on h23).
+
+    GET: ``/mon/elcal`` + upcoming suitable calibrators + run history.
+    POST ``action``: ``schedule`` (``mode`` combine|reset, optional
+    ``source``, ``dry_run``), ``cancel``, ``apply_held`` / ``restore``
+    (``run_id``). Confirm words: schedule ``elcal`` (reset mode ``reset``),
+    cancel ``cancel``, apply_held ``apply``, restore ``restore``.
+    """
+    import elcal_panel                                           # local
+
+    if request.method == "GET":
+        try:
+            return jsonify({"ok": True, **elcal_panel.status(control_store)})
+        except Exception as exc:                                  # noqa: BLE001
+            LOG.exception("elcal status failed")
+            return jsonify({"ok": False, "error": str(exc)}), 500
+    f = request.form if request.form else (request.get_json(silent=True) or {})
+    action = (f.get("action") or "").strip()
+    mode = (f.get("mode") or "combine").strip()
+    need = elcal_panel.CONFIRM.get("schedule_reset" if (action == "schedule" and mode == "reset")
+                                   else action)
+    if need is None:
+        return jsonify({"ok": False, "error": f"unknown action {action!r}"}), 400
+    if (f.get("confirm") or "").strip().lower() != need:
+        return jsonify({"ok": False, "error": f"type the word '{need}' to confirm"}), 400
+    actor = f.get("user") or request.remote_addr or "anon"
+    try:
+        cmd = elcal_panel.command(control_store, action, actor=actor, mode=mode,
+                                  source=(f.get("source") or "").strip(),
+                                  dry_run=(f.get("dry_run") or "").lower() in ("1", "true", "on", "yes"),
+                                  run_id=(f.get("run_id") or "").strip())
+        ok, note = True, cmd["id"]
+    except Exception as exc:                                       # noqa: BLE001
+        cmd, ok, note = None, False, str(exc)
+    try:
+        audit_log(control_store, namespace="elcal", cn_target="h23", cmd=action,
+                  val={"mode": mode, "source": f.get("source"), "run_id": f.get("run_id"),
+                       "dry_run": f.get("dry_run")}, ok=ok, note=note, user=actor)
+    except Exception:                                              # noqa: BLE001
+        LOG.warning("audit_log failed for elcal", exc_info=True)
+    if not ok:
+        return jsonify({"ok": False, "error": note}), 400
+    return jsonify({"ok": True, "cmd": cmd})
+
+
+@app.route("/elcal/<run_id>")
+def elcal_run(run_id: str):
+    """One elevation-calibration run: summary + diagnostic figures."""
+    import elcal_panel                                           # local
+    try:
+        view = elcal_panel.run_view(run_id)
+    except FileNotFoundError:
+        return f"no elevation-calibration run {run_id}", 404
+    return render_template("elcal_run.html", active_tab="control", v=view)
+
+
+@app.route("/elcal/<run_id>/<name>")
+def elcal_file(run_id: str, name: str):
+    import elcal_panel                                           # local
+    if name not in elcal_panel.FILES or "/" in run_id or run_id.startswith("."):
+        return "not found", 404
+    p = elcal_panel.BASE / "runs" / run_id / name
+    if not p.is_file():
+        return "not found", 404
+    from flask import send_file
+    return send_file(str(p), mimetype=elcal_panel.FILES[name])
+
+
 @app.route("/control/snap", methods=["POST"])
 def control_snap():
     """Send one of the five permitted SNAP verbs.

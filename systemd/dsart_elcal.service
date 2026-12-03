@@ -1,0 +1,29 @@
+[Unit]
+Description=DSA-110 dsart elevation calibration orchestrator (h23)
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/src/dsart/elevation_cal/service.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/vikram/dev/dsa110-rt
+# py310t3: h5py + scipy (the production dsart_h23 env has neither)
+ExecStart=/home/ubuntu/anaconda3/envs/py310t3/bin/python -u -m dsart.elevation_cal.service serve
+Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/src
+Environment=PATH=/home/ubuntu/anaconda3/envs/py310t3/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=OMP_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Environment=MKL_INTERFACE_LAYER=GNU,LP64
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsart_elcal
+
+[Install]
+WantedBy=default.target

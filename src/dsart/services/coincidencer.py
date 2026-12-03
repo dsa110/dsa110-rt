@@ -152,11 +152,65 @@ DUMPS_ENABLED_KEY: str = "/cmd/c2/dumps_enabled"
 #: explicitly writes ``{"enabled": true}`` here from the dashboard.
 VOLTAGES_ENABLED_KEY: str = "/cmd/c2/voltages_enabled"
 
+#: Temporary search mute (elevation calibration slews the dishes): while
+#: ``{"until_unix": t, "reason": str, "actor": str}`` has ``t`` in the
+#: future, C2 fires NOTHING (no dump, no log_only record, no plot, no
+#: event dir). Self-expiring, so a crashed writer cannot leave the search
+#: deaf; any etcd error reads as not muted (fail-OPEN).
+MUTE_KEY: str = "/cmd/c2/mute"
+
 #: Default cache TTL: 200 ms. Bigger than a single batch's eval time
 #: (microseconds) so back-to-back classifications share the same etcd
 #: read, but small enough that an operator flip is honoured within
 #: ~one ``_housekeep_loop`` tick (~1 Hz).
 DEFAULT_DUMPS_CACHE_TTL_S: float = 0.2
+
+
+class MuteGate:
+    """Polled, cached reader of :data:`MUTE_KEY`; fail-OPEN (never mutes on
+    an etcd problem) and self-expiring via ``until_unix``."""
+
+    def __init__(self, store: Optional[Any], *, key: str = MUTE_KEY,
+                 cache_ttl_s: float = 1.0,
+                 now: Optional[Callable[[], float]] = None,
+                 wall: Optional[Callable[[], float]] = None) -> None:
+        self._store = store
+        self._key = str(key)
+        self._ttl = float(cache_ttl_s)
+        self._now = now if now is not None else time.monotonic
+        self._wall = wall if wall is not None else time.time
+        self._cached: Optional[dict] = None
+        self._cached_at: float = -math.inf
+        self.fail_count = 0
+
+    def _doc(self) -> Optional[dict]:
+        now = self._now()
+        if (now - self._cached_at) < self._ttl:
+            return self._cached
+        self._cached_at = now
+        if self._store is None:
+            self._cached = None
+            return None
+        try:
+            doc = self._store.get_dict(self._key)
+            self._cached = doc if isinstance(doc, dict) else None
+        except Exception:  # noqa: BLE001
+            self.fail_count += 1
+            self._cached = None
+        return self._cached
+
+    def muted(self) -> Tuple[bool, str]:
+        """``(muted, reason)``; muted only while ``until_unix`` is in the future."""
+        doc = self._doc()
+        if not doc:
+            return False, ""
+        try:
+            until = float(doc.get("until_unix", 0.0))
+        except (TypeError, ValueError):
+            return False, ""
+        if self._wall() >= until:
+            return False, ""
+        return True, str(doc.get("reason") or "muted")
 
 
 class DumpsGate:
@@ -1079,6 +1133,9 @@ class CoincidencerService:
             else DumpsGate(self._mon_store)
         )
 
+        # Temporary search mute (elevation calibration); fail-OPEN.
+        self._mute_gate = MuteGate(self._mon_store)
+
         # Voltage-dump kill-switch — fail-CLOSED (default disabled).
         self._voltages_gate: DumpsGate = (
             voltages_gate if voltages_gate is not None
@@ -1214,6 +1271,7 @@ class CoincidencerService:
             # RFI bandpass warmup leaks RFI -> false candidates that
             # reach C2 unflagged). See CoincidencerConfig.startup_grace_s.
             "triggers_startup_grace": 0,
+            "triggers_muted": 0,
             "triggers_log_only": 0,
             "broadcast_send_ok": 0,
             "broadcast_send_fail": 0,
@@ -1929,6 +1987,24 @@ class CoincidencerService:
         """
         action = trigger_class.action
         now_utc = datetime.now(timezone.utc)
+
+        # Search mute (elevation calibration slewing the dishes): fire
+        # nothing, roll the holdoff back so the first trigger afterwards
+        # fires immediately.
+        muted, mute_reason = self._mute_gate.muted()
+        if muted:
+            self._counters["triggers_muted"] += 1
+            if prev_holdoff is not None:
+                self._criteria.restore_last_fired_at(
+                    trigger_class.holdoff_key, prev_holdoff,
+                )
+            _LOG.info(
+                "WOULD-FIRE class=%s action=%s n=%d snr_max=%.2f "
+                "dm_med=%.2f suppressed=muted (%s)",
+                trigger_class.name, action, stats.n_events,
+                stats.snr_max, stats.dm_median, mute_reason,
+            )
+            return
 
         # M7.4 Phase 8c: startup grace window. During the corr-side RFI
         # bandpass warmup (~150 s) un-excised RFI leaks into the cubes and
@@ -2877,6 +2953,8 @@ class CoincidencerService:
                     "gal_dm_polls_ok": self._gal_dm_polls_ok,
                     "gal_dm_polls_fail": self._gal_dm_polls_fail,
                     "dumps_enabled": bool(self._dumps_gate.enabled()),
+                    "muted": bool(self._mute_gate.muted()[0]),
+                    "mute_reason": self._mute_gate.muted()[1],
                     "dumps_gate_reads": int(self._dumps_gate.read_count),
                     "dumps_gate_fails": int(self._dumps_gate.fail_count),
                     "voltages_enabled": bool(self._voltages_gate.enabled()),

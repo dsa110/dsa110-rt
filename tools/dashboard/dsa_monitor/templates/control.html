@@ -182,6 +182,7 @@
         <li><a href="#panel-slow-rfi">Slow-correlator RFI flagging</a></li>
         <li><a href="#panel-spectral-line">Spectral-line mode (SPL)</a></li>
         <li><a href="#panel-clear-sidereal-vetos">Clear sidereal (l,m) vetos</a></li>
+        <li><a href="#panel-elcal">Elevation calibration (pointing offsets)</a></li>
         <li><a href="#panel-antenna">Antenna control (elevation / noise diode)</a></li>
         <li><a href="#panel-snap">SNAP control (arm / prog / delay / level)</a></li>
     </ul>
@@ -1965,6 +1966,46 @@ async function submitDeleteSnrCal(ev, dryRun) {
 </script>
 
 <!-- BOTTOM: audit log -->
+<!-- ===================== Elevation calibration =============================
+     dsart_elcal (systemd --user on h23) owns the whole run: it mutes C2,
+     skips the automatic calibration of that pass, slews every non-reference
+     dish across the calibrator centred on transit, fits the beam peaks,
+     writes the new /cal/ant collim terms and re-points. This panel only
+     writes /cmd/elcal and reads /mon/elcal. -->
+<div class="panel" style="margin-top: 24px;" id="panel-elcal">
+    <h3>Elevation calibration (dish pointing offsets)</h3>
+    <div id="elc-status" style="margin-bottom:8px;">… loading</div>
+    <div id="elc-last" style="margin-bottom:8px;"></div>
+    <fieldset style="margin-bottom:10px;">
+        <legend>Schedule the next suitable calibrator transit</legend>
+        <div id="elc-next" style="margin-bottom:6px; font-size:90%;"></div>
+        <table class="metric" id="elc-cands" style="margin-bottom:8px;"></table>
+        <label>Mode
+            <select id="elc-mode">
+                <option value="combine" selected>combine (correct the current offsets)</option>
+                <option value="reset">reset (zero all offsets first, then measure)</option>
+            </select>
+        </label>
+        <label style="margin-left:10px;">Source
+            <select id="elc-source"><option value="">next suitable</option></select>
+        </label>
+        <label style="margin-left:10px;"><input type="checkbox" id="elc-dry"> dry run (no dish motion, nothing written)</label>
+        <br>
+        <label>Type <code id="elc-word">elcal</code> to confirm
+            <input type="text" id="elc-confirm" size="8" autocomplete="off">
+        </label>
+        <button type="button" onclick="elcSend('schedule')">Schedule</button>
+        <button type="button" onclick="elcCancel()" style="margin-left:14px;">Cancel active run…</button>
+        <div style="font-size:90%; color:#a00; margin-top:4px;">
+            The run slews real dishes and mutes the FRB search for ~10 min around the transit;
+            offsets are applied immediately unless a guard holds them for review.
+        </div>
+    </fieldset>
+    <pre id="elc-result" style="margin-top:4px; min-height:1.2em;"></pre>
+    <h4 style="margin:10px 0 4px;">History</h4>
+    <table class="metric" id="elc-history"></table>
+</div>
+
 <!-- ===================== Antenna control ===================================
      Replaces the antenna half of the retired webserverUIservice. Plain etcd
      writes to /cmd/ant/<n>; an EMPTY antenna box writes the single broadcast
@@ -2071,6 +2112,90 @@ document.addEventListener("DOMContentLoaded", function () {
         };
         sel.addEventListener("input", upd); upd();
     }
+});
+
+// ---------------- elevation calibration ----------------
+function elcEsc(x) { var d = document.createElement("div"); d.textContent = (x === null || x === undefined) ? "" : String(x); return d.innerHTML; }
+function elcFmt(x, n, sign) { if (x === null || x === undefined) return "–"; var v = Number(x).toFixed(n); return (sign && x >= 0 ? "+" : "") + v; }
+function elcSyncWord() {
+    document.getElementById("elc-word").textContent =
+        document.getElementById("elc-mode").value === "reset" ? "reset" : "elcal";
+}
+async function refreshElcal() {
+    var j;
+    try { j = await (await fetch("/control/elcal")).json(); } catch (e) { return; }
+    if (!j.ok) { document.getElementById("elc-status").textContent = "error: " + j.error; return; }
+    var m = j.mon || {}, st = m.state || "unknown";
+    var col = {idle: "#636e72", done: "#1e7b34", held: "#8a6100", failed: "#a52714", aborted: "#a52714"}[st] || "#0a58ca";
+    var html = '<b style="color:' + col + '">' + elcEsc(st.toUpperCase()) + "</b> " + elcEsc(m.message || "");
+    if (m.progress) html += " — " + elcEsc(m.progress);
+    if (m.eta_s) html += " — next phase in " + Math.round(m.eta_s / 60) + " min";
+    if (!j.service_alive) html += ' <span style="color:#a52714">(dsart_elcal not reporting for ' + j.mon_age_s + " s)</span>";
+    document.getElementById("elc-status").innerHTML = html;
+    var nx = m.next || {};
+    document.getElementById("elc-next").innerHTML = "Next run: references <b>" + elcEsc((nx.refs || []).join(", ")) +
+        "</b>, slew <b>" + elcEsc(nx.direction || "?") + "</b>, pointing dec " + elcFmt(j.pointing_dec, 2) + "°" +
+        (j.candidates_error ? ' <span style="color:#a52714">' + elcEsc(j.candidates_error) + "</span>" : "");
+    var t = "<tr><th>calibrator</th><th>flux (Jy)</th><th>VLA code</th><th>transit (UTC)</th><th>in (min)</th><th>elevation</th></tr>";
+    var sel = document.getElementById("elc-source"), keep = sel.value, names = {};
+    (j.candidates || []).forEach(function (c) {
+        t += "<tr><td>" + elcEsc(c.name) + "</td><td>" + c.flux_jy + "</td><td>" + elcEsc(c.code) + "</td><td>" +
+             elcEsc(c.transit_utc) + "</td><td>" + c.minutes_away + "</td><td>" + c.transit_el + "°</td></tr>";
+        names[c.name] = 1;
+    });
+    document.getElementById("elc-cands").innerHTML = t;
+    sel.innerHTML = '<option value="">next suitable</option>' + Object.keys(names).map(function (n) {
+        return '<option value="' + elcEsc(n) + '"' + (n === keep ? " selected" : "") + ">" + elcEsc(n) + "</option>"; }).join("");
+    var last = m.last;
+    document.getElementById("elc-last").innerHTML = last ? ("Last run <a href=\"/elcal/" + encodeURIComponent(last.run_id) +
+        '">' + elcEsc(last.run_id) + "</a>: " + elcEsc(last.state) + " — " + elcEsc(last.message)) : "";
+    var h = "<tr><th>run</th><th>state</th><th>applied</th><th>source</th><th>mode</th><th>refs</th><th>slew</th>" +
+            "<th>measured</th><th>failed</th><th>median δ</th><th>spread</th><th></th></tr>";
+    (j.history || []).forEach(function (r) {
+        var link = r.has_results ? '<a href="/elcal/' + encodeURIComponent(r.run_id) + '">' + elcEsc(r.run_id) + "</a>" : elcEsc(r.run_id);
+        var act = "";
+        if (r.state === "held" && r.has_results) act = '<button type="button" onclick="elcRunAction(\'apply_held\',\'' + elcEsc(r.run_id) + '\')">Apply…</button>';
+        else if (r.applied) act = '<button type="button" onclick="elcRunAction(\'restore\',\'' + elcEsc(r.run_id) + '\')">Restore previous…</button>';
+        h += "<tr><td>" + link + "</td><td>" + elcEsc(r.state) + "</td><td>" + (r.applied ? "yes" : "no") + "</td><td>" +
+             elcEsc(r.source) + "</td><td>" + elcEsc(r.mode) + "</td><td>" + elcEsc((r.refs || []).join(",")) + "</td><td>" +
+             elcEsc(r.direction) + "</td><td>" + elcEsc(r.n_ok) + "</td><td>" + elcEsc(r.n_failed) + "</td><td>" +
+             elcFmt(r.median, 3, true) + "</td><td>" + elcFmt(r.spread, 3) + "</td><td>" + act + "</td></tr>";
+    });
+    document.getElementById("elc-history").innerHTML = h;
+}
+function elcPost(body) {
+    var out = document.getElementById("elc-result");
+    out.textContent = "sending " + body.get("action") + " …";
+    return fetch("/control/elcal", {method: "POST", body: body}).then(function (r) { return r.json(); })
+        .then(function (j) { out.textContent = j.ok ? ("OK " + body.get("action") + " (" + j.cmd.id + ")") : ("REFUSED: " + j.error); refreshElcal(); })
+        .catch(function (e) { out.textContent = "error: " + e; });
+}
+function elcSend(action) {
+    var b = new URLSearchParams();
+    b.append("action", action);
+    b.append("mode", document.getElementById("elc-mode").value);
+    b.append("source", document.getElementById("elc-source").value);
+    b.append("dry_run", document.getElementById("elc-dry").checked ? "true" : "false");
+    b.append("confirm", document.getElementById("elc-confirm").value || "");
+    elcPost(b).then(function () { document.getElementById("elc-confirm").value = ""; });
+}
+function elcCancel() {
+    var w = prompt("Cancel the active elevation calibration? Dishes are returned and C2 unmuted. Type 'cancel':");
+    if (w === null) return;
+    var b = new URLSearchParams(); b.append("action", "cancel"); b.append("confirm", w); elcPost(b);
+}
+function elcRunAction(action, runId) {
+    var word = action === "apply_held" ? "apply" : "restore";
+    var what = action === "apply_held" ? "Write this run's new offsets to every dish and re-point?" :
+               "Put back the offsets this run replaced and re-point every dish?";
+    var w = prompt(what + " Type '" + word + "':");
+    if (w === null) return;
+    var b = new URLSearchParams(); b.append("action", action); b.append("run_id", runId); b.append("confirm", w); elcPost(b);
+}
+document.addEventListener("DOMContentLoaded", function () {
+    document.getElementById("elc-mode").addEventListener("change", elcSyncWord);
+    refreshElcal();
+    setInterval(refreshElcal, 10000);
 });
 
 function sendAnt(action, state) {

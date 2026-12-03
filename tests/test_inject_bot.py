@@ -291,6 +291,21 @@ def test_metering_active_counts_as_unhealthy(tmp_path):
     assert not ok and "s1g0" in reason
 
 
+def test_c2_mute_blocks_injections_until_it_expires(tmp_path):
+    # elevation calibration mutes C2 while it slews the dishes (2026-12-03)
+    now = time.time()
+    docs = healthy_docs(now)
+    docs["/cmd/c2/mute"] = {"until_unix": now + 600, "reason": "elevation cal"}
+    cfg = make_config(tmp_path)
+    s, _ = make_bot(cfg, FakeStore(docs), FakeDash(now), now=now)
+    ok, reason, _live = s.check_health()
+    assert not ok and reason.startswith("c2_muted")
+    docs["/cmd/c2/mute"] = {"until_unix": now - 1}
+    s, _ = make_bot(cfg, FakeStore(docs), FakeDash(now), now=now)
+    ok, reason, _live = s.check_health()
+    assert ok, reason
+
+
 # ---------------------------------------------------------------------------
 # K freshness
 # ---------------------------------------------------------------------------
