@@ -22,6 +22,10 @@ class FakeEtcd:
     def __init__(self, kv: Dict[str, Any]):
         self.kv = kv
 
+    def get(self, key: str):
+        v = self.kv.get(key)
+        return (json.dumps(v).encode() if v is not None else None), None
+
     def get_prefix(self, prefix: str):
         for k in sorted(self.kv):
             if k.startswith(prefix):

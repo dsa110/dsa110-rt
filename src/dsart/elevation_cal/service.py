@@ -213,6 +213,14 @@ class ElevationCalService:
             LOG.warning("etcd get %s failed", key, exc_info=True)
             return None
 
+    def _get_quiet(self, key: str) -> Optional[Dict[str, Any]]:
+        """Raw read without dsautils' per-miss WARNING (polled every second)."""
+        try:
+            value, _ = self.store.etcd.get(key)
+            return json.loads(value) if value else None
+        except Exception:                                          # noqa: BLE001
+            return None
+
     def _put(self, key: str, val: Dict[str, Any]) -> None:
         self.store.put_dict(key, val)
 
@@ -650,7 +658,7 @@ class ElevationCalService:
                   else None, "service started")
         last_pub = 0.0
         while True:
-            cmd = self._get(CMD_KEY)
+            cmd = self._get_quiet(CMD_KEY)
             if cmd and cmd.get("id") and cmd.get("id") != self.state.get("last_cmd_id"):
                 self.state["last_cmd_id"] = cmd["id"]
                 self._save_state()
