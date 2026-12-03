@@ -69,6 +69,20 @@ def history(n: int = 12) -> List[Dict[str, Any]]:
     return rows[::-1]
 
 
+def _clean(x):
+    """Browser-safe JSON: NaN/inf -> None (Python's json writes NaN, which
+    JSON.parse rejects - a dry run's NaN statistics froze the panel at
+    '... loading', 2026-12-03)."""
+    import math
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_clean(v) for v in x]
+    if isinstance(x, float) and not math.isfinite(x):
+        return None
+    return x
+
+
 def status(store) -> Dict[str, Any]:
     mon = store.get_dict(MON_KEY) or {}
     pt = store.get_dict("/mon/array/dec") or {}
@@ -79,9 +93,9 @@ def status(store) -> Dict[str, Any]:
     except Exception as exc:                                       # noqa: BLE001
         cands, cand_err = [], repr(exc)
     age = time.time() - float(mon.get("heartbeat_unix", mon.get("updated_unix", 0)) or 0)
-    return {"mon": mon, "service_alive": age < 60, "mon_age_s": round(age),
-            "pointing_dec": pt_dec, "candidates": cands, "candidates_error": cand_err,
-            "history": history()}
+    return _clean({"mon": mon, "service_alive": age < 60, "mon_age_s": round(age),
+                   "pointing_dec": pt_dec, "candidates": cands, "candidates_error": cand_err,
+                   "history": history()})
 
 
 def command(store, action: str, *, actor: str, mode: str = "combine", source: str = "",
@@ -114,4 +128,4 @@ def run_view(run_id: str) -> Dict[str, Any]:
             except ValueError:
                 out[name.split(".")[0]] = None
     out["images"] = [n for n in ("summary.png", "transits.png") if (d / n).exists()]
-    return out
+    return _clean(out)
