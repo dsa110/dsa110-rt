@@ -553,7 +553,7 @@ class ElevationCalService:
                 self.repoint(plan, sorted(before_tables))
                 notes.append(f"reset undone ({rb['confirmed']}/{rb['written']})")
             if self.status.get("state") in ("scheduled", "bandpass") and not zeroed and \
-                    plan.mode != "reset":
+                    plan.mode != "reset" and not dry:
                 self.remove_cal_skip(plan.run_id)     # the pass is untouched: let it calibrate
                 notes.append("calibration skip removed")
         except Exception:                                          # noqa: BLE001
@@ -592,7 +592,13 @@ class ElevationCalService:
                 return f"refused: mode {mode!r}"
             plan = self.make_plan(mode, cmd.get("source") or None, bool(cmd.get("dry_run")),
                                   str(cmd.get("actor", "")))
-            rdir = self.base / "runs" / (plan.run_id + ("_dry" if plan.dry_run else ""))
+            if plan.dry_run:
+                plan.run_id += "_dry"
+            rdir, k = self.base / "runs" / plan.run_id, 1
+            while rdir.exists():                    # a re-scheduled pass keeps the aborted run
+                k += 1
+                rdir = self.base / "runs" / f"{plan.run_id}_{k}"
+            plan.run_id = rdir.name
             self.run = {"run_id": plan.run_id, "dir": str(rdir), "plan": plan.brief(),
                         "plan_full": asdict(plan), "phases": [], "log": []}
             self._cancel.clear()
