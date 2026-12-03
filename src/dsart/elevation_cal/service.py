@@ -114,9 +114,10 @@ class ServiceConfig:
     data_timeout_min: float = 75.0
     workers: int = 8
     readback_timeout_s: float = 120.0
-    #: after new offsets are written, the re-point is sent this many times,
-    #: ``repoint_spacing_s`` apart, to catch dishes that miss a move
-    #: (2026-12-03: ant 48 halted 0.5 deg short after the first run)
+    #: every return to the observing elevation (after the slew, after new
+    #: offsets, after an abort) is sent this many times, ``repoint_spacing_s``
+    #: apart, to catch dishes that miss a move (2026-12-03: ant 48 halted
+    #: 0.5 deg short after the first run)
     repoint_repeats: int = 2
     repoint_spacing_s: float = 10.0
     stale_telemetry_s: float = 30.0
@@ -414,7 +415,8 @@ class ElevationCalService:
         return self.wait_acquired(ants, plan.observing_el, self.cfg.return_timeout_s, plan.dry_run)
 
     def repoint_applied(self, plan: Plan, ants: Sequence[int]) -> float:
-        """Re-point after new offsets were written (twice by default)."""
+        """Return ``ants`` to the observing elevation, sending the move
+        ``repoint_repeats`` times (twice by default)."""
         return self.repoint(plan, ants, repeats=self.cfg.repoint_repeats)
 
     # --------------------------------------------------------------- a run
@@ -475,7 +477,7 @@ class ElevationCalService:
 
             self._set("returning", f"slew done ({(slew_window[1] - slew_window[0]) * 86400:.0f} s); "
                                    f"returning to {plan.observing_el:.2f}")
-            frac = self.repoint(plan, plan.moving)
+            frac = self.repoint_applied(plan, plan.moving)
             self.clear_mute(dry)
             muted = False
             time.sleep(30.0 if not dry else 0.0)
@@ -577,7 +579,7 @@ class ElevationCalService:
                                     **{str(a): v for a, v in tel.items()})
                 self.recorder = None
             if self.status.get("state") in ("slewing", "returning", "resetting") or zeroed:
-                self.repoint(plan, sorted(set(plan.moving) | set(plan.refs)))
+                self.repoint_applied(plan, sorted(set(plan.moving) | set(plan.refs)))
                 notes.append("dishes returned to the observing elevation")
             if zeroed and before_tables:
                 rb = self.write_tables(before_tables, dry)

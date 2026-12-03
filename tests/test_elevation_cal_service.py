@@ -121,12 +121,13 @@ def test_combine_run_mutes_skips_slews_applies_and_alternates(tmp_path, monkeypa
     moved = {int(k.split("/")[-1]) for k in keys if k.startswith("/cmd/ant/")}
     assert set(first_refs) <= moved                       # re-pointed after the apply only
     slew_moves = [v["val"] for k, v in st.puts if k == f"/cmd/ant/{plan.moving[0]}"]
-    assert slew_moves[:3] == plan.positions and slew_moves[3] == 69.04
+    assert slew_moves[:3] == plan.positions
+    assert slew_moves[3:5] == [69.04, 69.04]            # return after the slew: twice
     assert all(st.kv[f"/cal/ant/{a}"]["cal_table"][3] == 0.1 for a in ANTS)
     # after the offsets are written every dish is re-pointed twice (stragglers)
     ref_moves = [v["val"] for k, v in st.puts if k == f"/cmd/ant/{first_refs[0]}"]
     assert ref_moves == [69.04, 69.04]
-    assert slew_moves[4:] == [69.04, 69.04]
+    assert slew_moves[5:] == [69.04, 69.04]
     assert svc.run == {} and svc.state["current"] is None
     assert svc.state["next_ref_pair"] != S.REF_PAIRS.index(first_refs)
     assert svc.state["next_direction"] != first_dir
@@ -151,7 +152,7 @@ def test_cancel_mid_slew_returns_dishes_and_unmutes(tmp_path, monkeypatch):
         return orig(ants, el, timeout_s, dry)
     monkeypatch.setattr(svc, "wait_acquired", wait)
     monkeypatch.setattr(S.ElevationCalService, "repoint",
-                        lambda self, plan, ants: (self.move(ants, plan.observing_el, False), 1.0)[1])
+                        lambda self, plan, ants, repeats=1: (self.move(ants, plan.observing_el, False), 1.0)[1])
     _run(svc, plan, _ok_result(), monkeypatch)
     assert st.kv[S.MUTE_KEY]["until_unix"] == 0.0
     assert st.kv[f"/mon/ant/{plan.moving[0]}"]["ant_cmd_el"] == 69.04
