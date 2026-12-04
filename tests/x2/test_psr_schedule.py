@@ -123,6 +123,22 @@ def test_expected_snr_radiometer():
     assert E.duty_factor(1.0, float("nan")) == pytest.approx(math.sqrt(0.95 / 0.05))
 
 
+def test_gridding_taper():
+    # nearest-cell (pillbox) gridding: sinc(l / FoV) sinc(m / FoV), FoV = 256 cells
+    fov = E.N_GRID * E.CELL_RAD
+    assert E.gridding_taper(0.0, 0.0) == pytest.approx(1.0)
+    assert E.gridding_taper(0.25 * fov, 0.0) == pytest.approx(math.sin(math.pi / 4) / (math.pi / 4))   # 0.900
+    assert E.gridding_taper(0.0, -0.5 * fov) == pytest.approx(2.0 / math.pi)                          # 0.637
+    assert E.gridding_taper(0.5 * fov, 0.5 * fov) == pytest.approx((2.0 / math.pi) ** 2)
+    g = np.array([1.0, 0.5])
+    assert E.taper_factor(g, np.array([1.0, 1.0]), 10.0) == pytest.approx(1.0)
+    assert E.taper_factor(g, np.array([0.5, 0.5]), 10.0) == pytest.approx(0.5)
+    # the expected S/N scales with the taper (gain * taper inside the integral)
+    a = E.expected_snr(s1400_mjy=1.0, p0_s=1.0, w50_ms=50.0, gain=np.ones(10), dt_s=10.0)
+    b = E.expected_snr(s1400_mjy=1.0, p0_s=1.0, w50_ms=50.0, gain=0.8 * np.ones(10), dt_s=10.0)
+    assert b == pytest.approx(0.8 * a)
+
+
 def test_parse_psrcat_csv():
     txt = ("B1933+16;J1935+1616;19:35:47.8;+16:16:39.9;0.358738;158.52;57.80;6.000;*;\n"
            "J1935+1726;J1935+1726;19:35:03.9;+17:26:28.4;0.004200;61.60;0.68;*;ELL1;\n")

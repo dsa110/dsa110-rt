@@ -182,8 +182,10 @@ def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
     tg = _exp.gain_from_lm(tls, tms)
     track = [[float(a), float(b), float(c)] for a, b, c in zip(tt, tl, tm)]
     gg, dt = _exp.track_gain_dt(np.column_stack([tt, tls, tms]))
+    # gain from the true sky offset, gridding taper at the image position the tap uses
+    tap = _exp.gridding_taper(np.asarray(tl), np.asarray(tm), n_grid=n_grid, cell_rad=cell_rad)
     snr = _exp.expected_snr(s1400_mjy=psr.s1400_mjy, p0_s=psr.p0_s, w50_ms=psr.w50_ms,
-                            gain=gg, dt_s=dt, sefd_jy=sefd_jy)
+                            gain=gg * tap, dt_s=dt, sefd_jy=sefd_jy)
     if plan is None:
         plan = load_plan()
     cd, fg, low = dm_indices(psr.dm, plan.fine_dm, plan.fine_to_coarse)

@@ -621,18 +621,36 @@ class PsrFoldService:
                     coarse_d=jobj.get("coarse_d", spec.get("coarse_d")),
                     ra_deg=p.ra_deg if p else None, dec_deg=p.dec_deg if p else None)
         # expected-S/N gain track: the job's track (sky gain), else beam.json positions
+        # gain x gridding taper (2026-12-04): the primary-beam gain from the TRUE sky
+        # offset, the nearest-cell gridding taper at the IMAGE position the tap used
         gtrack = None
         tr = spec.get("track")
+        n_grid = int(self.cfg["schedule"]["n_grid"])
         if tr:
-            g, _ = _exp.track_gain_dt(tr)
-            gtrack = np.column_stack([np.asarray(tr)[:, 0], g])
+            tra = np.asarray(tr, np.float64).reshape(-1, 3)
+            g, dt_tr = _exp.track_gain_dt(tra)                     # image-frame fallback
+            dec_pt = meta.get("dec_pointing")
+            if p is not None and dec_pt is not None:
+                try:
+                    ls, ms = _sch._radec_to_c1_lm(p.ra_deg, p.dec_deg, tra[:, 0], float(dec_pt),
+                                                  instrument=False, correct=False)
+                    g = _exp.gain_from_lm(ls, ms)
+                except Exception as exc:                           # noqa: BLE001
+                    LOG.warning("%s: sky gain failed (%s); image-frame gain used", job_id, exc)
+            tap = _exp.gridding_taper(tra[:, 1], tra[:, 2], n_grid=n_grid,
+                                      cell_rad=float(self.cfg["schedule"]["cell_rad"]))
+            meta["gridding_taper"] = round(_exp.taper_factor(g, tap, dt_tr), 4)
+            gtrack = np.column_stack([tra[:, 0], g * tap])
         elif bj.get("positions"):
             pos = np.asarray(bj["positions"], np.float64)
             cell = float(bj.get("cell_rad", self.cfg["schedule"]["cell_rad"]))
-            half = int(self.cfg["schedule"]["n_grid"]) // 2
+            half = n_grid // 2
             l = cell * (pos[:, 2] - half)
             m = cell * (pos[:, 1] - half)
-            gtrack = np.column_stack([pos[:, 0], _exp.gain_from_lm(l, m)])
+            tap = _exp.gridding_taper(l, m, n_grid=n_grid, cell_rad=cell)
+            g = _exp.gain_from_lm(l, m)
+            meta["gridding_taper"] = round(_exp.taper_factor(g, tap, 1.0), 4)
+            gtrack = np.column_stack([pos[:, 0], g * tap])
         e = self.cfg["expected"]
         snr_fn = None
         if s14 is not None and p0 > 0:

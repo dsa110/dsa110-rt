@@ -1,9 +1,12 @@
 """Expected folded S/N of a transit (radiometer equation; CONTRACT.md).
 
-    S/N_exp = (S1400 / SEFD_array) * sqrt(n_pol * B * sum_t g(t)^2 v(t) dt) * sqrt((P - W) / W)
+    S/N_exp = (S1400 / SEFD_array) * sqrt(n_pol * B * sum_t (g(t) s(t))^2 v(t) dt) * sqrt((P - W) / W)
 
 * ``g(t)``: primary-beam POWER gain along the track (:func:`beam_gain`, Gaussian,
-  FWHM = 1.2 lambda / D at 1405 MHz, D = 4.65 m);
+  FWHM = 1.2 lambda / D at 1405 MHz, D = 4.65 m), from the TRUE sky offset;
+* ``s(t)``: the image response of the search's nearest-cell (pillbox) gridding at the
+  pulsar's IMAGE position (:func:`gridding_taper`; 2026-12-04, user) -- the tap forms
+  its beam from the same gridded cells, so the folded S/N carries it;
 * ``v(t)``: valid fraction of the band at t (1 when scheduling; from the data after
   the fold, so efficiency measures the delivered sensitivity of the valid data);
 * ``W``: catalogue W50 (or 5 % of P if missing); ``B`` = 187.5 MHz; ``n_pol`` = 2;
@@ -24,6 +27,29 @@ DISH_D_M = 4.65
 SEFD_ARRAY_JY = 110.0
 BANDWIDTH_HZ = 187.5e6
 N_POL = 2
+
+
+N_GRID = 256
+CELL_RAD = 2.181661564992912e-4
+
+
+def gridding_taper(l_rad, m_rad, *, n_grid: int = N_GRID, cell_rad: float = CELL_RAD):
+    """Image response of the 2x value map's nearest-cell (pillbox, kernel_support 1)
+    gridding at IMAGE (C1) position (l, m): ``sinc(l / FoV) * sinc(m / FoV)`` with
+    FoV = n_grid * cell and ``np.sinc(x) = sin(pi x) / (pi x)``. 0.90 a quarter of the
+    way out, 0.64 at the field edge, per axis."""
+    fov = float(n_grid) * float(cell_rad)
+    return (np.sinc(np.asarray(l_rad, dtype=np.float64) / fov)
+            * np.sinc(np.asarray(m_rad, dtype=np.float64) / fov))
+
+
+def taper_factor(gain, taper, dt_s) -> float:
+    """S/N factor the taper costs along a track: ``sqrt(sum (g s)^2 dt / sum g^2 dt)``."""
+    g = np.asarray(gain, dtype=np.float64)
+    s = np.broadcast_to(np.asarray(taper, dtype=np.float64), g.shape)
+    dt = np.broadcast_to(np.asarray(dt_s, dtype=np.float64), g.shape)
+    den = float(np.sum(g * g * dt))
+    return math.sqrt(float(np.sum((g * s) ** 2 * dt)) / den) if den > 0 else float("nan")
 
 
 def fwhm_rad(freq_hz: float = FREQ_HZ, dish_d_m: float = DISH_D_M) -> float:
