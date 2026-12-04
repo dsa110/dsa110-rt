@@ -49,8 +49,8 @@ The maximum available gain in the box is therefore ×1.24.
 | oversampled FFT 512², nearest | 0.945 | 1.17 | ×1.18 | FFT ×~4.5 (fused N=256 kernel does not port) |
 | 512×256 (u) / 256×512 (v), nearest | 0.880 / 0.866 | 1.09 / 1.07 | ×1.06 / ×1.12 | new FFT kernel |
 | **baselines format, nearest** | 0.806 | 1.00 | 1748 values (−19% wire) | chain 3.34 µs (CP1 measured) |
-| baselines + owner KB 1.5×1.5 | **0.922** | **1.144** | unchanged | K1 entries ×1.88 |
-| baselines + owner KB 1.75×1.75 | 0.943 | 1.171 | unchanged | K1 entries ×2.42 |
+| baselines + owner KB 1.5×1.5 | **0.922** | **1.144** | unchanged | K1 entries ×2.20 (per class, study6) |
+| baselines + owner KB 1.75×1.75 | 0.943 | 1.171 | unchanged | K1 entries ×3.00 (per class, study6) |
 | baselines + owner KB 2×2 | 0.959 | 1.190 | unchanged | K1 entries ×4.00 |
 | baselines + owner KB 2 (u) + 2× oversampling on v | 0.954 | 1.183 | unchanged | K1 ×2 + new FFT pass 1 |
 
@@ -67,12 +67,19 @@ The maximum available gain in the box is therefore ×1.24.
 
 **Search duty for the owner-kernel options** (baselines rest 2.64 µs + K1 0.70 × entries):
 
-| kernel | entries | chain µs | duty |
+**Corrected 2026-12-04 (`study6.py`, PLAN.md §0a):** the first version of this table counted
+entries per *baseline*. K1 loops over entries per *redundancy class*, and short redundant arm
+baselines sit on cell centres along one axis, so the per-class growth is larger:
+
+| kernel | entries (per class) | chain µs | duty |
 |---|---|---|---|
 | none | ×1.00 | 3.34 | 0.53 |
-| KB 1.5×1.5 | ×1.88 | 3.96 | **0.63** |
-| KB 1.75×1.75 | ×2.42 | 4.33 | 0.69 |
-| KB 2×2 | ×4.00 | 5.44 | 0.86 (fails) |
+| KB 1.5×1.5 | ×2.20 | 4.17 | **0.66** |
+| KB 1.75×1.5 / 1.5×1.75 | ×2.58 / ×2.55 | 4.44 / 4.42 | 0.70 |
+| KB 1.75×1.75 | ×3.00 | 4.72 | 0.75 (at the gate) |
+| KB 2×2 | ×4.00+ | ≥5.4 | ≥0.86 (fails) |
+
+The superseded per-baseline figures were ×1.88 / 0.63 for KB 1.5 and ×2.42 / 0.69 for KB 1.75.
 
 **KB 1.5×1.5, S/N by position** (Kaiser–Bessel shape parameter β = 2.35 per axis): centre
 0.982 (−1.8%, unequal visibility weights); half-way l / m ×1.063 / ×1.049; edge l / m
@@ -88,9 +95,10 @@ at 112 and active cells go 7149 → 7731 (+8%), so the fused FFT is unaffected.
    capacity.
 2. **Apply a KB kernel with support 1.5 × 1.5 at the owner** (search side): per-entry weights in
    the owner CSR (K1 already reweights), plus a fixed noise-flattening per-pixel map folded into
-   the edge mask. The result is rate ×1.144 (×1.10 mean S/N) at worst-half duty ~0.63. The wire,
+   the edge mask. The result is rate ×1.144 (×1.10 mean S/N) at worst-half duty ~0.66 (per class, corrected). The wire,
    corr nodes, FFT, detector, C1 geometry and cutouts are unchanged.
-3. Optional, if measured duty allows: support 1.75 (×1.171, duty ~0.69), or 2× oversampling on v
+3. Optional, if measured duty allows: support 1.75 (×1.171, duty ~0.75 per class; **the user chose
+   this target 2026-12-04, see PLAN.md**), or 2× oversampling on v
    with a crop between FFT passes (needs a new FFT pass-1 kernel).
 
 Work items:
@@ -108,7 +116,7 @@ Work items:
 
 Validation:
 
-- K1 timing on a node at ×1.88 entries
+- K1 timing on a node at ×2.2–3.0 entries
 - G1-style replay at full load (duty, wall p99, 0 seeks)
 - edge-position injections (expect ×1.08–1.10 S/N at the edges, ×1.2 in the corners)
 - the B1933+16 transit S/N profile vs l
