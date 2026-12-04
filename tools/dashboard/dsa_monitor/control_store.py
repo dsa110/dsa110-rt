@@ -1678,6 +1678,15 @@ H23_DSART_UNITS: tuple[str, ...] = (
     # copydata.service removed 2026-08-19: legacy T1 path, never functional.
     "declination.service",
     "dsart_slack_relay.service",
+    # 2026-12-04 (user): every long-running h23 --user service is covered.
+    "dsart_inject_bot.service",
+    "dsart_psrfold.service",          # pulsar transit folding (docs/x2/psrfold)
+    # a restart during an elevation-cal run aborts that run
+    "dsart_elcal.service",
+    "copy_dsacamera.service",
+    "dsa110-ci-camera-buffer.service",
+    "dsa110-ci-telemetry-push.service",
+    "sefd_dashboard.service",         # the SEFD sidecar (not dsa_monitor itself)
     "hiplot_c1.service",
     "hiplot_c2.service",
 )

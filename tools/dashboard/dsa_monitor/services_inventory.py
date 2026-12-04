@@ -200,6 +200,16 @@ def _build_inventory() -> tuple[ServiceEntry, ...]:
         "hiplot_c1.service",
         "hiplot_c2.service",
         "declination.service",
+        # 2026-12-04 (user): every h23 --user service is monitored here.
+        "dsart_inject_bot.service",
+        "dsart_psrfold.service",
+        "dsart_elcal.service",
+        "copy_dsacamera.service",
+        "dsa110-ci-camera-buffer.service",
+        "dsa110-ci-telemetry-push.service",
+        # timer-driven one-shots: the timer is what must stay active
+        "dsa110-calib-watchdog.timer",
+        "dsa110-ci-camera-deadline-audit.timer",
     ):
         rows.append(ServiceEntry(
             tier=TIER_SUPPORT_H23, host=HOST_H23,

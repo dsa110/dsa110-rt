@@ -107,16 +107,25 @@ class TestInventoryShape:
         rows = inv.entries_by_tier(inv.TIER_SUPPORT_H23)
         # 5 since 2026-08-19: copydata.service removed as legacy (rsynced
         # into the dead T1 path from hostnames that never resolved).
-        assert len(rows) == 6                      # x2: + hiplot_c1
+        # 2026-12-04: + inject bot, psrfold, elcal, CI camera units, 2 timers
+        assert len(rows) == 14                     # x2: + hiplot_c1
         assert "copydata.service" not in {r.service for r in rows}
         for r in rows:
             assert r.host == "lxd110h23"
             assert r.kind == inv.KIND_SYSTEMD_USER
             assert r.is_restartable() is True
         assert sorted(r.service for r in rows) == [
+            "copy_dsacamera.service",
             "declination.service",
             "dsa110-calib-calibration.service",
             "dsa110-calib-preprocess.service",
+            "dsa110-calib-watchdog.timer",
+            "dsa110-ci-camera-buffer.service",
+            "dsa110-ci-camera-deadline-audit.timer",
+            "dsa110-ci-telemetry-push.service",
+            "dsart_elcal.service",
+            "dsart_inject_bot.service",
+            "dsart_psrfold.service",
             "dsart_slack_relay.service",
             "hiplot_c1.service",
             "hiplot_c2.service",
@@ -174,7 +183,7 @@ class TestInventoryShape:
         # + 3 (etcd/influx/grafana) + 16 (corr orch) + 4 (search orch) = 32
         # support_h23 dropped from 6 to 5 on 2026-08-19 when the legacy,
         # never-functional copydata.service was removed.
-        assert len(inv.SERVICE_INVENTORY) == 34   # x2: + hiplot_c1, pusher
+        assert len(inv.SERVICE_INVENTORY) == 42   # x2: + hiplot_c1, pusher; 12-04: + 8 h23 units
 
 
 # ---------------------------------------------------------------------------
