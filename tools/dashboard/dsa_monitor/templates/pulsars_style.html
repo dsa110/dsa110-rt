@@ -7,7 +7,10 @@
     .psr-state.folded { background: #d4f5dd; color: #1e7b34; }
     .psr-state.scheduled, .psr-state.recording, .psr-state.collected { background: #e3effc; color: #1757ac; }
     .psr-state.failed { background: #fde0dc; color: #a52714; }
-    .psr-state.missing { background: #fff1c2; color: #8a6100; }
+    .psr-state.missing, .psr-state.waiting { background: #fff1c2; color: #8a6100; }
+    .psr-state.posting { background: #e3effc; color: #1757ac; }
+    .psr-state.cancelled { color: #636e72; text-decoration: line-through; }
+    table.psr tr.psr-now td { background: #eef6ff; }
     .psr-counts { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; }
     .psr-table-wrap { overflow-x: auto; }
     table.psr { width: 100%; border-collapse: collapse; font-size: 12px; }

@@ -124,6 +124,18 @@ tobs_s REAL, valid_frac REAL, plot_path TEXT, archive_path TEXT, fil_path TEXT,
 result_path TEXT, notes TEXT, updated_unix REAL`.
 `state`: scheduled | recording | collected | folded | failed | missing | cancelled.
 
+`plan.json` (FOLD rewrites atomically every scheduler step, 30-60 s; WEB reads only;
+2026-12-04, user: "the pulsars tab should show a table of planned pulsars"): strict
+JSON (non-finite -> null) with `version` (1), `generated_unix`, `generated_utc`,
+`pointing` {ok, known, dec_deg, dec_el_deg, n_fresh, reasons, stable_dec}, `posting`
+(false while the pointing is not stable: planned at the current dec, nothing posted),
+`dec_planned`, `lookahead_h`, `post_lead_min`, `s1400_min_mjy`, `dec_half_width_deg`,
+`stable_min_s`, `n_catalog`, and `transits` (by window start): psr (J name), psr_name,
+job_tag, mjd_transit, mjd_start, mjd_stop, mjd_post, utc_transit, utc_start,
+utc_stop, duration_s, dm, p0_s, s1400_mjy, w50_ms, binary, low_dm, coarse_d, fine_dm,
+gain_peak, min_sep_deg, snr_expected. The dashboard joins a planned transit to its
+DB row by psr + transit within 0.02 d (live row preferred over a cancelled one).
+
 ## Slews (user requirement: must work automatically at any new dec)
 
 The scheduler plans only while the pointing is STABLE (dishes at their

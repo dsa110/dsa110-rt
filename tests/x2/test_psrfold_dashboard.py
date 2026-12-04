@@ -188,3 +188,104 @@ def test_db_opened_read_only(env_tree, monkeypatch):
         con.execute("DELETE FROM transits")
     con.close()
     assert (db.stat().st_mtime_ns, db.stat().st_size) == before
+
+
+# ---------------------------------------------------------------------------
+# Planned transits (plan.json from dsart_psrfold)
+# ---------------------------------------------------------------------------
+
+
+def _mjd(t_unix: float) -> float:
+    return t_unix / 86400.0 + 40587.0
+
+
+def _planned(psr, name, t_transit, *, half_s=375.0, lead_s=1800.0, snr=21.3, **kw):
+    d = dict(psr=psr, psr_name=name, mjd_transit=_mjd(t_transit),
+             mjd_start=_mjd(t_transit - half_s), mjd_stop=_mjd(t_transit + half_s),
+             mjd_post=_mjd(t_transit - half_s - lead_s), duration_s=2 * half_s,
+             dm=41.49, p0_s=0.375463, s1400_mjy=1.8, w50_ms=None, binary=False,
+             low_dm=False, coarse_d=0, fine_dm=50.0, gain_peak=0.61, min_sep_deg=0.4,
+             snr_expected=snr)
+    d.update(kw)
+    return d
+
+
+def _plan_tree(tmp_path, monkeypatch, *, age_s=20.0, posting=True, db_rows=()):
+    import json
+    import time as _t
+
+    import psrfold_synth
+
+    now = _t.time()
+    plan = dict(version=1, generated_unix=now - age_s, posting=posting, dec_planned=16.2734,
+                pointing=dict(ok=posting, known=True, dec_deg=16.2734, dec_el_deg=16.338,
+                              n_fresh=97, reasons=[] if posting else ["12 dishes driving"],
+                              stable_dec=16.2734 if posting else None),
+                lookahead_h=4.0, post_lead_min=30.0, s1400_min_mjy=0.5, dec_half_width_deg=1.6,
+                stable_min_s=120.0, n_catalog=10,
+                transits=[
+                    _planned("J1844+1454", "B1842+14", now - 7200.0),          # ended: hidden
+                    _planned("J1915+1606", "B1913+16", now + 120.0, snr=8.8),  # in progress
+                    _planned("J1935+1616", "B1933+16", now + 1500.0, snr=1648.1),  # posted
+                    _planned("J1926+1648", "B1924+16", now + 3000.0, snr=26.2, low_dm=True),
+                ])
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    con = sqlite3.connect(str(tmp_path / "psrfold.sqlite"))
+    con.execute(psrfold_synth.SCHEMA)
+    for r in db_rows:
+        con.execute("INSERT INTO transits (job_id, psr, mjd_transit, state, snr_expected, "
+                    "updated_unix) VALUES (?,?,?,?,?,?)", r)
+    con.commit()
+    con.close()
+    monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
+    monkeypatch.delenv("DSA_PSRFOLD_DB", raising=False)
+    monkeypatch.delenv("DSA_PSRFOLD_PLAN", raising=False)
+    return now
+
+
+def test_plan_table_states_and_join(client, tmp_path, monkeypatch):
+    import time as _t
+    now = _t.time()
+    rows = [("J1935+1616_old", "J1935+1616", _mjd(now + 1500.0), "cancelled", 1600.0, now - 300),
+            ("J1935+1616_new", "J1935+1616", _mjd(now + 1500.0), "scheduled", 1648.1, now - 60)]
+    _plan_tree(tmp_path, monkeypatch, db_rows=rows)
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "Planned transits" in html and "10 catalogue pulsars" in html
+    assert "B1842+14" not in html                          # window over: only in the DB table
+    assert html.index("B1913+16") < html.index("B1933+16") < html.index("B1924+16")
+    # B1913+16: in progress, not in the DB yet -> "posting"; B1933+16 joined to the live row
+    assert 'class="psr-now"' in html and "left</td>" in html
+    assert '<span class="psr-state posting">posting</span>' in html
+    assert '<span class="psr-state scheduled">scheduled</span>' in html
+    assert 'href="/pulsars/J1935%2B1616_new"' in html and "J1935+1616_old" not in html
+    assert '<span class="psr-state planned">planned</span>' in html and "job posts in" in html
+    assert "1648.1" in html and "(low DM)" in html
+    assert "Plan is" not in html and "Pointing not stable" not in html
+    # ?psr= narrows the plan too
+    html = client.get("/pulsars?psr=B1924%2B16").get_data(as_text=True)
+    assert "B1924+16" in html and "B1913+16" not in html and "B1933+16" not in html
+
+
+def test_plan_stale_and_unstable_banners(client, tmp_path, monkeypatch):
+    _plan_tree(tmp_path, monkeypatch, age_s=1800.0, posting=False)
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "Plan is 30m old" in html
+    assert "Pointing not stable: 12 dishes driving" in html
+    assert '<span class="psr-state waiting">waiting</span>' in html
+    assert "posts once the pointing is stable" in html
+
+
+def test_plan_missing_or_bad(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
+    monkeypatch.delenv("DSA_PSRFOLD_PLAN", raising=False)
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "no plan yet" in html and "is dsart_psrfold running?" in html
+    (tmp_path / "plan.json").write_text("{not json")
+    r = client.get("/pulsars")
+    assert r.status_code == 200 and "plan unreadable" in r.get_data(as_text=True)
+
+
+def test_fmt_span():
+    import psrfold_pages as P
+    assert P.fmt_span(40.2) == "40s" and P.fmt_span(720) == "12m"
+    assert P.fmt_span(3900) == "1h 05m" and P.fmt_span(-5) == "0s"

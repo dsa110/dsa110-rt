@@ -26,7 +26,9 @@ scheduled / recording, else ``loop.idle_s``):
    (:func:`dsart.x2.psr.plot.render`), update the DB, delete the etcd job key and
    (only after the verified pull) that job's node directory;
 5. **retention** (hourly) -- delete ``beam.fil`` older than
-   ``products.fil_retention_days``; everything else is kept.
+   ``products.fil_retention_days``; everything else is kept;
+6. **plan snapshot** (every step) -- ``products.root/plan.json``: the pointing and
+   every transit in the lookahead, for the dashboard's planned-transits table.
 
 CLI::
 
@@ -94,13 +96,23 @@ DEFAULTS: Dict[str, Any] = {
                 "cleanup_wait_s": 300.0, "max_attempts": 3},
     "products": {"root": "/dataz/dsa110/operations/psrfold",
                  "db": "/dataz/dsa110/operations/psrfold/psrfold.sqlite",
-                 "fil_retention_days": 14.0, "retention_every_s": 3600.0},
+                 "fil_retention_days": 14.0, "retention_every_s": 3600.0,
+                 "plan_file": None},           # None: <root>/plan.json (dashboard's plan table)
     "fold": {"python": "/home/ubuntu/anaconda3/envs/chr-preview/bin/python", "sub_s": 30.0,
              "block_s": 10.0, "zap_z": 5.0, "clip_sigma": 8.0, "zerodm_sigma": 7.0,
              "phase_model": "pint", "write_archive": True, "extra_zap_chans": [],
              "plot": True},
     "expected": {"sefd_jy": 110.0, "bandwidth_hz": 187.5e6, "n_pol": 2},
 }
+
+
+def _finite(x: Any) -> Optional[float]:
+    """float(x), or None when missing / non-finite (plan.json stays strict JSON)."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if np.isfinite(v) else None
 
 
 def load_config(path: Optional[str]) -> Dict[str, Any]:
@@ -252,6 +264,7 @@ class PsrFoldService:
         self._qlock = threading.Lock()
         self._stop = threading.Event()
         self._last_retention = 0.0
+        self._plan_err_t = -1e18
         self._worker: Optional[threading.Thread] = None
         if start_worker and not dry_run:
             self._worker = threading.Thread(target=self._worker_loop, name="psrfold-collect",
@@ -344,6 +357,69 @@ class PsrFoldService:
             jid = f"{base_psr}_{(t0 + _dt.timedelta(seconds=n)).strftime('%Y%m%dT%H%M%S')}"
         return jid
 
+    # ------------------------------------------------------------------ plan snapshot
+    def plan_path(self) -> Path:
+        p = self.cfg["products"].get("plan_file")
+        return Path(p) if p else Path(self.cfg["products"]["root"]) / "plan.json"
+
+    def plan_snapshot(self, check: _sch.PointingCheck, stable: Optional[float],
+                      now: float) -> Dict[str, Any]:
+        """What the scheduler will do next (CONTRACT.md "plan.json"): the pointing it is
+        planning for and every transit in the lookahead window (in progress or upcoming),
+        with the expected S/N the DB row will carry once the job is posted. Planned from
+        the stable dec when there is one, else from the current dec (``posting`` False:
+        nothing is posted until the pointing has been stable ``stable_min_s``)."""
+        s, cc = self.cfg["schedule"], self.cfg["catalog"]
+        dec = stable if stable is not None else (check.dec_deg if check.known else None)
+        snap: Dict[str, Any] = dict(
+            version=1, generated_unix=float(now),
+            generated_utc=_sch.utc_iso(_sch.unix_to_mjd(now)),
+            pointing=dict(ok=bool(check.ok), known=bool(check.known),
+                          dec_deg=_finite(check.dec_deg), dec_el_deg=_finite(check.dec_el_deg),
+                          n_fresh=int(check.n_fresh), reasons=[str(r) for r in check.reasons],
+                          stable_dec=_finite(stable)),
+            posting=stable is not None, dec_planned=_finite(dec),
+            lookahead_h=float(s["lookahead_h"]), post_lead_min=float(s["post_lead_min"]),
+            s1400_min_mjy=float(cc["s1400_min_mjy"]),
+            dec_half_width_deg=float(cc["dec_half_width_deg"]),
+            stable_min_s=float(self.cfg["pointing"]["stable_min_s"]),
+            n_catalog=None, transits=[])
+        if dec is None:
+            return snap
+        tps = self.upcoming(float(dec), now)
+        snap["n_catalog"] = len(self.catalog(float(dec)))
+        lead_d = float(s["post_lead_min"]) / 1440.0
+        for tp in sorted(tps, key=lambda t: t.mjd_start):
+            p = tp.psr
+            snap["transits"].append(dict(
+                psr=p.jname, psr_name=p.name, job_tag=tp.job_tag,
+                mjd_transit=tp.mjd_transit, mjd_start=tp.mjd_start, mjd_stop=tp.mjd_stop,
+                mjd_post=tp.mjd_start - lead_d,
+                utc_transit=_sch.utc_iso(tp.mjd_transit), utc_start=_sch.utc_iso(tp.mjd_start),
+                utc_stop=_sch.utc_iso(tp.mjd_stop), duration_s=round(tp.duration_s, 1),
+                dm=_finite(p.dm), p0_s=_finite(p.p0_s), s1400_mjy=_finite(p.s1400_mjy),
+                w50_ms=_finite(p.w50_ms), binary=bool(p.binary), low_dm=bool(tp.low_dm),
+                coarse_d=int(tp.coarse_d), fine_dm=_finite(tp.fine_dm),
+                gain_peak=_finite(tp.gain_peak), min_sep_deg=_finite(tp.min_sep_deg),
+                snr_expected=_finite(tp.snr_expected)))
+        return snap
+
+    def write_plan(self, check: _sch.PointingCheck, stable: Optional[float], now: float) -> None:
+        """Atomically (re)write :meth:`plan_path` for the dashboard. Never raises."""
+        if self.dry_run:
+            return
+        try:
+            snap = self.plan_snapshot(check, stable, now)
+            path = self.plan_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(snap, indent=1))
+            os.replace(tmp, path)
+        except Exception as exc:                                   # noqa: BLE001
+            if now - self._plan_err_t > 600.0:
+                self._plan_err_t = now
+                LOG.warning("plan snapshot not written: %r", exc)
+
     # ------------------------------------------------------------------ main step
     def step(self) -> Dict[str, Any]:
         now = self.now()
@@ -352,6 +428,7 @@ class PsrFoldService:
         stable = self.monitor.update(check, now)
         info.update(pointing_ok=check.ok, pointing_known=check.known, dec=check.dec_deg,
                     stable_dec=stable, reasons=check.reasons)
+        self.write_plan(check, stable, now)
         if self.db is None:
             return info
         self._cancel_if_needed(check, now, info)

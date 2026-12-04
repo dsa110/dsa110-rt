@@ -1,0 +1,60 @@
+<div class="card">
+    <div class="psr-head">
+        <h3 style="margin:0;">Planned transits{% if psr %} — {{ psr }}{% endif %}</h3>
+        {% if plan %}
+        <span class="psr-small">next {{ plan.lookahead }} h at dec {{ plan.dec }}°
+            {%- if plan.n_catalog is not none %} · {{ plan.n_catalog }} catalogue pulsars ≥ {{ plan.s1400_min }} mJy within ±{{ plan.half_width }}°{% endif %}
+            · jobs post {{ plan.lead }} min before the window</span>
+        <span class="psr-small">plan updated {{ plan.generated }} UTC ({{ plan.age }} ago)</span>
+        {% endif %}
+    </div>
+    {% if not plan %}
+    <p class="psr-small" style="margin:8px 0 0;">{{ plan_note }}</p>
+    {% else %}
+    {% if plan.stale %}
+    <div class="banner warn" style="margin-top:8px;">Plan is {{ plan.age }} old — dsart_psrfold may not be running ({{ plan_file }}).</div>
+    {% endif %}
+    {% if not plan.posting %}
+    <div class="banner warn" style="margin-top:8px;">Pointing not stable{% if plan.reasons %}: {{ plan.reasons|join('; ') }}{% endif %}.
+        Nothing is posted until it has been steady for {{ plan.stable_min }} min; the table shows the plan at the current dec.</div>
+    {% endif %}
+    {% if plan.rows %}
+    <div class="psr-table-wrap" style="margin-top:8px;">
+    <table class="psr">
+        <thead>
+        <tr>
+            <th>UTC (transit)</th><th>PSR</th><th>window (UTC)</th><th class="num">min</th><th>starts</th>
+            <th class="num">DM</th><th class="num">P0 (ms)</th><th class="num">S1400 (mJy)</th>
+            <th class="num" title="peak primary-beam power gain along the track">peak gain</th>
+            <th class="num" title="radiometer S/N incl. primary beam and gridding taper (SEFD estimate)">expected S/N</th>
+            <th>state</th><th></th>
+        </tr>
+        </thead>
+        <tbody>
+        {% for r in plan.rows %}
+        <tr{% if r.in_progress %} class="psr-now"{% endif %}>
+            <td class="mono">{{ r.utc }}</td>
+            <td><a href="/pulsars/history/{{ r.psr|urlencode }}" title="history of {{ r.psr }}">{{ r.name or r.psr }}</a>
+                {% if r.name and r.name != r.psr %}<span class="psr-small">{{ r.psr }}</span>{% endif %}
+                {% if r.flags %}<span class="psr-small">({{ r.flags }})</span>{% endif %}</td>
+            <td class="mono">{{ r.window }}</td>
+            <td class="num">{{ r.dur_min }}</td>
+            <td>{{ r.when }}</td>
+            <td class="num">{{ r.dm }}</td>
+            <td class="num">{{ r.p0_ms }}</td>
+            <td class="num">{{ r.s1400 }}</td>
+            <td class="num">{{ r.gain }}</td>
+            <td class="num">{{ r.snr_expected }}</td>
+            <td><span class="psr-state {{ r.state_cls }}">{{ r.state }}</span>{% if r.note %} <span class="psr-small">{{ r.note }}</span>{% endif %}</td>
+            <td>{% if r.job_id %}<a href="/pulsars/{{ r.job_id|urlencode }}">details</a>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+    <p class="psr-small" style="margin-top:8px;">{{ plan.rows|length }} transit(s) · refresh the page to update · finished transits move to the table below</p>
+    {% else %}
+    <p class="psr-small" style="margin:8px 0 0;">No catalogue pulsar transits the field in the next {{ plan.lookahead }} h{% if psr %} for {{ psr }}{% endif %}.</p>
+    {% endif %}
+    {% endif %}
+</div>

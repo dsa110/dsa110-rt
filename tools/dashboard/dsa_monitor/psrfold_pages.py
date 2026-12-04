@@ -8,7 +8,8 @@ when the service rewrites it).
 
 Routes (Blueprint ``psrfold``, registered from app.py):
 
-  /pulsars                       transits table, newest first (?psr=, ?limit=)
+  /pulsars                       planned transits (plan.json) + transits table,
+                                 newest first (?psr=, ?limit=)
   /pulsars/<job_id>              one transit: plot + DB row + result.json
   /pulsars/img/<job_id>.png      the transit's plot.png (path from the DB,
                                  must resolve under the psrfold root)
@@ -18,6 +19,7 @@ Routes (Blueprint ``psrfold``, registered from app.py):
 Configuration (read per request, so tests can point at a temp tree):
   DSA_PSRFOLD_ROOT  default /dataz/dsa110/operations/psrfold
   DSA_PSRFOLD_DB    default $DSA_PSRFOLD_ROOT/psrfold.sqlite
+  DSA_PSRFOLD_PLAN  default $DSA_PSRFOLD_ROOT/plan.json
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import logging
 import math
 import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -40,7 +43,10 @@ DEFAULT_ROOT = "/dataz/dsa110/operations/psrfold"
 MJD_EPOCH = datetime(1858, 11, 17, tzinfo=timezone.utc)
 DASH = "–"
 RESULT_MAX_BYTES = 1 << 20
-STATES = ("scheduled", "recording", "collected", "folded", "failed", "missing")
+STATES = ("scheduled", "recording", "collected", "folded", "failed", "missing",
+          "cancelled")
+PLAN_STALE_S = 600.0          # the service rewrites plan.json every 30-60 s
+PLAN_MATCH_DAYS = 0.02        # planned transit <-> DB row: same psr, transit within ~29 min
 
 bp = Blueprint("psrfold", __name__)
 
@@ -57,6 +63,11 @@ def psrfold_root() -> str:
 def db_path() -> str:
     return os.environ.get("DSA_PSRFOLD_DB",
                           os.path.join(psrfold_root(), "psrfold.sqlite"))
+
+
+def plan_path() -> str:
+    return os.environ.get("DSA_PSRFOLD_PLAN",
+                          os.path.join(psrfold_root(), "plan.json"))
 
 
 class DbUnavailable(Exception):
@@ -240,6 +251,166 @@ def _kv_items(d: dict) -> list[tuple[str, str]]:
 
 
 # ---------------------------------------------------------------------------
+# Planned transits (plan.json, rewritten by dsart_psrfold every 30-60 s)
+# ---------------------------------------------------------------------------
+
+
+def read_plan() -> tuple[Optional[dict], str]:
+    """``(plan dict, note)``; never raises."""
+    p = plan_path()
+    if not os.path.isfile(p):
+        return None, f"no plan yet at {p} (is dsart_psrfold running?)"
+    try:
+        if os.path.getsize(p) > RESULT_MAX_BYTES:
+            return None, f"{p} is too large to show"
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return None, f"plan unreadable: {exc}"
+    return (d, "") if isinstance(d, dict) else (None, "plan.json is not an object")
+
+
+def fetch_recent(mjd_min: float) -> list[dict]:
+    return _query("SELECT * FROM transits WHERE mjd_transit >= ?", (float(mjd_min),))
+
+
+def _mjd_unix(mjd: Any) -> float:
+    dt = mjd_to_dt(mjd)
+    return math.nan if dt is None else dt.timestamp()
+
+
+def _hms(mjd: Any) -> str:
+    dt = mjd_to_dt(mjd)
+    return DASH if dt is None else dt.strftime("%H:%M:%S")
+
+
+def fmt_span(sec: float) -> str:
+    """``40s`` / ``12m`` / ``1h 05m`` for a span in seconds (negative -> 0)."""
+    if math.isnan(sec):
+        return DASH
+    s = int(round(max(sec, 0.0)))
+    if s < 60:
+        return f"{s}s"
+    h, m = divmod(s // 60, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+def match_db_row(t: dict, rows: list[dict]) -> Optional[dict]:
+    """The DB row of a planned transit: same psr, transit within PLAN_MATCH_DAYS.
+    After a cancel + re-plan there are two; the live (non-cancelled), newest wins."""
+    mt = _num(t.get("mjd_transit"))
+    psr = str(t.get("psr") or "")
+    cands = [r for r in rows if str(r.get("psr") or "") == psr
+             and abs(_num(r.get("mjd_transit")) - mt) <= PLAN_MATCH_DAYS]
+    if not cands:
+        return None
+    return max(cands, key=lambda r: (str(r.get("state")) != "cancelled",
+                                     _num(r.get("updated_unix")) if not math.isnan(
+                                         _num(r.get("updated_unix"))) else -1.0))
+
+
+def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
+              psr: Optional[str] = None) -> dict:
+    """Display model of plan.json: header facts + one row per transit that has not
+    ended yet (ended ones are in the DB table below), joined to its DB state."""
+    gen = _num(plan.get("generated_unix"))
+    age = now_unix - gen if not math.isnan(gen) else math.nan
+    pt = plan.get("pointing") if isinstance(plan.get("pointing"), dict) else {}
+    posting = bool(plan.get("posting"))
+    ncat = plan.get("n_catalog")
+    v = {
+        "generated": (datetime.fromtimestamp(gen, timezone.utc).strftime("%H:%M:%S")
+                      if not math.isnan(gen) else DASH),
+        "age": fmt_span(age),
+        "stale": math.isnan(age) or age > PLAN_STALE_S,
+        "posting": posting,
+        "dec": fmt(plan.get("dec_planned"), ".3f"),
+        "dish_dec": fmt(pt.get("dec_el_deg"), ".3f"),
+        "n_fresh": pt.get("n_fresh"),
+        "reasons": [str(r) for r in (pt.get("reasons") or [])][:6],
+        "n_catalog": ncat if isinstance(ncat, int) else None,
+        "s1400_min": fmt(plan.get("s1400_min_mjy"), ".2g"),
+        "half_width": fmt(plan.get("dec_half_width_deg"), ".1f"),
+        "lookahead": fmt(plan.get("lookahead_h"), ".0f"),
+        "lead": fmt(plan.get("post_lead_min"), ".0f"),
+        "stable_min": fmt(_num(plan.get("stable_min_s")) / 60.0, ".0f"),
+        "rows": [],
+    }
+    for t in plan.get("transits") or []:
+        if not isinstance(t, dict):
+            continue
+        if psr and psr not in (str(t.get("psr")), str(t.get("psr_name"))):
+            continue
+        start, stop = _mjd_unix(t.get("mjd_start")), _mjd_unix(t.get("mjd_stop"))
+        post = _mjd_unix(t.get("mjd_post"))
+        if not math.isnan(stop) and stop <= now_unix:
+            continue
+        row = match_db_row(t, db_rows)
+        if row is not None:
+            state = str(row.get("state") or "unknown")
+        elif not posting:
+            state = "waiting"
+        elif not math.isnan(post) and now_unix >= post:
+            state = "posting"
+        else:
+            state = "planned"
+        if not math.isnan(start) and now_unix < start:
+            when = f"in {fmt_span(start - now_unix)}"
+        elif not math.isnan(stop):
+            when = f"now, {fmt_span(stop - now_unix)} left"
+        else:
+            when = DASH
+        note = ""
+        if row is None and state == "planned" and not math.isnan(post):
+            note = f"job posts in {fmt_span(post - now_unix)}"
+        elif row is None and state == "waiting":
+            note = "posts once the pointing is stable"
+        p0 = _num(t.get("p0_s"))
+        flags = [n for k, n in (("low_dm", "low DM"), ("binary", "binary")) if t.get(k)]
+        v["rows"].append({
+            "psr": str(t.get("psr") or ""),
+            "name": str(t.get("psr_name") or ""),
+            "utc": (mjd_to_dt(t.get("mjd_transit")).strftime("%Y-%m-%d %H:%M:%S")
+                    if mjd_to_dt(t.get("mjd_transit")) else DASH),
+            "window": f"{_hms(t.get('mjd_start'))}–{_hms(t.get('mjd_stop'))}",
+            "dur_min": fmt(_num(t.get("duration_s")) / 60.0, ".1f"),
+            "when": when,
+            "in_progress": not math.isnan(start) and start <= now_unix,
+            "dm": fmt(t.get("dm"), ".2f"),
+            "p0_ms": DASH if math.isnan(p0) else f"{p0 * 1e3:.3f}",
+            "s1400": fmt(t.get("s1400_mjy"), ".2f"),
+            "gain": fmt(t.get("gain_peak"), ".2f"),
+            "snr_expected": fmt(t.get("snr_expected"), ".1f"),
+            "flags": ", ".join(flags),
+            "state": state,
+            "state_cls": state if state in STATES + ("planned", "waiting", "posting")
+            else "unknown",
+            "note": note,
+            "job_id": str(row.get("job_id")) if row is not None else "",
+        })
+    return v
+
+
+def _plan_for_page(psr: Optional[str]) -> tuple[Optional[dict], str]:
+    plan, note = read_plan()
+    if plan is None:
+        return None, note
+    now = time.time()
+    try:
+        recent = fetch_recent(now / 86400.0 + 40587.0 - 1.0)
+    except DbUnavailable:
+        recent = []
+    except Exception:                                         # noqa: BLE001
+        LOG.exception("pulsars: DB read for the plan failed")
+        recent = []
+    try:
+        return plan_view(plan, recent, now, psr), ""
+    except Exception as exc:                                  # noqa: BLE001
+        LOG.exception("pulsars: plan view failed")
+        return None, f"plan could not be shown: {exc}"
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
@@ -263,9 +434,11 @@ def pulsars_index():
     except Exception as exc:                                  # noqa: BLE001
         LOG.exception("pulsars: DB read failed")
         error = f"database read failed: {exc}"
+    plan, plan_note = _plan_for_page(psr)
     resp = make_response(render_template(
         "pulsars.html", active_tab="pulsars", rows=rows, counts=counts,
-        states=STATES, error=error, psr=psr, db=db_path()))
+        states=STATES, error=error, psr=psr, db=db_path(), plan=plan,
+        plan_note=plan_note, plan_file=plan_path()))
     resp.headers["Cache-Control"] = "no-cache"
     return resp
 

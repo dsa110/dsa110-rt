@@ -356,6 +356,44 @@ def test_service_cancels_scheduled_job_when_elcal_runs_and_replans_after(tmp_pat
     assert len(posted) == 1 and posted[0] != jid and posted[0].startswith("J0003+1616_")
 
 
+def test_service_writes_plan_snapshot_for_the_dashboard(tmp_path):
+    clock = Clock(NOW)
+    store = FakeStore()
+    store.point(DEC0, clock.t)
+    soon = _psr_transiting_at(NOW + 1500.0, dec=DEC0 + 0.2, name="J0001+1630")   # posts now
+    later = _psr_transiting_at(NOW + 9000.0, dec=DEC0, name="J0004+1616", w50_ms=float("nan"))
+    svc, db, _ = _service(tmp_path, store, clock, [soon, later])
+    info = svc.step()
+    path = tmp_path / "products" / "plan.json"
+    assert svc.plan_path() == path
+    txt = path.read_text()
+    assert "NaN" not in txt                                 # strict JSON for the browser side
+    snap = json.loads(txt)
+    assert snap["posting"] is True and snap["dec_planned"] == pytest.approx(DEC0)
+    assert snap["n_catalog"] == 2 and snap["generated_unix"] == pytest.approx(NOW)
+    assert [t["psr"] for t in snap["transits"]] == ["J0001+1630", "J0004+1616"]
+    t0, t1 = snap["transits"]
+    assert t0["job_tag"] == info["posted"][0]
+    row = db.get_transit(info["posted"][0])
+    assert t0["snr_expected"] == pytest.approx(row["snr_expected"])
+    assert t0["mjd_post"] == pytest.approx(t0["mjd_start"] - 30.0 / 1440.0)
+    assert t0["mjd_start"] < t0["mjd_transit"] < t0["mjd_stop"]
+    assert t1["w50_ms"] is None and t1["snr_expected"] > 0
+    assert not (tmp_path / "products" / "plan.json.tmp").exists()
+    # pointing unsettled (dishes driving): still planned at the current dec, posting False
+    clock.t += 30
+    store.point(18.3, clock.t, set_unix=clock.t, moving=60)
+    svc.step()
+    snap = json.loads(path.read_text())
+    assert snap["posting"] is False and snap["pointing"]["reasons"]
+    assert snap["generated_unix"] == pytest.approx(clock.t)
+    # dry-run never writes
+    path.unlink()
+    svc_dry, _, _ = _service(tmp_path, store, clock, [soon, later], dry_run=True)
+    svc_dry.step()
+    assert not path.exists()
+
+
 def test_service_collects_done_job_and_times_out_missing(tmp_path):
     clock = Clock(NOW)
     store = FakeStore()
