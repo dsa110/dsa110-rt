@@ -434,6 +434,50 @@ def test_service_collects_done_job_and_times_out_missing(tmp_path):
     assert _jobs_in_etcd(store) == []
 
 
+def test_service_folds_partial_data_of_a_dropped_half(tmp_path):
+    # 2026-12-04: B1933+16's half was dropped mid-transit and psrfold deleted its
+    # 832,896 samples (transit peak included); a dropped half's closed partial
+    # beam.fil is now folded when it covers >= collect.min_partial_s
+    clock = Clock(NOW)
+    store = FakeStore()
+    store.point(DEC0, clock.t)
+    a = _psr_transiting_at(NOW + 1500.0, dec=DEC0, name="J0004+1616")
+    b = _psr_transiting_at(NOW + 1600.0, dec=DEC0 - 0.5, name="J0005+1546")
+    folded = []
+
+    def fake_fold(fil, par, **kw):
+        folded.append(str(fil))
+        return dict(snr=40.0, snr_expected=50.0, efficiency=0.8, best_dm=158.5, best_p=0.36,
+                    tobs_s=430.0, valid_frac=1.0, archive=None)
+    svc, db, node = _service(tmp_path, store, clock, [a, b], fold_fn=fake_fold,
+                             par_fn=lambda n: "PSRJ X\nF0 2\n")
+    svc.cfg["fold"]["plot"] = False
+    posted = svc.step()["posted"]
+    ja, jb = sorted(posted)
+    sa, sb = (store.get_dict("/cmd/psrtrack/" + j) for j in (ja, jb))
+    clock.t = S.mjd_to_unix(max(sa["mjd_stop"], sb["mjd_stop"])) + 90
+    store.point(DEC0, clock.t)
+    store.put_dict(f"/mon/psrtrack/{ja}/s1g1", dict(
+        state="dropped", host="n01", n_samples=832896, mjd_first=sa["mjd_start"],
+        mjd_last=sa["mjd_start"] + 430.0 / 86400.0, path=f"/home/ubuntu/data/psrtrack/{ja}",
+        error="tap over budget (103.63 ms > 3.0 ms for 3 cycles)"))
+    # b: dropped after 20 s (< min_partial_s): failed as before, nothing folded
+    store.put_dict(f"/mon/psrtrack/{jb}/s1g0", dict(
+        state="dropped", host="n01", n_samples=38000, mjd_first=sb["mjd_start"],
+        mjd_last=sb["mjd_start"] + 20.0 / 86400.0, path=f"/home/ubuntu/data/psrtrack/{jb}",
+        error="tap over budget (101.24 ms > 3.0 ms for 3 cycles)"))
+    info = svc.step()
+    assert svc._queued == {ja}
+    assert jb in info["finalised"] and db.get_transit(jb)["state"] == "failed"
+    svc.collect_and_fold(svc._q.get_nowait())
+    row = db.get_transit(ja)
+    assert row["state"] == "folded" and row["snr"] == 40.0 and len(folded) == 1
+    assert row["notes"].startswith("PARTIAL 430 s: s1g1 dropped (tap over budget")
+    assert node.pulled[0][:2] == ("n01.pro.pvt", f"/home/ubuntu/data/psrtrack/{ja}")
+    assert ("n01.pro.pvt", f"/home/ubuntu/data/psrtrack/{ja}") in node.removed
+    assert "/cmd/psrtrack/" + ja not in store.kv
+
+
 def test_node_host_mapping():
     assert SV.node_ssh_host("n13") == "n13.pro.pvt"
     assert SV.node_ssh_host("lxd110h01") == "n01.pro.pvt"

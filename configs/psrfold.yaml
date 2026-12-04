@@ -53,6 +53,7 @@ psrfold:
     node_root: /home/ubuntu/data/psrtrack
     ssh_domain: pro.pvt               # nNN.pro.pvt (zero-padded)
     cleanup_wait_s: 300.0             # cancelled job still 'recording' this long -> remove anyway
+    min_partial_s: 60.0               # no half 'done': fold a dropped half's data if it covers >= this
 
   products:
     root: /dataz/dsa110/operations/psrfold

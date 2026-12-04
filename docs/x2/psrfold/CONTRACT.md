@@ -10,10 +10,16 @@ B1924+16 22:25, J1935+1726 22:33, **B1933+16 (J1935+1616) 22:34** (the
 deadline). Everything deployed and running by **21:30 UTC**.
 
 **Real time first.** The search must never be slowed: the tap is timed every
-cycle, has a hard per-cycle budget and a cap on concurrent jobs, drops jobs
-(lowest expected S/N first) when over budget or when the engine lags, and
-never blocks the cycle loop on I/O or etcd (background threads + bounded
-queues; a full queue drops data and counts it, never waits).
+cycle, has a cap on concurrent jobs (drops the lowest expected S/N first),
+**pauses** while the half's ring lag is above `--psrtrack-budget-lag-ms`
+(600 ms; resumes under `--psrtrack-resume-lag-ms`, 400 ms) with the paused
+rows zero-filled, and never blocks the cycle loop on I/O or etcd (background
+threads + bounded queues; a full queue drops data and counts it, never
+waits). Revised 2026-12-04: lag/budget used to DROP the job, and C2 cutout
+builds on the same GPU (lag 1-3 s, tap timer ~100 ms, search in real time)
+lost B1916+14, J1935+1726 and B1933+16. psrfold folds a dropped half's
+partial beam.fil (>= `collect.min_partial_s`, 60 s; transit notes start
+`PARTIAL`) instead of deleting it.
 
 ## Roles (single-owner files; nobody commits -- the integrator does)
 

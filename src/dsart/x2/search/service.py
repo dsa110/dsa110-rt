@@ -572,16 +572,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="run the pulsar track tap (default off)")
     p.add_argument("--psrtrack-dir", default="/home/ubuntu/data/psrtrack")
     p.add_argument("--psrtrack-budget-ms", type=float, default=3.0,
-                   help="per-cycle tap cost (host or GPU) above which, for 3 cycles in a row, "
-                        "the lowest-priority job is dropped")
+                   help="per-cycle tap cost (host or GPU) reported as over budget (telemetry; "
+                        "ring lag, not this, pauses the tap)")
     p.add_argument("--psrtrack-max-jobs", type=int, default=8, help="concurrent jobs per half")
     p.add_argument("--psrtrack-poll-s", type=float, default=5.0, help="etcd job poll period")
     p.add_argument("--psrtrack-budget-lag-ms", type=float, default=600.0,
-                   help="a cycle counts over budget only while the half's ring lag is also above "
+                   help="the tap pauses (rows zero-filled) while the half's ring lag is above "
                         "this (normal 190-260 ms)")
-    p.add_argument("--psrtrack-lag-drop-ms", type=float, default=3000.0,
-                   help="ring lag above which (3 cycles in a row) a job is dropped; a "
-                        "lag-recovery seek drops one at once")
+    p.add_argument("--psrtrack-resume-lag-ms", type=float, default=400.0,
+                   help="a paused tap resumes once the ring lag is back under this")
+    p.add_argument("--psrtrack-lag-drop-ms", type=float, default=None,
+                   help="deprecated, ignored (2026-12-04: lag pauses the tap, never drops a job)")
     p.add_argument("--log-level", default="INFO")
     a = p.parse_args(argv)                  # strict: a stray (e.g. 1x) argument fails loudly
     logging.basicConfig(level=getattr(logging, a.log_level.upper(), logging.INFO))
@@ -718,7 +719,7 @@ def start_psr_tap(svc: "OwnerService", a, *, node: str, geom: dict, clock: "MjdC
                                             budget_ms=float(a.psrtrack_budget_ms),
                                             max_jobs=int(a.psrtrack_max_jobs),
                                             budget_lag_ms=float(a.psrtrack_budget_lag_ms),
-                                            lag_drop_ms=float(a.psrtrack_lag_drop_ms)),
+                                            resume_lag_ms=float(a.psrtrack_resume_lag_ms)),
                      sid=svc.sid, g=svc.g, host=node, cell_rad=float(geom["cell_l_rad"]),
                      mjd_of_native=clock.mjd_of_native, jobs=link.snapshot,
                      publish=link.publish, lag_fn=lag)

@@ -294,12 +294,12 @@ the same code because the default kernel is `nearest`.
 
 ## 7. Related follow-ups found tonight (psrfold; independent of KB)
 
-1. **Tap lag-drop is too strict.** B1842+14 (12-04 21:44) was dropped on s1g0 at 3.05 s
-   lag, caused by back-to-back C2 cutout builds (pre-existing; recovered with 0 seeks).
-   - Change to *pause*: skip writing, record a gap, resume when the lag recovers. Drop only
-     if the lag persists for more than N s or a seek happens.
-   - Keep and fold partial data: today the node directory is removed and the job is
-     `failed`.
+1. **Tap lag-drop is too strict. IMPLEMENTED 12-04 (pause/resume + partial folding; see
+   docs/x2/psrfold/CONTRACT.md); deploy pending.** B1842+14 (21:44) was dropped on s1g0 at
+   3.05 s lag. B1916+14, J1935+1726 and B1933+16 (22:15–22:42) were then dropped as "tap
+   over budget" during C2 cutout builds: the tap timer read ~100 ms and the lag was over
+   600 ms, but there were 0 seeks and cubes were 1.0000. psrfold then deleted the partial
+   data, including 832,896 samples of B1933+16.
 2. Exact production response map in `expected.py` (A8, first part).
 3. Deploy 525c97f (nodata accounting) with the next node update.
 4. Investigate the post-arm blind period (corr NO_DATA codes flagged present for 4–7 min).

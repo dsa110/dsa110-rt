@@ -30,11 +30,17 @@ Real time first: the tap runs at the END of the cycle (after the engine's
 last host<->device sync), on the engine's compute stream, as one batched
 matmul per DM (all its jobs); the device result goes to pinned host memory
 non-blocking and a writer thread waits on its event. Per-cycle cost is timed
-(host wall + CUDA events read the next cycle without a sync); over
-``budget_ms`` for 3 consecutive cycles while the half lags (> ``budget_lag_ms``), or a lag-recovery seek / sustained
-ring lag, drops the lowest-``priority`` job. A full writer queue drops rows
-(counted; the gap is zero-filled so time stays contiguous). Any exception
-fails only the affected job(s) and never leaves :meth:`PsrTap.on_cycle`.
+(host wall + CUDA events read the next cycle without a sync) and reported.
+The tap PAUSES while the half's ring lag is above ``budget_lag_ms`` (it costs
+the cycle nothing then) and resumes once the lag is back under
+``resume_lag_ms``; the paused rows, like a lag-recovery seek's skipped rows,
+become a zero-filled gap so time stays contiguous. Lag never drops a job
+(2026-12-04: C2 cutout builds on the same GPU pushed the lag past 600 ms and
+the measured tap time to ~100 ms while the search kept real time; the old
+drop rule lost B1916+14, J1935+1726 and B1933+16). Only the ``max_jobs`` cap
+drops (lowest ``priority`` first). A full writer queue drops rows (counted;
+zero-filled). Any exception fails only the affected job(s) and never leaves
+:meth:`PsrTap.on_cycle`.
 """
 from __future__ import annotations
 
@@ -313,16 +319,16 @@ class DmTapGeom:
 @dataclass
 class TapConfig:
     out_dir: str = "/home/ubuntu/data/psrtrack"
+    #: per-cycle tap cost (host or GPU, ms) above which the cycle is counted in
+    #: ``over_budget_cycles`` (telemetry only: lag, not this, pauses the tap; the
+    #: GPU time is inflated by anything else on the GPU, e.g. a cutout build)
     budget_ms: float = 3.0
-    #: a cycle counts over budget only while the half also lags (ring lag above
-    #: this; normal is 190-260 ms): 2026-12-04 a C2 cutout build on the same GPU
-    #: inflated the tap's measured time to ~100 ms with the search keeping real
-    #: time (no lag, no seek) and the budget rule dropped the job
+    #: pause the tap while the half's ring lag is above this (normal 190-260 ms;
+    #: C2 cutout builds push it to 1-3 s for a few seconds), resume once it is
+    #: back under ``resume_lag_ms``
     budget_lag_ms: float = 600.0
+    resume_lag_ms: float = 400.0
     max_jobs: int = 8
-    over_budget_cycles: int = 3
-    lag_drop_ms: float = 3000.0
-    lag_cycles: int = 3
     queue_items: int = 256              # writer queue (cycle batches); full -> rows dropped
     positions_every_s: float = 1.0
     status_every_s: float = 5.0
@@ -347,6 +353,7 @@ class JobRun:
     n_nodata_chan: Optional[np.ndarray] = None   # ring-valid but all-zero (NO_DATA) samples
     gap_rows: int = 0
     dropped_rows: int = 0               # queue-full drops (zero-filled)
+    paused_cycles: int = 0              # cycles the tap paused on ring lag (zero-filled gap)
     tap_ms_max: float = 0.0
     positions: list = field(default_factory=list)
     last_pos_mjd: float = -1e30
@@ -387,12 +394,12 @@ class PsrTap:
         self._pend_ev: list = []                  # previous cycle's (start, end) CUDA events
         self.last_host_ms = 0.0
         self.last_gpu_ms = 0.0
-        self._n_over = 0
-        self._n_lag = 0
+        self.last_lag_ms = 0.0
+        self.paused = False
         self._seeks0: Optional[int] = None
-        self.counters = dict(cycles=0, errors=0, dropped_rows=0, dropped_budget=0,
-                             dropped_lag=0, dropped_max_jobs=0, cancelled=0, done=0, failed=0,
-                             dropped=0)
+        self.counters = dict(cycles=0, errors=0, dropped_rows=0, over_budget_cycles=0,
+                             pauses=0, paused_cycles=0, seeks=0, dropped_max_jobs=0,
+                             cancelled=0, done=0, failed=0, dropped=0)
         self._last_err_log = 0.0
         # static tables for every owned DM up front (and on the device: no H2D
         # of them, and no first-use sync, inside a cycle)
@@ -453,6 +460,7 @@ class PsrTap:
         """For the half's mon key (another thread: copies, never iterates live state)."""
         return dict(jobs_recording=len(self.runs), tap_host_ms=round(self.last_host_ms, 3),
                     tap_gpu_ms=round(self.last_gpu_ms, 3), queue=self._n_data,
+                    paused=bool(self.paused), lag_ms=round(self.last_lag_ms, 1),
                     **dict(self.counters))
 
     # ------------------------------------------------------------------
@@ -465,7 +473,10 @@ class PsrTap:
             self._policy()
             self._refresh(int(k))
             if self.runs:
-                self._tap(int(k))
+                if self.paused:
+                    self._paused_cycle()
+                else:
+                    self._tap(int(k))
         except Exception as exc:                           # noqa: BLE001
             self.counters["errors"] += 1
             now = time.monotonic()
@@ -494,6 +505,8 @@ class PsrTap:
         self.last_gpu_ms = tot if done else max(tot, 2.0 * float(self.cfg.budget_ms))
 
     def _policy(self) -> None:
+        """Pause / resume the tap on the half's ring lag (hysteresis). Never drops a job:
+        a paused tap costs the cycle nothing, and its rows become a zero-filled gap."""
         cfg = self.cfg
         lag_ms, seeks = 0.0, None
         if self.lag_fn is not None:
@@ -501,31 +514,33 @@ class PsrTap:
                 lag_ms, seeks = self.lag_fn()
             except Exception:                              # noqa: BLE001
                 lag_ms, seeks = 0.0, None
-        over = (max(self.last_host_ms, self.last_gpu_ms) > float(cfg.budget_ms)
-                and float(lag_ms) > float(cfg.budget_lag_ms))
-        self._n_over = self._n_over + 1 if (over and self.runs) else 0
-        self._n_lag = self._n_lag + 1 if (float(lag_ms) > cfg.lag_drop_ms and self.runs) else 0
-        seek = False
+        lag_ms = float(lag_ms)
+        self.last_lag_ms = lag_ms
+        if self.runs and max(self.last_host_ms, self.last_gpu_ms) > float(cfg.budget_ms):
+            self.counters["over_budget_cycles"] += 1
         if seeks is not None:
-            seek = self._seeks0 is not None and int(seeks) > self._seeks0
+            if self._seeks0 is not None and int(seeks) > self._seeks0:
+                self.counters["seeks"] += 1                # skipped rows: zero-filled gap
             self._seeks0 = int(seeks)
-        if not self.runs:
-            return
-        why = None
-        if self._n_over >= int(cfg.over_budget_cycles):
-            why = (f"tap over budget ({max(self.last_host_ms, self.last_gpu_ms):.2f} ms > "
-                   f"{cfg.budget_ms} ms for {self._n_over} cycles)")
-            self.counters["dropped_budget"] += 1
-        elif seek or self._n_lag >= int(cfg.lag_cycles):
-            why = "search lagging" + (" (lag-recovery seek)" if seek else f" ({lag_ms:.0f} ms)")
-            self.counters["dropped_lag"] += 1
-        if why is None:
-            return
-        jid = min(self.runs, key=lambda j: (self.runs[j].job.priority, j))
-        _LOG.warning("psrtrack: dropping job %s (priority %.1f): %s", jid,
-                     self.runs[jid].job.priority, why)
-        self._finish(jid, "dropped", why)
-        self._n_over = self._n_lag = 0
+        if not self.paused and lag_ms > float(cfg.budget_lag_ms):
+            self.paused = True
+            self.counters["pauses"] += 1
+            if self.runs:
+                _LOG.info("psrtrack: pausing %d job(s): ring lag %.0f ms > %.0f ms (last tap "
+                          "%.1f ms)", len(self.runs), lag_ms, cfg.budget_lag_ms,
+                          max(self.last_host_ms, self.last_gpu_ms))
+        elif self.paused and lag_ms <= float(cfg.resume_lag_ms):
+            self.paused = False
+            if self.runs:
+                _LOG.info("psrtrack: resuming %d job(s): ring lag %.0f ms", len(self.runs), lag_ms)
+
+    def _paused_cycle(self) -> None:
+        self.counters["paused_cycles"] += 1
+        now = time.monotonic()
+        for r in self.runs.values():
+            r.paused_cycles += 1
+            if now - r.last_status >= self.cfg.status_every_s:
+                self._publish_status(r)
 
     # -- job set ----------------------------------------------------------
     def _refresh(self, k: int) -> None:
@@ -813,6 +828,7 @@ class PsrTap:
             ref_freqs_mhz=[float(x) for x in refs], cell_rad=self.cell, n_grid=self.N,
             positions=r.positions, tap_ms_max=float(r.tap_ms_max),
             dropped_rows=int(r.dropped_rows), gap_rows=int(r.gap_rows),
+            paused_cycles=int(r.paused_cycles),
             units="engine image units (sum over channels at the fine DM's stage-2 shifts = the "
                   "search image pixel value)",
             channel_order="channel c = stream g*n_sub + s, descending frequency; times = arrival "
@@ -840,7 +856,8 @@ class PsrTap:
                      mjd_first=float(r.tstart),
                      mjd_last=float(r.tstart + r.n_samples * r.tsamp / 86400.0),
                      tap_ms_max=float(r.tap_ms_max), dropped_rows=int(r.dropped_rows),
-                     gap_rows=int(r.gap_rows),
+                     gap_rows=int(r.gap_rows), paused_cycles=int(r.paused_cycles),
+                     paused=bool(self.paused),
                      nodata_frac=(float(r.n_nodata_chan.sum()) / max(1, r.n_nodata_chan.size)
                                   / max(1, r.n_samples)) if r.n_nodata_chan is not None else 0.0)
         return p

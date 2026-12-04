@@ -93,7 +93,7 @@ DEFAULTS: Dict[str, Any] = {
     "loop": {"active_s": 30.0, "idle_s": 60.0},
     "collect": {"grace_s": 60.0, "done_timeout_min": 10.0, "rsync_timeout_s": 1800.0,
                 "node_root": "/home/ubuntu/data/psrtrack", "ssh_domain": "pro.pvt",
-                "cleanup_wait_s": 300.0, "max_attempts": 3},
+                "cleanup_wait_s": 300.0, "max_attempts": 3, "min_partial_s": 60.0},
     "products": {"root": "/dataz/dsa110/operations/psrfold",
                  "db": "/dataz/dsa110/operations/psrfold/psrfold.sqlite",
                  "fil_retention_days": 14.0, "retention_every_s": 3600.0,
@@ -559,8 +559,26 @@ class PsrFoldService:
                 self.db.upsert_job(jid, host=host, node_path=v.get("path"))
                 self.enqueue(jid)
                 continue
+            # no half finished the window: fold a dropped half's partial data rather
+            # than delete it (2026-12-04: 832,896 samples of B1933+16, the transit
+            # peak included, were removed after a drop)
+            timed_out = after >= float(c["done_timeout_min"]) * 60.0
+            part = self._partial_half(st)
+            if part is not None and ("recording" not in states or timed_out):
+                k, v, secs = part
+                host = node_ssh_host(v.get("host", ""), k, c["ssh_domain"])
+                self.db.upsert_job(jid, host=host, node_path=v.get("path"))
+                notes = str(row.get("notes") or "")
+                if not notes.startswith("PARTIAL"):
+                    notes = (f"PARTIAL {secs:.0f} s: {k} {v.get('state')} "
+                             f"({v.get('error', '')}); {notes}")[:500]
+                    self.db.upsert_transit(jid, notes=notes)
+                LOG.warning("%s: no half finished; folding %.0f s of partial data from %s (%s: %s)",
+                            jid, secs, k, v.get("state"), v.get("error", ""))
+                self.enqueue(jid)
+                continue
             all_bad = bool(states) and states <= {"failed", "dropped", "cancelled"}
-            if after < float(c["done_timeout_min"]) * 60.0 and not all_bad:
+            if not timed_out and not all_bad:
                 continue
             # timed out, or every half reported failed / dropped
             if states & {"failed", "dropped", "cancelled"}:
@@ -576,6 +594,24 @@ class PsrFoldService:
                 self.db.upsert_job(jid, key_deleted=1, cleanup_pending=1)
             self.db.upsert_transit(jid, state=state, notes=note)
             info["finalised"].append(jid)
+
+    def _partial_half(self, st: Mapping[str, dict]) -> Optional[Tuple[str, dict, float]]:
+        """The half with the longest usable partial recording: a ``dropped`` job (or one
+        ``failed`` because its search half stopped) whose closed beam.fil covers at
+        least ``collect.min_partial_s``. Other failures (start / write errors) and
+        cancelled jobs (pointing changed) are never folded."""
+        min_s = float(self.cfg["collect"].get("min_partial_s", 60.0))
+        best = None
+        for k, v in st.items():
+            state, err = v.get("state"), str(v.get("error") or "")
+            if not (state == "dropped" or (state == "failed" and err.startswith("search half stopped"))):
+                continue
+            if int(v.get("n_samples") or 0) <= 0:
+                continue
+            secs = (float(v.get("mjd_last") or 0.0) - float(v.get("mjd_first") or 0.0)) * 86400.0
+            if secs >= min_s and (best is None or secs > best[2]):
+                best = (k, v, secs)
+        return best
 
     def _cleanup_cancelled(self, now: float) -> None:
         """Remove node directories of cancelled / failed jobs once the tap closed them."""

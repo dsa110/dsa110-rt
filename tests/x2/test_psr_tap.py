@@ -359,26 +359,37 @@ def test_job_vanished_before_start_never_starts(tmp_path):
     assert not puts
 
 
-def test_budget_drops_lowest_priority_first(tmp_path):
+def test_lag_pauses_the_tap_and_never_drops(tmp_path):
+    # 2026-12-04: C2 cutout builds pushed the ring lag past 600 ms (and the tap's
+    # measured GPU time to ~100 ms) while the search kept real time; the old rule
+    # dropped B1916+14, J1935+1726 and B1933+16. Now the tap pauses (zero-filled
+    # gap) and resumes with hysteresis; no job is dropped.
     plan, ring, sky, eng, _ = _setup()
     spec = plan.dms[0]
-    src = _Src([_job("hi", 5, 20, prio=100.0), _job("lo", 17, 9, prio=1.0),
-                _job("mid", 12, 23, prio=50.0)])
-    tap, puts = _tap(eng, tmp_path, src, budget_ms=0.0)       # always over budget
-    tap.lag_fn = lambda: (1000.0, 0)                          # ... while the half lags (> 600 ms)
-    sky.fill(ring, spec, 0, 10 * spec.hop)
-    states = []
+    src = _Src([_job("hi", 5, 20, prio=100.0), _job("lo", 17, 9, prio=1.0)])
+    tap, puts = _tap(eng, tmp_path, src, budget_ms=0.0)       # always "over budget"
+    lag = {0: 250.0, 1: 250.0, 2: 1000.0, 3: 500.0, 4: 3050.0, 5: 390.0, 6: 250.0, 7: 250.0}
+    k_now = [0]
+    tap.lag_fn = lambda: (lag[k_now[0]], 0)
+    sky.fill(ring, spec, 0, 9 * spec.hop + spec.max_neg)
+    paused = []
     for k in range(8):
+        k_now[0] = k
         eng.process_cycle(k)
-        states.append(sorted(tap.runs))
-    tap._drain()
-    assert states[0] == ["hi", "lo", "mid"]
-    assert json.loads((tmp_path / "lo" / "beam.json").read_text())["state"] == "dropped"
-    first_mid = [i for i, s in enumerate(states) if "mid" not in s]
-    first_lo = [i for i, s in enumerate(states) if "lo" not in s]
-    assert first_lo and first_mid and first_lo[0] < first_mid[0]
-    assert puts[status_key("lo", 13, 1)]["state"] == "dropped"
+        assert sorted(tap.runs) == ["hi", "lo"]
+        paused.append(tap.paused)
+    # pause at 1000 ms, stay paused at 500 (> resume 400) and 3050, resume at 390
+    assert paused == [False, False, True, True, True, False, False, False]
+    assert tap.counters["pauses"] == 1 and tap.counters["paused_cycles"] == 3
+    assert tap.counters["dropped"] == 0 and tap.counters["over_budget_cycles"] > 0
+    assert puts[status_key("lo", 13, 1)]["state"] == "recording"
     tap.stop()
+    for jid in ("hi", "lo"):
+        _h, f, m = _beam(tmp_path, jid)
+        assert m["paused_cycles"] == 3 and m["gap_rows"] == 3 * spec.hop
+        assert f.shape[0] == 8 * spec.hop                    # time stays contiguous
+        assert np.all(f[2 * spec.hop:5 * spec.hop] == 0.0)
+        assert np.any(f[:2 * spec.hop] != 0.0) and np.any(f[5 * spec.hop:] != 0.0)
 
 
 def test_over_budget_without_lag_keeps_jobs(tmp_path):
@@ -392,12 +403,12 @@ def test_over_budget_without_lag_keeps_jobs(tmp_path):
     sky.fill(ring, spec, 0, 10 * spec.hop)
     for k in range(8):
         eng.process_cycle(k)
-        assert sorted(tap.runs) == ["hi", "lo"]
-    assert tap.counters["dropped_budget"] == 0
+        assert sorted(tap.runs) == ["hi", "lo"] and not tap.paused
+    assert tap.counters["dropped"] == 0 and tap.counters["pauses"] == 0
     tap.stop()
 
 
-def test_max_jobs_and_lag_seek_drop(tmp_path):
+def test_max_jobs_drop_and_seek_gap(tmp_path):
     plan, ring, sky, eng, _ = _setup()
     spec = plan.dms[0]
     src = _Src([_job("a", 5, 20, prio=3.0), _job("b", 17, 9, prio=2.0), _job("c", 12, 23, prio=1.0)])
@@ -411,14 +422,14 @@ def test_max_jobs_and_lag_seek_drop(tmp_path):
     eng.process_cycle(1)
     seeks[0] = 1                                             # a lag-recovery seek
     eng.process_cycle(3)
-    assert sorted(tap.runs) == ["a"]
+    assert sorted(tap.runs) == ["a", "b"]                    # a seek no longer drops a job
+    assert tap.counters["seeks"] == 1
     tap.stop()
-    m = json.loads((tmp_path / "b" / "beam.json").read_text())
-    assert m["state"] == "dropped" and "lag" in m["error"]
-    # the seek's skipped cycle 2 is zero-filled in "a": time stays contiguous
-    _h, fa, ma = _beam(tmp_path, "a")
-    assert fa.shape[0] == 4 * spec.hop and ma["gap_rows"] == spec.hop
-    assert np.all(fa[2 * spec.hop:3 * spec.hop] == 0.0)
+    # the seek's skipped cycle 2 is zero-filled: time stays contiguous
+    for jid in ("a", "b"):
+        _h, f, m = _beam(tmp_path, jid)
+        assert f.shape[0] == 4 * spec.hop and m["gap_rows"] == spec.hop
+        assert np.all(f[2 * spec.hop:3 * spec.hop] == 0.0)
 
 
 def test_tap_exception_fails_job_never_the_cycle(tmp_path, monkeypatch):
@@ -723,5 +734,5 @@ def test_gpu_tap_production_size_equals_cpu_and_engine_image_and_fits_budget(tmp
                     pred = fil[idx, np.arange(spec.n_stream)[None, :]].astype(np.float64).sum(1)
                     got = img[np.mod(t, st.R_img), f, r * Ng + c].astype(np.float64)
                     np.testing.assert_allclose(pred, got, rtol=3e-3, atol=5e-3)
-        assert not any(tap.counters[key] for key in ("errors", "dropped_rows", "dropped_budget"))
+        assert not any(tap.counters[key] for key in ("errors", "dropped_rows", "dropped", "pauses"))
         assert float(np.median(host_ms[1:])) < 3.0 and float(np.max(gpu_ms[2:])) < 3.0
