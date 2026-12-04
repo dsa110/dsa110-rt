@@ -87,6 +87,15 @@ class CubeVetoThresholds:
     # SNR 11.4, so injections do NOT probe the 8-11 sigma band. The
     # threshold is set from the tz/SNR ratio, not measured there.
     r10_tz_trig_sigma: float = 8.0     # cube must confirm at >= this
+    #: 2026-12-04 (user): R10 OFF on 2x. tz_trig is the robust z of the
+    #: per-sample (width-1) image MAXIMUM, so a burst of width w shows
+    #: ~S/sqrt(w) per sample against a ~4 sigma max-of-noise floor: the
+    #: 8-sigma cut means detector S/N ~3 at w1 but ~21 at w32 -- a
+    #: threshold that rises with width. The matched version (boxcarred
+    #: trigger-pixel z, R12's ``core``) is ~0.85-1.0 x S/N for sky R10
+    #: rejects and injections alike, so it cannot replace it. Disabled,
+    #: R10 still leaves a "would fire" note.
+    r10_enabled: bool = True
 
     # R11 non-Gaussian-noise veto. Thresholds sit an order of magnitude
     # above the clean-half population (0.00 +/- 0.03 and ~5e-4) and well
@@ -294,7 +303,11 @@ def decide(
     # deletion. test_r10_fires_on_a_coherent_but_unconfirmed_trigger
     # guards this specific case.
     if metrics.tz_trig < th.r10_tz_trig_sigma:
-        fired.append("R10_cube_unconfirmed")
+        if th.r10_enabled:
+            fired.append("R10_cube_unconfirmed")
+        else:
+            notes.append("R10 would fire (tz_trig %.1f < %.1f) but is disabled"
+                         % (metrics.tz_trig, th.r10_tz_trig_sigma))
 
     # R11 broad candidate in a demonstrably non-Gaussian half.
     # Interference correlated on ~10 ms scales makes broad features, not

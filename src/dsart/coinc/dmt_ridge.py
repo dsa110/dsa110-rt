@@ -44,7 +44,8 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 __all__ = ["RidgeConfig", "RidgeFeatures", "ridge_features", "slope_of_freq", "freq_of_slope",
-           "dm_time_from_cutouts", "boxcar_rows", "robust_rows", "event_ridge", "narrowband_verdict"]
+           "dm_time_from_cutouts", "boxcar_rows", "robust_rows", "event_ridge", "narrowband_verdict",
+           "r12_bw_max"]
 
 K_DM_MS_GHZ2 = 4.148808          # ms GHz^2 cm^3 / pc
 NU_LO_MHZ = 1311.28              # 2x time reference (bottom of the processed band)
@@ -313,6 +314,21 @@ def narrowband_verdict(f: RidgeFeatures, *, bw_max_mhz: float = 6.0, f_min: floa
     ``bw_fit_mhz == 0`` means no line was found.
     """
     return bool(f.ok and 0.0 < f.bw_fit_mhz <= bw_max_mhz and f.f_fit >= f_min and f.fit_sigma >= sigma_min)
+
+
+def r12_bw_max(bw_max_mhz: float, width: int, *, width_ref: float = 0.0,
+               cap_mhz: float = 0.0) -> float:
+    """R12's bandwidth cut at trigger width ``width`` (T_ext samples).
+
+    The in-focus DM range of a line is w nu^3 / (2 k B), so for a wide
+    trigger a narrow line fits a larger B. ``width_ref`` > 0 scales the cut
+    as bw_max * sqrt(max(1, w / width_ref)), capped at ``cap_mhz`` (> 0);
+    ``width_ref`` 0 = flat. 2026-12-04: 10 * sqrt(w/4) capped at 16 MHz.
+    """
+    if width_ref <= 0 or width <= 0:
+        return float(bw_max_mhz)
+    b = float(bw_max_mhz) * max(1.0, float(width) / float(width_ref)) ** 0.5
+    return min(b, float(cap_mhz)) if cap_mhz > 0 else b
 
 
 def event_ridge(event_dir, *, kind: str = "pix", cfg: RidgeConfig = RidgeConfig()):

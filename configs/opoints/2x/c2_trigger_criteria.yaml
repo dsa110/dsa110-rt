@@ -105,7 +105,7 @@ trigger_classes:
       dm_galactic_fraction_min: 0.75
     action: dump_all_gpus
     holdoff_s: 30.0
-    holdoff_group: bright_frb_extragalactic   # shared with wide_frb_extragalactic
+    holdoff_group: bright_frb_extragalactic   # wide waits on it one-way (holdoff_after)
 
   - name: wide_frb_extragalactic
     description: >-
@@ -123,8 +123,17 @@ trigger_classes:
       (events = dumps >= 30 s apart): sky events 160 (old criteria) -> 115
       at S/N 14 -> 76 at S/N 20 (-53%); injection events 200 -> 191 (the
       lost ones are wide injections at S/N 14-20).
+      2026-12-04 (user): back to 14, together with C3 R10 OFF + a width-
+      scaled R12 (10*sqrt(w/4), cap 16 MHz). At 20 C3 R10 (a width-1
+      image-max S/N) could not pass a real 16.8 ms burst below ~21 sigma
+      anyway; with it gone, sky w16/w32 dumps at 20-25 sigma are kept
+      3/104 (R12 takes the 1313-1350 MHz emitter lines), so 14 should add
+      ~2-3 C3 KEEPs/day. Replay 12-02 15:00 .. 12-04 15:30 (48.5 h,
+      injections/elcal excluded): +93 wide dumps/day; 34/61 (8.4 ms) and
+      30/61 (16.8 ms) wide injections since 11-09 were missed_c2 at
+      observed S/N 14-20.
     require:
-      snr_max_min: 20.0
+      snr_max_min: 14.0
       n_events_min: 1
       n_search_nodes_min: 1
       dm_median_min_pc_cc: 115.0
@@ -136,10 +145,15 @@ trigger_classes:
       dm_galactic_fraction_min: 0.75
     action: dump_all_gpus
     holdoff_s: 30.0
-    # One holdoff clock with bright_frb_extragalactic (they were one class
-    # before the split): a burst whose detections cluster into a narrow and
-    # a wide cluster 14 ms apart was dumped twice (261111kzsk + bvxk).
-    holdoff_group: bright_frb_extragalactic
+    # 2026-11-11..12-04 this shared one holdoff clock with
+    # bright_frb_extragalactic (a burst whose detections cluster into a
+    # narrow and a wide cluster 14 ms apart was dumped twice: 261111kzsk +
+    # bvxk). At S/N 14 the (mostly RFI) wide fires would blind the narrow
+    # classes ~3% of the time, so 2026-12-04 the holdoff is ONE-WAY: wide
+    # waits 30 s after a bright or faint dump, a wide dump does not hold
+    # them off. A narrow cluster arriving after a wide dump of the same
+    # burst can still dump a second time (duplicate, not a loss).
+    holdoff_after: [bright_frb_extragalactic, faint_frb_extragalactic]
 
   - name: faint_frb_extragalactic
     description: >-

@@ -179,7 +179,8 @@ def test_r12_errors_never_break_the_decision(tmp_path: Path, keep_everything, mo
 
 def test_config(tmp_path: Path) -> None:
     two = c3mod.C3Config.from_yaml(REPO / "configs" / "opoints" / "2x" / "dsart_search_rt.yaml").r12
-    assert two.enabled and two.mode == "reject" and two.bw_max_mhz == 6.0 and two.f_min == 0.45
+    assert two.enabled and two.mode == "reject" and two.bw_max_mhz == 10.0 and two.f_min == 0.45
+    assert two.bw_width_ref == 4.0 and two.bw_max_cap_mhz == 16.0          # 2026-12-04
     assert two.plane == "pix" and two.archive_dir == "/dataz/dsa110/operations/c3/dmt"
     one = c3mod.C3Config.from_yaml(REPO / "configs" / "dsart_search_rt.yaml").r12
     assert not one.enabled
@@ -187,3 +188,24 @@ def test_config(tmp_path: Path) -> None:
         c3mod.R12Config.from_dict({"mode": "delete"})
     assert c3mod._r12_note({}) == ""
     assert c3mod._r12_note({"ok": False, "reason": "no cutouts"}) == " r12=n/a(no cutouts)"
+
+
+def test_bandwidth_cut_scales_with_width() -> None:
+    # 2026-12-04: min(16, 10 * sqrt(max(1, w/4))); width_ref 0 = flat (old behaviour)
+    cut = lambda w: R.r12_bw_max(10.0, w, width_ref=4.0, cap_mhz=16.0)
+    assert [round(cut(w), 2) for w in (1, 2, 4, 8, 16, 32, 64)] == [10, 10, 10, 14.14, 16, 16, 16]
+    assert R.r12_bw_max(6.0, 32) == 6.0 and R.r12_bw_max(6.0, 0, width_ref=4.0) == 6.0
+    assert c3mod.R12Config().bw_width_ref == 0.0                     # default: flat 6 MHz
+
+
+def test_service_applies_the_width_scaled_cut(tmp_path: Path, keep_everything) -> None:
+    svc = _service(tmp_path, mode="reject")
+    import dataclasses
+    svc._cfg = dataclasses.replace(svc._cfg, r12=c3mod.R12Config(
+        enabled=True, mode="reject", bw_max_mhz=10.0, bw_width_ref=4.0, bw_max_cap_mhz=16.0,
+        archive_dir=str(tmp_path / "dmt")))
+    _event(tmp_path / "c", "261112narr", narrow=True)
+    rec = svc.process_event("261112narr")
+    th = rec["r12"]["thresholds"]
+    assert th["width"] == 2 and th["bw_max_eff_mhz"] == 10.0                  # w2 -> base cut
+    assert rec["action"] == "REJECT"

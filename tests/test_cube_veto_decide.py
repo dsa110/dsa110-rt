@@ -85,6 +85,16 @@ def test_r10_cube_unconfirmed() -> None:
     assert not d.keep and "R10_cube_unconfirmed" in d.rules_fired
 
 
+def test_r10_can_be_disabled_and_leaves_a_note() -> None:
+    # 2026-12-04: R10 off on 2x (a width-1 image-max S/N; threshold rises with width)
+    d = decide(_clean_metrics(tz_trig=3.0), is_injection=False,
+               thresholds=CubeVetoThresholds(r10_enabled=False))
+    assert d.keep and d.rules_fired == () and "R10 would fire (tz_trig 3.0 < 8.0)" in d.notes
+    d = decide(_clean_metrics(tz_trig=3.0, t_shift=999), is_injection=False,
+               thresholds=CubeVetoThresholds(r10_enabled=False, r2_t_shift_samples=30))
+    assert not d.keep and "R10_cube_unconfirmed" not in d.rules_fired
+
+
 def test_thresholds_respected() -> None:
     # With a stricter R1 threshold, a previously-clean offset now trips.
     th = CubeVetoThresholds(r1_img_off_px=0.5)

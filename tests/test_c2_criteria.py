@@ -446,6 +446,65 @@ trigger_classes:
     assert ev.evaluate(wide).name == "wide"
 
 
+def test_criteria_holdoff_after_is_one_way(tmp_path: Path) -> None:
+    """2026-12-04: wide waits after a narrow dump (no duplicate of one burst),
+    but a wide dump no longer blinds the narrow classes."""
+    p = tmp_path / "c.yaml"
+    _write(p, """
+trigger_classes:
+  - name: narrow
+    require:
+      snr_max_min: 12.0
+      width_median_max_samples: 8
+    action: dump_all_gpus
+    holdoff_s: 30.0
+    holdoff_group: bright
+  - name: wide
+    require:
+      snr_max_min: 14.0
+      width_median_min_samples: 9
+    action: dump_all_gpus
+    holdoff_s: 30.0
+    holdoff_after: [bright, faint]
+  - name: faint
+    require:
+      snr_max_min: 11.0
+      snr_max_max: 11.99
+    action: dump_all_gpus
+    holdoff_s: 30.0
+  - name: log_only
+    require:
+      n_events_min: 1
+    action: log_only
+""")
+    clock = {"t": 100.0}
+    ev = CriteriaEvaluator(p, now=lambda: clock["t"])
+    assert {c.name: c.holdoff_after for c in ev.classes}["wide"] == ("bright", "faint")
+    wide, narrow = _stats(snr_max=15.0, width_median=16.0), _stats(snr_max=40.0, width_median=2.0)
+    assert ev.evaluate(wide).name == "wide"
+    clock["t"] = 101.0
+    assert ev.evaluate(narrow).name == "narrow"         # NOT blinded by the wide dump
+    clock["t"] = 110.0
+    assert ev.evaluate(wide).name == "log_only"         # own clock (100) still running
+    clock["t"] = 130.5                                  # own clock done, narrow (101) not
+    assert ev.evaluate(wide).name == "log_only"
+    clock["t"] = 131.5
+    assert ev.evaluate(wide).name == "wide"
+    clock["t"] = 200.0
+    assert ev.evaluate(_stats(snr_max=11.5, width_median=2.0)).name == "faint"
+    clock["t"] = 210.0
+    assert ev.evaluate(wide).name == "log_only"         # waits on faint too
+    _write(p, """
+trigger_classes:
+  - name: a
+    require: {snr_max_min: 12.0}
+    action: dump_all_gpus
+    holdoff_after: [7]
+""")
+    with pytest.raises(BadCriteriaFile):
+        CriteriaEvaluator(p, now=lambda: 0.0)
+
+
 def test_criteria_holdoff_group_must_be_a_string(tmp_path: Path) -> None:
     p = tmp_path / "c.yaml"
     _write(p, """

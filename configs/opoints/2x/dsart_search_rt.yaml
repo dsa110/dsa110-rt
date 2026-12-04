@@ -1037,7 +1037,15 @@ c3:
   r12:
     enabled: true
     mode: reject
-    bw_max_mhz: 6.0
+    # 2026-12-04 (user): 6 -> 10 MHz and scaled with the trigger width (a wide
+    # trigger resolves B worse: the 16.8 ms 1313-1350 MHz emitter lines fit
+    # 6-15 MHz): cut = min(16, 10 * sqrt(max(1, w/4))) MHz, w in T_ext samples
+    # (w<=4: 10, w8: 14.1, w>=16: 16). Truth set: legacy FRBs 0/26, zzeg/twmx/
+    # quga/byzj 0, B1933+16 0; synthetic band-limited bursts flagged: true
+    # occupied 10-20 MHz 29/43 (6 MHz flat: 8/43), 20-40 MHz 4/38, >40 1/168.
+    bw_max_mhz: 10.0
+    bw_width_ref: 4
+    bw_max_cap_mhz: 16.0
     f_min: 0.45
     sigma_min: 8.0
     plane: pix
@@ -1068,6 +1076,13 @@ c3:
     # and able to cut genuine faint bursts. At 8.0: 0 of 47 injections
     # lost, 88% of sky KEEPs removed.
     r10_tz_trig_sigma: 8.0           # cube must show >= this at the triggered DM/time
+    # 2026-12-04 (user): R10 OFF. tz_trig is a width-1 image-MAX statistic, so
+    # the 8 sigma cut is detector S/N ~3 at w1 but ~21 at w32 (a threshold
+    # rising with width: it killed 5 of 13 real w32 injections). The width-
+    # scaled R12 below takes over its wide job. Measured 11-27..12-04 (909
+    # sky, 183 injections): sky KEEPs 9.7 -> 7.6/day, injection rejects 10 -> 5.
+    # Disabled, it still notes "R10 would fire" in C3_decision.json.
+    r10_enabled: false
   corr_nodes:
     0:  {ssh_host: n03.pro.pvt, udp_ip: 10.41.0.224}
     1:  {ssh_host: n04.pro.pvt, udp_ip: 10.41.0.138}

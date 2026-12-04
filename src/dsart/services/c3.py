@@ -54,7 +54,7 @@ from ..coinc.cube_veto import (
     decide,
     event_is_injection,
 )
-from ..coinc.dmt_ridge import event_ridge, narrowband_verdict
+from ..coinc.dmt_ridge import event_ridge, narrowband_verdict, r12_bw_max
 from ..coinc.cal_hdf5_archive import CalHdf5Config
 from ..coinc.cal_hdf5_archive import archive_event as cal_hdf5_archive_event
 from ..coinc.filterbank import FilterbankConfig, run_for_event
@@ -122,6 +122,14 @@ class R12Config:
     enabled: bool = False
     mode: str = "shadow"
     bw_max_mhz: float = 6.0
+    #: Width scaling of the bandwidth cut (2026-12-04): a line's in-focus DM
+    #: range grows with the trigger width, so B is resolved worse for wide
+    #: triggers (the 16.8 ms emitter lines fit 6-15 MHz). With
+    #: ``bw_width_ref`` > 0 the cut is min(bw_max_cap_mhz,
+    #: bw_max_mhz * sqrt(max(1, w / bw_width_ref))), w the trigger width in
+    #: T_ext samples. 0 = the flat ``bw_max_mhz`` (pre-2026-12-04).
+    bw_width_ref: float = 0.0
+    bw_max_cap_mhz: float = 0.0
     f_min: float = 0.45
     sigma_min: float = 8.0
     plane: str = "pix"
@@ -139,7 +147,10 @@ class R12Config:
         if plane not in ("pix", "max"):
             raise ValueError(f"c3.r12.plane={plane!r}: 'pix' or 'max'")
         return cls(enabled=bool(d.get("enabled", False)), mode=mode,
-                   bw_max_mhz=float(d.get("bw_max_mhz", 6.0)), f_min=float(d.get("f_min", 0.45)),
+                   bw_max_mhz=float(d.get("bw_max_mhz", 6.0)),
+                   bw_width_ref=float(d.get("bw_width_ref", 0.0) or 0.0),
+                   bw_max_cap_mhz=float(d.get("bw_max_cap_mhz", 0.0) or 0.0),
+                   f_min=float(d.get("f_min", 0.45)),
                    sigma_min=float(d.get("sigma_min", 8.0)), plane=plane,
                    archive_dir=str(d.get("archive_dir", "") or ""))
 
@@ -248,6 +259,7 @@ class C3Config:
             r4_image_prom_sigma=float(vt.get("r4_image_prom_sigma", 4.0)),
             r5_dm_shift_trials=int(vt.get("r5_dm_shift_trials", 4)),
             r10_tz_trig_sigma=float(vt.get("r10_tz_trig_sigma", 8.0)),
+            r10_enabled=bool(vt.get("r10_enabled", True)),
             # x2: R2 in ms for cutout events; absent = samples rule only.
             r2_t_shift_ms=(
                 float(vt["r2_t_shift_ms"])
@@ -588,7 +600,12 @@ class C3Service:
                                               "sigma_min": cfg.sigma_min, "plane": cfg.plane}}
         try:
             feats, _spec, plane = event_ridge(ev_dir, kind=cfg.plane)
-            flag = narrowband_verdict(feats, bw_max_mhz=cfg.bw_max_mhz, f_min=cfg.f_min,
+            width = int((plane or {}).get("width", 0) or 0) if isinstance(plane, Mapping) else 0
+            bw_eff = r12_bw_max(cfg.bw_max_mhz, width, width_ref=cfg.bw_width_ref,
+                                cap_mhz=cfg.bw_max_cap_mhz)
+            out["thresholds"]["bw_max_eff_mhz"] = round(bw_eff, 3)
+            out["thresholds"]["width"] = width
+            flag = narrowband_verdict(feats, bw_max_mhz=bw_eff, f_min=cfg.f_min,
                                       sigma_min=cfg.sigma_min)
             out.update(ok=bool(feats.ok), reason=feats.reason, would_reject=flag,
                        features=feats.to_dict())

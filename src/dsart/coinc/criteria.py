@@ -267,6 +267,13 @@ class TriggerClass:
     #: bright (narrow) + wide; one burst whose detections cluster into a
     #: narrow and a wide cluster 14 ms apart was dumped twice.
     holdoff_group: str = ""
+    #: ONE-WAY holdoff (2026-12-04): this class also waits ``holdoff_s``
+    #: after any of these holdoff keys (class names or groups) fired, but
+    #: its own fires do not hold them off. The 2x wide class lists the
+    #: narrow classes: a narrow dump suppresses a wide re-dump of the same
+    #: burst, while a wide (mostly RFI) dump no longer blinds the narrow
+    #: classes for 30 s as the shared group did.
+    holdoff_after: Tuple[str, ...] = ()
 
     @property
     def holdoff_key(self) -> str:
@@ -316,6 +323,15 @@ def _validate_class(entry: Mapping[str, Any], idx: int) -> TriggerClass:
         raise BadCriteriaFile(
             f"trigger_classes[{idx}].holdoff_group must be a string"
         )
+    after = entry.get("holdoff_after", ()) or ()
+    if isinstance(after, str):
+        after = (after,)
+    if not isinstance(after, (list, tuple)) or not all(
+            isinstance(a, str) and a for a in after):
+        raise BadCriteriaFile(
+            f"trigger_classes[{idx}].holdoff_after must be a list of "
+            f"class / holdoff_group names"
+        )
     return TriggerClass(
         name=name,
         require={k: float(v) for k, v in require.items()},
@@ -323,6 +339,7 @@ def _validate_class(entry: Mapping[str, Any], idx: int) -> TriggerClass:
         holdoff_s=holdoff,
         description=description,
         holdoff_group=group,
+        holdoff_after=tuple(after),
     )
 
 
@@ -479,6 +496,9 @@ class CriteriaEvaluator:
             if cls.holdoff_s > 0.0:
                 last = self._last_fired_at.get(cls.holdoff_key, -float("inf"))
                 if (now - last) < cls.holdoff_s:
+                    continue
+                if any((now - self._last_fired_at.get(k, -float("inf")))
+                       < cls.holdoff_s for k in cls.holdoff_after):
                     continue
             self._last_fired_at[cls.holdoff_key] = now
             return cls
