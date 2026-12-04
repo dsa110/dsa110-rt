@@ -344,6 +344,7 @@ class JobRun:
     next_row: Optional[int] = None      # writer side: next row expected in the file
     n_samples: int = 0
     n_valid_chan: Optional[np.ndarray] = None
+    n_nodata_chan: Optional[np.ndarray] = None   # ring-valid but all-zero (NO_DATA) samples
     gap_rows: int = 0
     dropped_rows: int = 0               # queue-full drops (zero-filled)
     tap_ms_max: float = 0.0
@@ -601,6 +602,7 @@ class PsrTap:
             run.tstart = float(self.mjd_of_native(int(t0) * int(spec.t_native),
                                                   latch_n=(k + 1) * CYCLE_NATIVE))
             run.n_valid_chan = np.zeros(spec.n_stream, dtype=np.int64)
+            run.n_nodata_chan = np.zeros(spec.n_stream, dtype=np.int64)
             fg = np.asarray(spec.fine_global)
             sel = np.nonzero(fg == int(job.fine_global))[0]
             f = int(sel[0]) if sel.size else int(np.argmin(np.abs(spec.fine_dm - job.dm)))
@@ -775,8 +777,14 @@ class PsrTap:
             blk = np.ascontiguousarray(arr[:, j, skip:].T, dtype=np.float32)   # [n', S]
             vv = valid[:, skip:].T
             blk[~vv] = 0.0
+            # a sample exactly 0.0 had no data: every code of the stream row was 0 or
+            # the frame-v2 NO_DATA sentinel (the corr codes NO_DATA while its sigma_hat
+            # is 0 -- quantiser warm-up / skipped blocks -- and the ring still flags the
+            # row present, so the ring validity alone overstates the data, 2026-12-04)
+            nz = blk != 0.0
             r.writer.write(blk)
-            r.n_valid_chan += vv.sum(axis=0)
+            r.n_valid_chan += (vv & nz).sum(axis=0)
+            r.n_nodata_chan += (vv & ~nz).sum(axis=0)
             r.n_samples += blk.shape[0]
             r.next_row = t0 + n
 
@@ -797,6 +805,11 @@ class PsrTap:
             nchans=int(refs.size), fch1=float(refs[0]),
             foff=float(refs[1] - refs[0]) if refs.size > 1 else 0.0,
             valid_frac_per_chan=[float(x) / max(1, r.n_samples) for x in nvc],
+            nodata_frac_per_chan=[float(x) / max(1, r.n_samples) for x in
+                                  (r.n_nodata_chan if r.n_nodata_chan is not None
+                                   else np.zeros(refs.size))],
+            valid_definition="ring row present AND tap value != 0 (exact 0 = no data: all "
+                             "codes 0 / NO_DATA)",
             ref_freqs_mhz=[float(x) for x in refs], cell_rad=self.cell, n_grid=self.N,
             positions=r.positions, tap_ms_max=float(r.tap_ms_max),
             dropped_rows=int(r.dropped_rows), gap_rows=int(r.gap_rows),
@@ -827,7 +840,9 @@ class PsrTap:
                      mjd_first=float(r.tstart),
                      mjd_last=float(r.tstart + r.n_samples * r.tsamp / 86400.0),
                      tap_ms_max=float(r.tap_ms_max), dropped_rows=int(r.dropped_rows),
-                     gap_rows=int(r.gap_rows))
+                     gap_rows=int(r.gap_rows),
+                     nodata_frac=(float(r.n_nodata_chan.sum()) / max(1, r.n_nodata_chan.size)
+                                  / max(1, r.n_samples)) if r.n_nodata_chan is not None else 0.0)
         return p
 
     def _publish_status(self, r: JobRun, force: bool = False) -> None:

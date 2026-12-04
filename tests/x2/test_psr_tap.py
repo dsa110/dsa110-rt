@@ -138,6 +138,74 @@ def test_tap_sum_reproduces_engine_image_at_integer_pixels(tmp_path):
     assert int(np.argmax(ser)) + t0 == tb and ser.max() > 5 * np.std(ser)
 
 
+def test_tap_at_production_absolute_rows(tmp_path):
+    """Production row numbers (2026-12-04: rows ~5.95e8 tier A, the code / host rings
+    wrapped ~1e5 times): the key identity and the per-row mapping still hold."""
+    K0 = 1550739                                          # 595483776 / 384: the n01 test job
+    plan, ring, sky, eng, cells = _setup(
+        [Burst(d=0, f=2, t=(K0 + 2) * 384 + 57, l=PIX[1][0], m=PIX[1][1], amp=2.0)])
+    spec = plan.dms[0]
+    t_first = K0 * spec.hop
+    assert t_first == 595483776
+    mjd_c = _clock(t_first * spec.t_native)
+    src = _Src([_job(f"p{i}", r, c, mjd_start=mjd_c - 1 / 86400.0, mjd_stop=mjd_c + 600 / 86400.0,
+                     track_t=mjd_c + np.arange(-10.0, 600.0, 5.0) / 86400.0)
+                for i, (r, c) in enumerate(PIX)])
+    tap, _ = _tap(eng, tmp_path, src)
+    sky.fill(ring, spec, t_first - 1000, 1000 + 3 * spec.hop)
+    for k in (K0, K0 + 1, K0 + 2):
+        eng.process_cycle(k)
+    tap.stop()
+    st = eng.states[0]
+    t0, t1 = spec.cycle_rows(K0 + 2)
+    t = np.arange(t0, t1)
+    for i, (row, col) in enumerate(PIX):
+        hdr, fil, meta = _beam(tmp_path, f"p{i}")
+        assert meta["row_first"] == t_first and fil.shape == (3 * spec.hop, spec.n_stream)
+        assert hdr["tstart"] == pytest.approx(mjd_c, abs=1e-9)
+        assert min(meta["valid_frac_per_chan"]) == pytest.approx(1.0)
+        for f in range(spec.n_fdm):
+            idx = t[:, None] - spec.shifts[f][None, :] - t_first
+            pred = fil[idx, np.arange(spec.n_stream)[None, :]].astype(np.float64).sum(axis=1)
+            img = st.image[np.mod(t, st.R_img), f, row * N + col].astype(np.float64)
+            np.testing.assert_allclose(pred, img, rtol=2e-3, atol=3e-3)
+    # and the per-stream rows are the exact float64 DFT of the decoded values at those rows
+    _h, fil, meta = _beam(tmp_path, "p1")
+    dec = sky.decoded_block(0, t_first, 3 * spec.hop, spec.n_stream, V)
+    r, c = PIX[1]
+    scale = st.image_scale
+    for s in (0, 17, 63):
+        ce = np.asarray(cells[s])
+        use = ce >= 0
+        ph = np.exp(2j * np.pi * ((ce[use] // N - N // 2) * (r - N / 2)
+                                  + (ce[use] % N - N // 2) * (c - N / 2)) / N)
+        ref = (dec[s][:, use] * ph[None, :]).real.sum(axis=1) * scale / N ** 2
+        np.testing.assert_allclose(fil[:, s], ref, rtol=1e-4, atol=1e-5 * np.abs(ref).max())
+
+
+def test_nodata_rows_are_zero_and_not_counted_valid(tmp_path):
+    """Ring-present rows whose codes are all 0 (the corr's NO_DATA while its sigma_hat is
+    0) give exactly 0.0 and count as no data, not valid (the 2026-12-04 n01 test job)."""
+    plan, ring, sky, eng, _ = _setup()
+    spec = plan.dms[0]
+    src = _Src([_job("nd", 5, 20)])
+    tap, puts = _tap(eng, tmp_path, src)
+    sky.fill(ring, spec, 0, 3 * spec.hop)
+    raw, _dec = sky.rows(spec, 400, 10)
+    raw[5] = 0                                            # stream 5: present, every code 0
+    ring.push(0, 400, raw)
+    for k in range(2):
+        eng.process_cycle(k)
+    tap.stop()
+    _h, fil, meta = _beam(tmp_path, "nd")
+    assert np.all(fil[400:410, 5] == 0.0) and np.all(fil[400:410, 6] != 0.0)
+    n = 2 * spec.hop
+    assert meta["valid_frac_per_chan"][5] == pytest.approx(1 - 10 / n)
+    assert meta["nodata_frac_per_chan"][5] == pytest.approx(10 / n)
+    assert meta["nodata_frac_per_chan"][6] == 0.0
+    assert puts[status_key("nd", 13, 1)]["nodata_frac"] > 0
+
+
 def test_tap_fractional_pixels_match_float64_dft(tmp_path):
     """At fractional positions the tap is the DFT of the exact decoded values
     (signed uv = cell index - N/2, row from m, col from l)."""
@@ -587,7 +655,7 @@ def test_gpu_tap_production_size_equals_cpu_and_engine_image_and_fits_budget(tmp
         eng._gpu.pop_gpu_ms()
         return 1e3 * (_time.perf_counter() - a)
 
-    k = 60
+    k = 1550739 - 4                                       # production-like absolute rows
     for _ in range(4):                                    # warm-up
         cycle(k)
         k += 1
@@ -596,15 +664,16 @@ def test_gpu_tap_production_size_equals_cpu_and_engine_image_and_fits_budget(tmp
         walls_off.append(cycle(k))
         k += 1
     pix = [(100, 150), (148, 91), (60, 200), (200, 60)]
-    frac = [(130.4, 120.7), (90.25, 170.9), (175.5, 140.1), (110.8, 99.3)]
+    frac = [(130.4, 120.7), (128.0, 128.0), (175.5, 140.1), (110.8, 99.3)]
     for r, c in pix:
         assert abs(eng.mask[r, c]) == 1.0
     report = {}
     for nj in (8, 3, 1):
         pos = (pix + frac)[:nj]
+        mjd_c = _clock(k * 6144)
         jobs = [_job(f"g{nj}_{i}", r, c, prio=100 - i, d=dA, n_grid=Ng,
-                     mjd_start=MJD0 - 1.0, mjd_stop=MJD0 + 1.0,
-                     track_t=MJD0 + np.arange(-10.0, 3600.0, 5.0) / 86400.0)
+                     mjd_start=mjd_c - 1.0, mjd_stop=mjd_c + 1.0,
+                     track_t=mjd_c + np.arange(-10.0, 3600.0, 5.0) / 86400.0)
                 for i, (r, c) in enumerate(pos)]
         out_dir = tmp_path / f"j{nj}"
         tap = PsrTap(eng, cfg=TapConfig(out_dir=str(out_dir), budget_ms=3.0), sid=1, g=0,
