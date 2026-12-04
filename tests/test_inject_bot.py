@@ -443,6 +443,78 @@ def test_picked_params_respect_bounds(tmp_path):
             search_samples(p["width_samples"]), rel=1e-6)
 
 
+
+def test_euclidean_target_snr_distribution(tmp_path):
+    # 2026-12-04: N(>S) ~ S^-1.5 from 8.5 to 25 (user request)
+    cfg = make_config(tmp_path, target_snr_min=8.5, target_snr_max=25.0,
+                      target_snr_distribution="euclidean")
+    assert cfg.target_snr_distribution == "euclidean"
+    rng = random.Random(3)
+    draws = [isent.sample_target_snr(rng, 8.5, 25.0, "euclidean")
+             for _ in range(40000)]
+    assert min(draws) >= 8.5 and max(draws) <= 25.0
+    a = (25.0 / 8.5) ** -1.5
+
+    def frac_above(x):          # truncated Euclidean survival function
+        return ((x / 8.5) ** -1.5 - a) / (1.0 - a)
+
+    for x in (9.5, 12.0, 15.0, 20.0):
+        got = sum(1 for d in draws if d > x) / len(draws)
+        assert got == pytest.approx(frac_above(x), abs=0.01)
+    draws.sort()
+    assert draws[len(draws) // 2] == pytest.approx(11.96, abs=0.1)
+    # the bot's own picks follow it and stay inside the window
+    s = InjectBot(cfg, store=FakeStore(), notifier=FakeNotifier(),
+                  http_post_form=lambda *a: (200, {"ok": True}),
+                  http_get=lambda *a: (200, {"ok": True, "entries": []}),
+                  rng=random.Random(5))
+    picks = [s._pick_params()["target_snr"] for _ in range(400)]
+    assert all(8.5 <= p <= 25.0 for p in picks)
+    assert 0.35 < sum(1 for p in picks if p < 11) / len(picks) < 0.55
+    with pytest.raises(ValueError):
+        make_config(tmp_path, target_snr_distribution="lognormal")
+    # default stays uniform
+    assert make_config(tmp_path).target_snr_distribution == "uniform"
+
+
+def test_faint_misses_do_not_touch_the_miss_streak(tmp_path):
+    cfg = make_config(tmp_path, miss_alert_streak=2, miss_streak_snr_min=15.0)
+    s = InjectBot(cfg, store=FakeStore(), notifier=FakeNotifier(),
+                  http_post_form=lambda *a: (200, {"ok": True}),
+                  http_get=lambda *a: (200, {"ok": True, "entries": []}),
+                  rng=random.Random(5))
+    miss = Outcome.MISSED_SEARCH_OR_C1
+    s._update_streaks_and_escalate({"outcome": miss, "target_snr": 18.0,
+                                    "inj_id": "a"})
+    assert s._load_state()["miss_streak"] == 1
+    for i in range(5):          # faint misses: streak frozen, no alert
+        s._update_streaks_and_escalate({"outcome": miss, "target_snr": 9.0,
+                                        "inj_id": f"f{i}"})
+    assert s._load_state()["miss_streak"] == 1
+    assert not [t for t in s._notifier.texts if "ATTENTION" in t["text"]]
+    s._update_streaks_and_escalate({"outcome": Outcome.MISSED_C2,
+                                    "target_snr": 22.0, "inj_id": "b"})
+    att = [t for t in s._notifier.texts if "ATTENTION" in t["text"]]
+    assert len(att) == 1 and "`a`, `b`" in att[0]["text"]
+
+
+def test_summary_reports_completeness_by_target_snr(tmp_path):
+    cfg = make_config(tmp_path)
+    s = InjectBot(cfg, store=FakeStore(), notifier=FakeNotifier(),
+                  http_post_form=lambda *a: (200, {"ok": True}),
+                  http_get=lambda *a: (200, {"ok": True, "entries": []}),
+                  rng=random.Random(5))
+    rows = [{"outcome": Outcome.RECOVERED, "target_snr": 16.0},
+            {"outcome": Outcome.MISSED_C2, "target_snr": 16.5},
+            {"outcome": Outcome.MISSED_SEARCH_OR_C1, "target_snr": 9.0},
+            {"outcome": Outcome.RECOVERED, "target_snr": 10.2},
+            {"outcome": Outcome.NOT_SEARCHING, "target_snr": 12.5}]
+    st = s.compute_summary_stats(rows)
+    assert st["by_target_snr"] == {"15-20": {"injected": 2, "recovered": 1},
+                                   "<9.5": {"injected": 1, "recovered": 0},
+                                   "9.5-11": {"injected": 1, "recovered": 1}}
+    assert "per target S/N: <9.5: 0/1 | 9.5-11: 1/1 | 15-20: 1/2" in s._summary_text(st)
+
 # ---------------------------------------------------------------------------
 # Full cycles: recovery + attribution
 # ---------------------------------------------------------------------------

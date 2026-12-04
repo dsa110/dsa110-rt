@@ -11,7 +11,10 @@ jittered) it:
    shot is scoped to the live ones), search-compute heartbeats
    on all 8 halves, ``c1_metering_active`` clear);
 2. picks a random DM from ``dm_choices`` and a random target SNR in
-   ``[target_snr_min, target_snr_max]`` — deliberately below the
+   ``[target_snr_min, target_snr_max]`` (``target_snr_distribution``:
+   uniform, or euclidean = N(>S) ~ S^-1.5, the sky's fluence
+   distribution, so completeness is measured with real-sky weights
+   down to below the trigger floor) — deliberately below the
    dashboard's ``IMAGER_SAFE_OBSERVED_SNR`` (30σ predicted) brightness
    guard, which this service never overrides (``allow_bright`` is
    intentionally not plumbed);
@@ -282,6 +285,16 @@ class InjectBotConfig:
     dm_choices: Tuple[float, ...] = (500.0, 1000.0, 1500.0, 2000.0)
     target_snr_min: float = 15.0
     target_snr_max: float = 25.0
+    #: "uniform" over [min, max], or "euclidean": N(>S) proportional to
+    #: S^-1.5 (Euclidean fluence counts; S/N is proportional to fluence
+    #: at fixed width), truncated to [min, max]. 2026-12-04 (user):
+    #: euclidean from 8.5 sigma, 1 sigma below the ~9.5 C1 floor.
+    target_snr_distribution: str = "uniform"
+    #: A miss whose target S/N is below this says nothing about pipeline
+    #: health (it is a completeness measurement): it neither extends nor
+    #: resets the miss streak and is not K-doctor evidence. 0 = all
+    #: misses count (the pre-2026-12-04 behaviour).
+    miss_streak_snr_min: float = 0.0
     #: Injected widths, NATIVE samples, cycled round-robin against
     #: dm_choices so every (DM, width) bucket gets even coverage.
     width_choices: Tuple[int, ...] = DEFAULT_WIDTH_CHOICES
@@ -413,6 +426,9 @@ class InjectBotConfig:
             dm_choices=tuple(float(x) for x in dms),
             target_snr_min=float(d.get("target_snr_min", 15.0)),
             target_snr_max=float(d.get("target_snr_max", 25.0)),
+            target_snr_distribution=_parse_snr_distribution(
+                d.get("target_snr_distribution", "uniform")),
+            miss_streak_snr_min=float(d.get("miss_streak_snr_min", 0.0)),
             width_samples=int(
                 d.get("width_samples", CALIBRATION_WIDTH_SAMPLES)),
             width_choices=_parse_width_choices(
@@ -482,6 +498,48 @@ class InjectBotConfig:
 # ---------------------------------------------------------------------------
 # Outcomes
 # ---------------------------------------------------------------------------
+
+
+SNR_DISTRIBUTIONS = ("uniform", "euclidean")
+
+
+def _parse_snr_distribution(value: Any) -> str:
+    v = str(value or "uniform").strip().lower()
+    if v not in SNR_DISTRIBUTIONS:
+        raise ValueError(
+            f"inject_bot.target_snr_distribution={value!r}: "
+            f"expected one of {SNR_DISTRIBUTIONS}")
+    return v
+
+
+def sample_target_snr(rng: random.Random, lo: float, hi: float,
+                      distribution: str = "uniform") -> float:
+    """One target S/N in [lo, hi].
+
+    ``euclidean``: N(>S) proportional to S^-1.5 (Euclidean fluence counts;
+    at fixed width S/N is proportional to fluence), truncated to
+    [lo, hi] by inverse-CDF: with a = (hi/lo)^-1.5 and v uniform in
+    (a, 1], S = lo * v^(-2/3). From lo = 8.5 to hi = 25 half the
+    draws are below 12 and 29% above 15."""
+    if distribution == "uniform" or hi <= lo:
+        return rng.uniform(lo, hi)
+    if distribution != "euclidean":
+        raise ValueError(f"unknown target S/N distribution {distribution!r}")
+    a = (hi / lo) ** -1.5
+    v = a + (1.0 - a) * (1.0 - rng.random())        # (a, 1]
+    return min(hi, max(lo, lo * v ** (-2.0 / 3.0)))
+
+
+#: Target-S/N bins for the daily summary's completeness line.
+_SNR_BIN_EDGES = (9.5, 11.0, 12.0, 15.0, 20.0)
+_SNR_BIN_LABELS = ("<9.5", "9.5-11", "11-12", "12-15", "15-20", ">=20")
+
+
+def _snr_bin(snr: float) -> str:
+    for edge, label in zip(_SNR_BIN_EDGES, _SNR_BIN_LABELS):
+        if snr < edge:
+            return label
+    return _SNR_BIN_LABELS[-1]
 
 
 class Outcome:
@@ -921,12 +979,13 @@ class InjectBot:
         dm, width = grid[idx]
         state["dm_width_rr_index"] = (idx + 1) % len(grid)
         self._save_state()
-        # l, m and target SNR stay uniform over the inner disc-ish box;
-        # both axes bounded well inside the dashboard's 0.0279 rad limit.
+        # l, m uniform over the inner disc-ish box, both axes bounded
+        # well inside the dashboard's 0.0279 rad limit.
         return {
             "dm_pc_cm3": dm,
-            "target_snr": round(
-                r.uniform(cfg.target_snr_min, cfg.target_snr_max), 2),
+            "target_snr": round(sample_target_snr(
+                r, cfg.target_snr_min, cfg.target_snr_max,
+                cfg.target_snr_distribution), 2),
             "l_rad": round(r.uniform(-cfg.lm_max_rad, cfg.lm_max_rad), 6),
             "m_rad": round(r.uniform(-cfg.lm_max_rad, cfg.lm_max_rad), 6),
             "width_samples": width,
@@ -971,6 +1030,12 @@ class InjectBot:
             LOG.exception("streak escalation failed")
         return record
 
+    def _miss_counts(self, record: Mapping[str, Any]) -> bool:
+        """Whether a miss is health evidence: its target S/N is at or
+        above ``miss_streak_snr_min`` (an unknown target counts)."""
+        t = _as_float(record.get("target_snr"))
+        return t is None or t >= self._cfg.miss_streak_snr_min
+
     def _k_doctor(self, record: Dict[str, Any]) -> None:
         """Per-bucket K self-repair, run after every resolved cycle.
 
@@ -1001,7 +1066,8 @@ class InjectBot:
                 good[bucket] = k_used
                 self._save_state()
             return
-        suspicious = outcome == Outcome.MISSED_SEARCH_OR_C1 or (
+        suspicious = (outcome == Outcome.MISSED_SEARCH_OR_C1
+                      and self._miss_counts(record)) or (
             outcome == Outcome.RECOVERED and ratio is not None
             and factor > 0 and not (1.0 / factor <= ratio <= factor)
         )
@@ -1297,6 +1363,12 @@ class InjectBot:
         if outcome == Outcome.RECOVERED:
             state["miss_streak"] = 0
             state["miss_streak_ids"] = []
+            state["unhealthy_streak"] = 0
+        elif outcome in Outcome.MISSES and not self._miss_counts(record):
+            # Below miss_streak_snr_min: a completeness shot. The
+            # pipeline was searching, so the unhealthy streak clears,
+            # but a faint miss is expected and leaves the miss streak
+            # exactly where it was.
             state["unhealthy_streak"] = 0
         elif outcome in Outcome.MISSES:
             state["unhealthy_streak"] = 0
@@ -1711,8 +1783,17 @@ class InjectBot:
         missed_widths: Dict[str, List[str]] = {}
         ratios: List[float] = []
         ratios_by_width: Dict[str, List[float]] = {}
+        by_snr: Dict[str, Dict[str, int]] = {}
         for r in rows:
             outcome = str(r.get("outcome") or "unknown")
+            t_snr = _as_float(r.get("target_snr"))
+            if t_snr is not None and (
+                    outcome == Outcome.RECOVERED or outcome in Outcome.MISSES):
+                sslot = by_snr.setdefault(
+                    _snr_bin(t_snr), {"injected": 0, "recovered": 0})
+                sslot["injected"] += 1
+                if outcome == Outcome.RECOVERED:
+                    sslot["recovered"] += 1
             by_outcome[outcome] = by_outcome.get(outcome, 0) + 1
             if outcome in Outcome.MISSES:
                 dm_val = r.get("dm_pc_cm3")
@@ -1760,6 +1841,7 @@ class InjectBot:
             "by_outcome": by_outcome,
             "by_dm": by_dm,
             "by_width": by_width,
+            "by_target_snr": by_snr,
             "missed_dms": missed_dms,
             "missed_widths": missed_widths,
         }
@@ -1802,6 +1884,11 @@ class InjectBot:
                 for w, v in sorted(
                     by_width.items(), key=lambda kv: int(kv[0]))
             ))
+        by_snr = stats.get("by_target_snr") or {}
+        if by_snr:
+            lines.append("per target S/N: " + " | ".join(
+                f"{k}: {by_snr[k]['recovered']}/{by_snr[k]['injected']}"
+                for k in _SNR_BIN_LABELS if k in by_snr))
         by_outcome = dict(stats.get("by_outcome") or {})
         missed_dms = dict(stats.get("missed_dms") or {})
         missed_widths = dict(stats.get("missed_widths") or {})
@@ -2184,7 +2271,7 @@ class InjectBot:
             "inject_bot: starting (interval=%.0fs jitter=%.0fs "
             "dms=%s widths_native=%s (~%s search samp) "
             "%d (dm,width) pairs round-robin, k_max_age=%.1fh "
-            "snr=[%.1f, %.1f] channel=%s)",
+            "snr=[%.1f, %.1f] %s, miss streak counts S/N>=%.1f channel=%s)",
             cfg.interval_s, cfg.jitter_s, list(cfg.dm_choices),
             list(cfg.width_choices),
             [
@@ -2195,7 +2282,9 @@ class InjectBot:
             ],
             len(cfg.dm_choices) * len(cfg.width_choices),
             cfg.k_max_age_s / 3600.0,
-            cfg.target_snr_min, cfg.target_snr_max, cfg.channel or "(none)",
+            cfg.target_snr_min, cfg.target_snr_max,
+            cfg.target_snr_distribution, cfg.miss_streak_snr_min,
+            cfg.channel or "(none)",
         )
         # Wall-clock anchored cadence: the next shot is scheduled one
         # interval after the PREVIOUS shot's scheduled time, not after

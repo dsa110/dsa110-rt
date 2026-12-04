@@ -1179,8 +1179,17 @@ inject_bot:
   # or 11 for w<=8), and below
   # the dashboard's 30-sigma-predicted brightness guard even with the
   # ~25% pixel-straddle scatter. The bot never passes allow_bright.
-  target_snr_min: 15.0
+  # 2026-12-04 (user): was uniform 15-25. Now EUCLIDEAN, N(>S) ~ S^-1.5
+  # (sky fluence counts; S/N ~ fluence at fixed width), from 8.5 sigma
+  # (1 sigma below the ~9.5 C1 floor) up to the same 25 cap, so the
+  # recovered fraction is the completeness the sky actually sees: half
+  # the shots fall below 12 sigma, 29% above 15. Misses below 15 are
+  # completeness data, not health: they neither extend nor reset the
+  # miss-streak alert and are not K-doctor evidence (miss_streak_snr_min).
+  target_snr_min: 8.5
   target_snr_max: 25.0
+  target_snr_distribution: euclidean
+  miss_streak_snr_min: 15.0
   width_samples: 4            # MUST match the K-calibration probe width
   lm_max_rad: 0.02            # inner FoV; dashboard hard limit is 0.0279
   # 3 days, raised from 1 when multi-width injection landed. With
