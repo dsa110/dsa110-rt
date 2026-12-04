@@ -1,0 +1,144 @@
+# Pulsar transit folding (psrfold) -- shared contract (2026-12-04)
+
+Goal: every catalogue pulsar with S1400 >= 0.5 mJy (any DM) that transits the 2x
+field is folded automatically from the search's own data: a 64-channel
+"pulsar beam" filterbank is formed on the GPU at the pulsar's exact position,
+folded with its ephemeris, measured (S/N vs expected), stored in a database
+and shown on the dashboard. First live targets (UTC, HA=0): B1842+14 21:43
+(dress rehearsal); B1913+16 22:14, B1916+14 22:17, J1922+1733 22:21,
+B1924+16 22:25, J1935+1726 22:33, **B1933+16 (J1935+1616) 22:34** (the
+deadline). Everything deployed and running by **21:30 UTC**.
+
+**Real time first.** The search must never be slowed: the tap is timed every
+cycle, has a hard per-cycle budget and a cap on concurrent jobs, drops jobs
+(lowest expected S/N first) when over budget or when the engine lags, and
+never blocks the cycle loop on I/O or etcd (background threads + bounded
+queues; a full queue drops data and counts it, never waits).
+
+## Roles (single-owner files; nobody commits -- the integrator does)
+
+| owner | files |
+| --- | --- |
+| TAP | `src/dsart/x2/psr/tap.py`, `src/dsart/x2/psr/filwriter.py`, `src/dsart/x2/psr/jobs.py` (node-side job polling + status), edits in `src/dsart/x2/search/engine.py`, `gpu_backend.py`, `service.py`, search args in `configs/opoints/2x/dsart_search_rt.yaml`, `tests/x2/test_psr_tap.py` |
+| ASTRO | `src/dsart/x2/psr/astrometry.py`, `src/dsart/x2/psr/beam_ref.py`, `tools/x2/psr_p0_validate.py`, `tests/x2/test_psr_astrometry.py`, `tests/x2/test_psr_beam_ref.py`, `docs/x2/psrfold/P0.md` |
+| FOLD | `src/dsart/x2/psr/catalog.py`, `schedule.py`, `fold.py`, `db.py`, `expected.py`, `src/dsart/services/psrfold.py`, `systemd/dsart_psrfold.service`, `configs/psrfold.yaml`, `tests/x2/test_psr_schedule.py`, `tests/x2/test_psr_fold.py` |
+| WEB | `src/dsart/x2/psr/plot.py`, dashboard files for a Pulsars tab under `tools/dashboard/dsa_monitor/` (new module + template + nav link), `tests/x2/test_psr_plot.py`, dashboard test |
+
+`src/dsart/x2/psr/__init__.py` exists (empty). Shared code goes only where its
+owner puts it; ask the integrator before touching another owner's file.
+
+## Positions: the C1 (l_rad, m_rad) convention
+
+All positions are in the convention of the 2x C1 rows
+(`src/dsart/x2/search/service.py::c1_rows_for_cycle`, `c1_geometry`):
+the image is `img[row, col]` (flat `row*N + col`, N = 256), and
+
+    l_rad = cell * centred_pix_offset(col, N)
+    m_rad = cell * centred_pix_offset(row, N)
+    cell  = 1 / (N * cell_lambda)      (~2.18e-4 rad, 45 arcsec)
+
+So C2 clusters' `l_median`/`m_median` are in this convention (B1933+16
+detections, class bright_galactic, DM ~152-185, give the empirical check).
+The tap converts to a fractional (row, col) by inverting `centred_pix_offset`.
+Tracks stay within |l|, |m| <= 0.48 * N * cell (inside the imaged field).
+
+## Job spec -- etcd `/cmd/psrtrack/<job_id>` (JSON; h23 scheduler writes, every search half reads)
+
+```json
+{
+  "schema": 1,
+  "job_id": "J1935+1616_20261204T222700",
+  "psr": "J1935+1616",
+  "dm": 158.52,
+  "coarse_d": 7,
+  "fine_global": 123,
+  "priority": 2300.0,
+  "mjd_start": 61378.93542, "mjd_stop": 61378.94514,
+  "track": [[61378.93542, -0.0251, 0.0001], [61378.93554, -0.0249, 0.0001]],
+  "created_unix": 1796000000.0
+}
+```
+
+* `coarse_d`: global coarse-DM index (TieredDmPlan) of the fine DM nearest
+  `max(dm, plan.fine_dm.min())`; `fine_global` that fine DM's index.
+* `track`: `[mjd, l_rad, m_rad]` every <= 10 s covering the window; the tap
+  interpolates linearly in MJD. `priority`: expected S/N (drop order).
+* A job is active on a half iff the half owns `coarse_d` and a cycle's rows
+  overlap `[mjd_start, mjd_stop]`. Several jobs may be active at once, on the
+  same or different halves. The scheduler deletes the key after collection.
+
+## Node status -- etcd `/mon/psrtrack/<job_id>/s<sid>g<g>` (JSON; tap writes)
+
+```json
+{"state": "recording|done|failed|dropped|cancelled", "host": "n13",
+ "path": "/home/ubuntu/data/psrtrack/<job_id>", "n_samples": 0, "n_valid": 0,
+ "mjd_first": 0.0, "mjd_last": 0.0, "tap_ms_max": 0.0, "error": "", "t_unix": 0.0}
+```
+
+`sid` is the search node id (1, 2, 9, 13 -> hosts n01, n02, n09, n13 = `nNN.pro.pvt`), `g` the GPU half.
+
+## Node output -- `/home/ubuntu/data/psrtrack/<job_id>/`
+
+* `beam.fil`: sigproc filterbank, `nbits 32` (float32), `nifs 1`, `nchans 64`,
+  channel `c` = stream `g*4+s` (descending frequency); `fch1` = reference
+  frequency of stream 0 = `dsart.x2.plan.subband_ref_freqs_GHz(2, 4)[0, 0]*1e3`
+  MHz, `foff` = (stream 1 ref - stream 0 ref) MHz (negative, ~-2.93);
+  `tsamp` = tier sample (0.000524288 s tier A, 0.001048576 s tier B);
+  `tstart` = MJD of row 0 (search `MjdClock` of its native index; times are
+  arrival at each channel's reference frequency, so standard dedispersion at
+  the catalogue DM with these channel frequencies reproduces the search's
+  stage 2 exactly); `source_name` = psr. A row whose stream is invalid has
+  that channel = 0.0 (counted in beam.json).
+* `beam.json`: job copy (without `track`), `coarse_d`, `tier`, `t_native`,
+  `n_samples`, `valid_frac_per_chan[64]`, `ref_freqs_mhz[64]`, `cell_rad`,
+  `positions` (decimated `[mjd, row, col]`), `tap_ms_max`, `dropped_rows`,
+  `code_version`.
+* `DONE`: empty file written last, after beam.fil is closed.
+
+## h23 products -- `/dataz/dsa110/operations/psrfold/<YYYYMMDD>/<job_id>/`
+
+`beam.fil` + `beam.json` (pulled from the node; beam.fil deleted after 14 d),
+`psr.par` (`psrcat -e`), `fold.ar` (PSRFITS), `fold.npz`, `plot.png`,
+`result.json`. Database `/dataz/dsa110/operations/psrfold/psrfold.sqlite`.
+
+`fold.npz` (FOLD writes, WEB reads; all float32 unless noted):
+
+| key | shape | meaning |
+| --- | --- | --- |
+| `profile` | `[nbin]` | dedispersed at best DM, f+t scrunched, off-pulse median 0, off-pulse robust sigma 1 |
+| `phase_time` | `[nsub, nbin]` | per sub-integration, same normalisation per row |
+| `phase_freq` | `[nchan, nbin]` | per channel (dedispersed), zapped channels all-NaN |
+| `sub_mjd` | `[nsub]` (f64) | sub-integration centres |
+| `freqs_mhz` | `[nchan]` | channel reference frequencies |
+| `dm_trials`, `dm_snr` | `[ndm]` | S/N vs trial DM |
+| `p_trials_s`, `p_snr` | `[np]` | S/N vs trial (topocentric) period |
+| `meta` | 0-d str | JSON: psr, job_id, mjd_transit, dm_cat, p0_cat, best_dm, best_p, snr, snr_expected, efficiency, nbin, nsub, nchan, tobs_s, valid_frac, s1400_mjy, w50_ms, dec_pointing, binary, low_dm |
+
+`result.json` = the `meta` dict plus `state`, `plot`, `archive`, `fil`.
+
+SQLite table `transits` (FOLD owns writes; WEB reads only):
+`job_id TEXT PRIMARY KEY, psr TEXT, mjd_transit REAL, utc TEXT, dec_pointing REAL,
+dm_cat REAL, p0_cat REAL, s1400_mjy REAL, w50_ms REAL, binary INTEGER, low_dm INTEGER,
+state TEXT, snr REAL, snr_expected REAL, efficiency REAL, best_dm REAL, best_p REAL,
+tobs_s REAL, valid_frac REAL, plot_path TEXT, archive_path TEXT, fil_path TEXT,
+result_path TEXT, notes TEXT, updated_unix REAL`.
+`state`: scheduled | recording | collected | folded | failed | missing | cancelled.
+
+## Slews (user requirement: must work automatically at any new dec)
+
+The scheduler plans only while the pointing is STABLE (dishes at their
+commanded elevation and not driving, `/mon/array/dec` agreeing with the
+dishes' elevations, no elevation calibration running) for >= 2 min, always
+with the current dec. If the dec changes (> 0.05 deg) or the pointing goes
+unstable, it cancels every affected job by deleting its etcd key (DB
+`cancelled`, no fold) and re-plans at the new dec once stable. A tap whose
+job key disappears mid-window closes its files and reports `cancelled`.
+
+## Testing rules
+
+* CPU tests on a search node: `tools/x2/node_cpu_tests.sh -n n13.pro.pvt -t <your tag> -- tests/...`
+  (tags: psrtap, psrastro, psrfold, psrweb). Not on h23 (dsart GPU env unusable there);
+  h23 is fine for scripts that only read /dataz and use numpy/astropy.
+* GPU tests only when the integrator has stopped observing; never touch
+  production shm with mmap; read-only on candidate dirs.
+* No git commits, stashes, checkouts or resets. The integrator commits.

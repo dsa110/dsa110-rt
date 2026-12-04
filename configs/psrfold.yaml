@@ -1,0 +1,78 @@
+# psrfold: catalogue-pulsar transit folding from the 2x search (h23 service).
+# docs/x2/psrfold/CONTRACT.md; code src/dsart/services/psrfold.py, src/dsart/x2/psr/.
+#   python -m dsart.services.psrfold --config configs/psrfold.yaml [--once] [--dry-run] [--fold DIR]
+psrfold:
+  etcd:
+    cmd_prefix: /cmd/psrtrack/        # job specs (this service writes / deletes)
+    mon_prefix: /mon/psrtrack/        # tap status per half (read only)
+    array_dec_key: /mon/array/dec     # {"time": mjd, "dec_deg": ...}
+    ant_prefix: /mon/ant/             # dish el / cmd el / drive state
+    elcal_key: /mon/elcal             # elevation-cal service state (idle|done = ok)
+
+  catalog:
+    psrcat: /usr/bin/psrcat           # ATNF catalogue v1.59
+    s1400_min_mjy: 0.5
+    dec_half_width_deg: 1.6           # |DECJ - pointing dec|
+    exclude: []                       # names (B or J) never scheduled
+    refresh_s: 3600
+
+  schedule:
+    lookahead_h: 4.0
+    post_lead_min: 30.0               # post /cmd/psrtrack/<job> this long before the window (>= 10)
+    gain_min: 0.25                    # primary-beam POWER gain (Gaussian, FWHM 1.2 lambda/D, 1405 MHz, D 4.65 m)
+    field_frac: 0.48                  # |l|, |m| <= field_frac * n_grid * cell_rad (inside the image)
+    n_grid: 256
+    cell_rad: 2.1817e-4
+    track_step_s: 10.0
+    min_window_s: 120.0               # do not post a (clipped) window shorter than this
+    replan_cache_s: 600.0
+    dm_plan: /home/ubuntu/data/dm_plans/dm_plan_tiered_ns4.npz
+
+  pointing:                           # nothing is planned until pointed and still for stable_min_s
+    stable_min_s: 120.0
+    fresh_s: 120.0                    # /mon/ant/<n> 'time' must be this fresh
+    min_fresh: 10                     # antennas with fresh data needed for a verdict
+    max_el_err_deg: 0.2               # median |ant_el - ant_cmd_el|
+    max_moving_frac: 0.10             # fraction of dishes with drv_act != 0
+    max_dec_disagree_deg: 0.25        # median dish dec (el + lat - 90) vs /mon/array/dec; dishes read
+                                      # 16.32-16.34 vs 16.273 on 12-04 (collimation offsets); a slew moves degrees
+    replan_dec_deg: 0.05              # dec change that cancels + re-plans jobs
+    unstable_grace_s: 25.0            # unstable this long (2 consecutive checks) -> cancel unfinished jobs
+    slew_settle_s: 600.0              # on restart, a dec set > this long ago counts as settled
+    lat_deg: 37.2339
+
+  loop:
+    active_s: 30.0                    # while a job is scheduled / recording
+    idle_s: 60.0
+
+  collect:
+    grace_s: 60.0                     # wait after the window before looking for 'done'
+    done_timeout_min: 10.0            # then failed / missing
+    rsync_timeout_s: 1800.0
+    max_attempts: 3
+    node_root: /home/ubuntu/data/psrtrack
+    ssh_domain: pro.pvt               # nNN.pro.pvt (zero-padded)
+    cleanup_wait_s: 300.0             # cancelled job still 'recording' this long -> remove anyway
+
+  products:
+    root: /dataz/dsa110/operations/psrfold
+    db: /dataz/dsa110/operations/psrfold/psrfold.sqlite
+    fil_retention_days: 14.0          # beam.fil only; everything else is kept
+    retention_every_s: 3600.0
+
+  fold:
+    python: /home/ubuntu/anaconda3/envs/chr-preview/bin/python   # PINT 1.1.7 + psrchive
+    phase_model: pint                 # pint | spin-only (fallback is automatic if PINT fails)
+    sub_s: 30.0
+    block_s: 10.0                     # per-channel median/MAD normalisation block
+    zap_z: 5.0                        # robust across-channel z for kurtosis / outliers / sigma variability
+    clip_sigma: 8.0
+    zerodm_sigma: 7.0                 # broadband clip (skipped when the pulsar sweep < 20 samples)
+    extra_zap_chans: []
+    write_archive: true               # fold.ar: psrchive python (chr-preview) + astropy header patch; DM 0 (already dedispersed)
+    plot: true                        # plot.png via dsart.x2.psr.plot.render
+
+  expected:
+    sefd_jy: 110.0                    # ESTIMATE: ~10 kJy per antenna / ~90 antennas
+    bandwidth_hz: 1.875e+8
+    n_pol: 2

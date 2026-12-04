@@ -277,6 +277,10 @@ class OwnerEngine:
         if self.cfg.backend == "gpu":
             from .gpu_backend import GpuBackend
             self._gpu = GpuBackend(self)
+        # optional pulsar track tap (dsart.x2.psr.tap.PsrTap): run at the end
+        # of every cycle, after the cycle's last host<->device sync; it never
+        # raises into the cycle
+        self.psr_tap = None
 
     def _image_scale(self, inp: DmInputs) -> float:
         if self.cfg.image_scale is not None:
@@ -308,6 +312,8 @@ class OwnerEngine:
             for spec in self.order_dms():
                 per_dm[spec.d] = self._process_dm(self.states[spec.d], int(k),
                                                   keep_maps=keep_maps)
+        if self.psr_tap is not None:
+            self._run_psr_tap(int(k), phase_ms)
         a = time.perf_counter()
         for spec in self.order_dms():
             cands.extend(per_dm[spec.d].candidates)
@@ -321,6 +327,16 @@ class OwnerEngine:
                           wall_ms=1e3 * (time.perf_counter() - t_start), phase_ms=phase_ms)
         phase_ms["merge"] = 1e3 * (time.perf_counter() - a)
         return out
+
+    def _run_psr_tap(self, k: int, phase_ms: dict) -> None:
+        """The pulsar track tap of cycle ``k`` (codes of the cycle's stream rows
+        are resident). Timed into ``phase_ms["psr_tap"]``; never raises."""
+        a = time.perf_counter()
+        try:
+            self.psr_tap.on_cycle(self, k)
+        except Exception:                                    # noqa: BLE001 -- real time first
+            _LOG.warning("psr tap raised (ignored)", exc_info=True)
+        phase_ms["psr_tap"] = 1e3 * (time.perf_counter() - a)
 
     def order_dms(self) -> List[DmSpec]:
         """Tier A (finest sample, most work) first, then by global index."""

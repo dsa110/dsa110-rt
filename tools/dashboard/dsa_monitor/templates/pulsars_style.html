@@ -1,0 +1,30 @@
+<style>
+    .psr-head { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: baseline; }
+    .psr-small { font-size: 12px; color: #636e72; }
+    .psr-state { display: inline-block; font-weight: 600; padding: 1px 8px; border-radius: 10px;
+                 font-size: 11px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+                 background: #eceff1; color: #2d3436; }
+    .psr-state.folded { background: #d4f5dd; color: #1e7b34; }
+    .psr-state.scheduled, .psr-state.recording, .psr-state.collected { background: #e3effc; color: #1757ac; }
+    .psr-state.failed { background: #fde0dc; color: #a52714; }
+    .psr-state.missing { background: #fff1c2; color: #8a6100; }
+    .psr-counts { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; }
+    .psr-table-wrap { overflow-x: auto; }
+    table.psr { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.psr th, table.psr td { padding: 5px 9px; border-bottom: 1px solid #eee; text-align: left; white-space: nowrap; }
+    table.psr th { background: #f1f2f6; color: #636e72; font-weight: 600; text-transform: uppercase;
+                   letter-spacing: 0.04em; font-size: 11px; }
+    table.psr td.num { text-align: right; font-family: 'Menlo', 'Consolas', monospace; }
+    table.psr th.num { text-align: right; }
+    table.psr td.mono { font-family: 'Menlo', 'Consolas', monospace; }
+    table.psr tr:hover td { background: #f8f9fb; }
+    table.psr a { color: #0873c4; text-decoration: none; }
+    table.psr a:hover { text-decoration: underline; }
+    .psr-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0 4px; }
+    .psr-stat { background: #f6f7fb; border-radius: 6px; padding: 8px 10px; }
+    .psr-stat .k { font-size: 11px; color: #636e72; text-transform: uppercase; letter-spacing: 0.04em; }
+    .psr-stat .v { font-size: 18px; font-weight: 700; font-family: 'Menlo', 'Consolas', monospace; }
+    .psr-fig { width: 100%; height: auto; border: 1px solid #e3e5ea; border-radius: 6px; display: block; }
+    .psr-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+    .psr-cols table.metric td { word-break: break-all; }
+</style>

@@ -177,6 +177,11 @@ routines:
   # root (dsart.dump.cube_retention, per-half product dirs, flock-shared).
   # GPU pinning: CUDA_VISIBLE_DEVICES = the half's physical GPU, --device
   # cuda:0 (the M7.1 convention).
+  # Pulsar track tap (docs/x2/psrfold/CONTRACT.md, dsart.x2.psr.tap): jobs from
+  # etcd /cmd/psrtrack/ (polled every 5 s), per-stream pulsar-beam filterbanks
+  # under /home/ubuntu/data/psrtrack/<job_id>/, status /mon/psrtrack/...;
+  # <= 8 jobs per half, the lowest priority dropped when the tap costs > 3 ms
+  # per cycle for 3 cycles or the half lags.
   - name: search_compute_0
     cmd: python
     # 2026-06-09: stagger the halves' pinned-host-memory start-up (n09/n13
@@ -218,6 +223,10 @@ routines:
       --cutout-batch-pause-s 0.05
       --mon-interval-s 2.0
       --max-cycles 0
+      --psrtrack-enable
+      --psrtrack-dir /home/ubuntu/data/psrtrack
+      --psrtrack-budget-ms 3.0
+      --psrtrack-max-jobs 8
       --log-level INFO
     hostargs:
       lxd110h01: --cutout-bind-host 10.41.0.205
@@ -271,6 +280,10 @@ routines:
       --cutout-batch-pause-s 0.05
       --mon-interval-s 2.0
       --max-cycles 0
+      --psrtrack-enable
+      --psrtrack-dir /home/ubuntu/data/psrtrack
+      --psrtrack-budget-ms 3.0
+      --psrtrack-max-jobs 8
       --log-level INFO
     hostargs:
       lxd110h01: --cutout-bind-host 10.41.0.205

@@ -1,0 +1,679 @@
+"""Diagnostic plot of one folded pulsar transit (``fold.npz`` -> ``plot.png``).
+
+Modelled on PulsarX ``psrfold_fil``'s plotX / PRESTO prepfold page: a header
+block (source, transit time, catalogue vs best P/DM, measured vs expected S/N,
+efficiency, data quality), the integrated profile over two turns, phase-time
+(sub-integrations), phase-frequency (channels; all-NaN rows = zapped), S/N vs
+trial DM and S/N vs trial period. ``fold.npz`` schema: docs/x2/psrfold/
+CONTRACT.md (FOLD writes it, this module only reads it).
+
+Only numpy + matplotlib (Agg, object API -- no pyplot state, safe inside the
+dashboard's threads). Every panel degrades to a short note instead of raising
+on empty / all-NaN / missing inputs (no detection, all channels zapped, a
+truncated transit).
+
+    python -m dsart.x2.psr.plot fold.npz out.png
+    python -m dsart.x2.psr.plot --synthetic out_dir/   # dev data (fold.npz + plot.png)
+
+Library: :func:`render` (path -> PNG), :func:`render_fold` (arrays + meta ->
+PNG), :func:`load_fold`, :func:`synthetic_fold` / :func:`write_fold_npz`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping, Optional
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Style: ink text, recessive grid/spines, one blue for data, single-hue map
+# ---------------------------------------------------------------------------
+
+INK = "#191919"
+INK2 = "#666666"
+INK3 = "#9c9c9c"
+GRID = "#ebebeb"
+SPINE = "#bdbdbd"
+DATA = "#257de0"          # data lines (categorical slot 1)
+DATA_DARK = "#0f4a96"     # best-fit marker (same hue, darker step)
+ZAP_FACE = "#e4e4e4"      # zapped / no-data cells
+ZAP_HATCH = "#b8b8b8"
+# Single-hue sequential ramp (white -> deep blue), monotone in lightness.
+RAMP = ["#ffffff", "#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e",
+        "#08244a"]
+
+MJD_EPOCH = datetime(1858, 11, 17, tzinfo=timezone.utc)
+DASH = "–"           # en dash for missing values
+
+
+def _cmap():
+    from matplotlib.colors import LinearSegmentedColormap
+
+    cm = LinearSegmentedColormap.from_list("psr_blue", RAMP, N=256)
+    cm.set_bad(ZAP_FACE)
+    return cm
+
+
+# ---------------------------------------------------------------------------
+# Loading + small helpers
+# ---------------------------------------------------------------------------
+
+
+def _parse_meta(raw: Any) -> dict:
+    if raw is None:
+        return {}
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    try:
+        a = np.asarray(raw)
+        v = a.item() if a.size == 1 else a.ravel()[0]
+    except Exception:                                      # noqa: BLE001
+        v = raw
+    if isinstance(v, bytes):
+        v = v.decode("utf-8", "replace")
+    if isinstance(v, Mapping):
+        return dict(v)
+    try:
+        d = json.loads(str(v))
+    except (TypeError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def load_fold(path: str) -> tuple[dict, dict]:
+    """``(arrays, meta)`` from a fold.npz (no pickle)."""
+    with np.load(path, allow_pickle=False) as z:
+        arrays = {k: np.asarray(z[k]) for k in z.files}
+    meta = _parse_meta(arrays.pop("meta", None))
+    return arrays, meta
+
+
+def _num(x: Any) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return math.nan
+    return v if math.isfinite(v) else math.nan
+
+
+def _arr(arrays: Mapping, key: str, ndim: int) -> np.ndarray:
+    """float64 array of exactly ``ndim`` dims, or an empty one."""
+    a = arrays.get(key)
+    if a is None:
+        return np.zeros((0,) * ndim)
+    try:
+        a = np.asarray(a, dtype=np.float64)
+    except (TypeError, ValueError):
+        return np.zeros((0,) * ndim)
+    if a.ndim != ndim:
+        if ndim == 1 and a.size:
+            return a.ravel()
+        return np.zeros((0,) * ndim)
+    return a
+
+
+def _fmt(v: Any, spec: str = ".2f", unit: str = "") -> str:
+    v = _num(v)
+    if math.isnan(v):
+        return DASH
+    return f"{v:{spec}}{unit}"
+
+
+def mjd_to_utc(mjd: Any) -> Optional[datetime]:
+    v = _num(mjd)
+    if math.isnan(v) or not (10000.0 < v < 100000.0):
+        return None
+    return MJD_EPOCH + timedelta(days=v)
+
+
+def _flag(v: Any) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "y")
+    try:
+        return bool(int(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def _clim(a: np.ndarray) -> tuple[float, float]:
+    """Colour limits: the noise floor (median) maps to white, the top
+    0.1 % to the darkest step (at least median + 3 robust sigma), so the
+    pulse stands out of a pale noise background."""
+    f = a[np.isfinite(a)]
+    if f.size == 0:
+        return 0.0, 1.0
+    q25, med, q75, top = np.percentile(f, [25.0, 50.0, 75.0, 99.9])
+    rsig = (q75 - q25) / 1.349
+    lo, hi = med, max(top, med + 3.0 * rsig)
+    if not hi > lo:
+        lo, hi = float(f.min()), float(f.max())
+        if not hi > lo:
+            return lo - 1.0, lo + 1.0
+    return float(lo), float(hi)
+
+
+def _edges(centres: np.ndarray, fallback_width: float = 1.0) -> np.ndarray:
+    """Cell edges from (sorted, finite) centres."""
+    c = np.asarray(centres, dtype=np.float64)
+    if c.size == 0:
+        return np.array([0.0, 1.0])
+    if c.size == 1:
+        h = 0.5 * fallback_width
+        return np.array([c[0] - h, c[0] + h])
+    mid = 0.5 * (c[1:] + c[:-1])
+    return np.concatenate([[c[0] - (mid[0] - c[0])], mid,
+                           [c[-1] + (c[-1] - mid[-1])]])
+
+
+def _style(ax, title: str = "") -> None:
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color(SPINE)
+        ax.spines[s].set_linewidth(0.8)
+    ax.tick_params(colors=INK2, labelcolor=INK, labelsize=8, width=0.6,
+                   length=3)
+    ax.xaxis.label.set_color(INK)
+    ax.yaxis.label.set_color(INK)
+    ax.xaxis.label.set_size(9)
+    ax.yaxis.label.set_size(9)
+    if title:
+        ax.set_title(title, loc="left", fontsize=9.5, color=INK, pad=4,
+                     fontweight="semibold")
+
+
+def _grid(ax, axis: str = "both") -> None:
+    ax.grid(True, axis=axis, color=GRID, linewidth=0.6, zorder=0)
+    ax.set_axisbelow(True)
+
+
+def _note(ax, text: str) -> None:
+    ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center",
+            fontsize=9, color=INK2)
+
+
+def _hatch_bg(ax) -> None:
+    """No-data cells (masked) show as a light grey background."""
+    ax.set_facecolor(ZAP_FACE)
+
+
+def _hatch_rows(ax, edges: np.ndarray, empty: np.ndarray) -> None:
+    """Hatch the all-NaN rows (zapped channels / empty sub-integrations)."""
+    i, n = 0, empty.size
+    while i < n:
+        if not empty[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and empty[j + 1]:
+            j += 1
+        ax.axhspan(edges[i], edges[j + 1], facecolor=ZAP_FACE,
+                   edgecolor=ZAP_HATCH, hatch="////", lw=0.0, zorder=2.5)
+        i = j + 1
+
+
+def _two_turns(a: np.ndarray) -> np.ndarray:
+    return np.concatenate([a, a], axis=-1)
+
+
+# ---------------------------------------------------------------------------
+# Panels
+# ---------------------------------------------------------------------------
+
+
+def _panel_profile(ax, prof: np.ndarray) -> None:
+    _style(ax, "integrated profile")
+    _grid(ax, "y")
+    ax.set_xlim(0.0, 2.0)
+    ax.axvline(1.0, color=GRID, lw=0.8, zorder=0)
+    if prof.size == 0 or not np.isfinite(prof).any():
+        _note(ax, "no profile")
+        return
+    nbin = prof.size
+    x = (np.arange(2 * nbin) + 0.5) / nbin
+    ax.plot(x, _two_turns(prof), color=DATA, lw=1.1, drawstyle="steps-mid",
+            zorder=3)
+    ax.axhline(0.0, color=SPINE, lw=0.6, zorder=1)
+    ax.set_ylabel("amplitude (σ)")
+    ax.margins(y=0.08)
+
+
+def _panel_phase_time(ax, pt: np.ndarray, sub_mjd: np.ndarray,
+                      mjd_transit: float, tobs_s: float, cmap) -> None:
+    _style(ax, "phase – time")
+    _hatch_bg(ax)
+    ax.set_xlim(0.0, 2.0)
+    ax.set_xlabel("pulse phase (turns)")
+    if pt.ndim != 2 or pt.size == 0:
+        _note(ax, "no sub-integrations")
+        return
+    nsub, nbin = pt.shape
+    t0 = mjd_transit
+    ylabel = "minutes from transit"
+    if math.isnan(t0):
+        t0 = float(sub_mjd[0]) if sub_mjd.size else math.nan
+        ylabel = "minutes from start"
+    if sub_mjd.size == nsub and np.isfinite(sub_mjd).all() and not math.isnan(t0):
+        y = (sub_mjd - t0) * 1440.0
+        order = np.argsort(y)
+        y, pt = y[order], pt[order]
+        sub_w = (tobs_s / 60.0 / nsub) if tobs_s > 0 else 1.0
+        ye = _edges(y, sub_w)
+    else:
+        ye = np.arange(nsub + 1, dtype=np.float64)
+        ylabel = "sub-integration"
+    xe = np.arange(2 * nbin + 1, dtype=np.float64) / nbin
+    z = np.ma.masked_invalid(_two_turns(pt))
+    if z.mask.all():
+        _hatch_rows(ax, ye, np.ones(nsub, dtype=bool))
+        _note(ax, "all sub-integrations empty")
+        ax.set_ylim(ye[0], ye[-1])
+        ax.set_ylabel(ylabel)
+        return
+    lo, hi = _clim(z.filled(np.nan))
+    ax.pcolormesh(xe, ye, z, cmap=cmap, vmin=lo, vmax=hi, shading="flat",
+                  rasterized=True, zorder=2)
+    _hatch_rows(ax, ye, ~np.isfinite(pt).any(axis=1))
+    ax.set_ylim(ye[0], ye[-1])
+    ax.set_ylabel(ylabel)
+
+
+def _panel_phase_freq(ax, pf: np.ndarray, freqs: np.ndarray, cmap) -> int:
+    """Returns the number of zapped (all-NaN) channels."""
+    _hatch_bg(ax)
+    ax.set_xlim(0.0, 2.0)
+    ax.set_xlabel("pulse phase (turns)")
+    if pf.ndim != 2 or pf.size == 0:
+        _style(ax, "phase – frequency")
+        _note(ax, "no channel data")
+        return 0
+    nchan, nbin = pf.shape
+    zapped_rows = ~np.isfinite(pf).any(axis=1)
+    nzap = int(zapped_rows.sum())
+    _style(ax, f"phase – frequency   ({nzap}/{nchan} channels zapped)"
+               if nzap else "phase – frequency")
+    if freqs.size == nchan and np.isfinite(freqs).all():
+        order = np.argsort(freqs)
+        f, pf = freqs[order], pf[order]
+        df = float(np.median(np.abs(np.diff(f)))) if nchan > 1 else 1.0
+        ye = _edges(f, df)
+        ylabel = "frequency (MHz)"
+    else:
+        ye = np.arange(nchan + 1, dtype=np.float64)
+        ylabel = "channel"
+    ax.set_ylim(ye[0], ye[-1])
+    ax.set_ylabel(ylabel)
+    if nzap == nchan:
+        _hatch_rows(ax, ye, np.ones(nchan, dtype=bool))
+        ax.text(0.5, 0.5, "all channels zapped", transform=ax.transAxes,
+                ha="center", va="center", fontsize=9, color=INK,
+                bbox=dict(facecolor="white", edgecolor="none", pad=3),
+                zorder=5)
+        return nzap
+    xe = np.arange(2 * nbin + 1, dtype=np.float64) / nbin
+    z = np.ma.masked_invalid(_two_turns(pf))
+    lo, hi = _clim(z.filled(np.nan))
+    ax.pcolormesh(xe, ye, z, cmap=cmap, vmin=lo, vmax=hi, shading="flat",
+                  rasterized=True, zorder=2)
+    _hatch_rows(ax, ye, ~np.isfinite(pf).any(axis=1))
+    return nzap
+
+
+def _ref_lines(ax, best: float, cat: float) -> None:
+    """Solid line at the best trial, dashed at the catalogue value; the two
+    labels sit on opposite sides so they never overprint."""
+    lo, hi = sorted(ax.get_xlim())
+    cat_left = (not math.isnan(best)) and (not math.isnan(cat)) and cat <= best
+    for x, label, is_best in ((cat, "catalogue", False), (best, "best", True)):
+        if math.isnan(x) or not (lo <= x <= hi):
+            continue
+        if is_best:
+            ax.axvline(x, color=DATA_DARK, lw=0.9, zorder=2)
+            left = not cat_left and not math.isnan(cat) and cat > best
+        else:
+            ax.axvline(x, color=INK3, lw=0.9, ls=(0, (3, 2)), zorder=2)
+            left = cat_left
+        ax.annotate(label, (x, 1.0), xycoords=("data", "axes fraction"),
+                    xytext=(-3 if left else 3, -1), textcoords="offset points",
+                    ha="right" if left else "left", va="top", fontsize=7.5,
+                    color=INK2)
+
+
+def _curve(ax, x: np.ndarray, y: np.ndarray) -> bool:
+    ok = np.isfinite(x) & np.isfinite(y)
+    if not ok.any():
+        return False
+    o = np.argsort(x[ok])
+    xs, ys = x[ok][o], y[ok][o]
+    ax.plot(xs, ys, color=DATA, lw=1.1, zorder=3)
+    if xs.size <= 80:
+        ax.plot(xs, ys, ls="none", marker="o", ms=2.6, color=DATA, zorder=3)
+    k = int(np.argmax(ys))
+    ax.plot([xs[k]], [ys[k]], ls="none", marker="o", ms=5.5,
+            mfc=DATA_DARK, mec="white", mew=1.0, zorder=4)
+    pad = 0.02 * (xs[-1] - xs[0]) if xs[-1] > xs[0] else 0.5
+    ax.set_xlim(xs[0] - pad, xs[-1] + pad)
+    return True
+
+
+def _panel_dm(ax, dm: np.ndarray, snr: np.ndarray, best_dm: float,
+              dm_cat: float) -> None:
+    _style(ax, "S/N vs DM")
+    _grid(ax)
+    ax.set_xlabel("DM (pc cm$^{-3}$)")
+    ax.set_ylabel("S/N")
+    if dm.size == 0 or dm.size != snr.size or not _curve(ax, dm, snr):
+        _note(ax, "no DM trials")
+        return
+    _ref_lines(ax, best_dm, dm_cat)
+
+
+def _panel_period(ax, p: np.ndarray, snr: np.ndarray, best_p: float,
+                  p_cat: float) -> None:
+    _style(ax, "S/N vs period")
+    _grid(ax)
+    ax.set_ylabel("S/N")
+    if p.size == 0 or p.size != snr.size or not np.isfinite(p).any():
+        ax.set_xlabel("period offset")
+        _note(ax, "no period trials")
+        return
+    pf = p[np.isfinite(p)]
+    if not math.isnan(best_p) and pf.min() <= best_p <= pf.max():
+        ref, ref_name = best_p, "best"
+    else:
+        ref, ref_name = float(np.median(pf)), "grid centre"
+    span = float(pf.max() - pf.min())
+    if span >= 1e-6 or span == 0.0:
+        scale, unit = 1e6, "µs"
+    else:
+        scale, unit = 1e9, "ns"
+    ax.set_xlabel(f"P − {ref * 1e3:.6f} ms ({ref_name}) [{unit}]")
+    if not _curve(ax, (p - ref) * scale, snr):
+        _note(ax, "no period trials")
+        return
+    _ref_lines(ax, (best_p - ref) * scale, (p_cat - ref) * scale)
+
+
+# ---------------------------------------------------------------------------
+# Header
+# ---------------------------------------------------------------------------
+
+
+def _header(ax, meta: Mapping, nzap: int, shapes: Mapping[str, int]) -> None:
+    ax.set_axis_off()
+    snr = _num(meta.get("snr"))
+    exp = _num(meta.get("snr_expected"))
+    eff = _num(meta.get("efficiency"))
+    if math.isnan(eff) and not math.isnan(snr) and exp > 0:
+        eff = snr / exp
+    p_cat, p_best = _num(meta.get("p0_cat")), _num(meta.get("best_p"))
+    tobs = _num(meta.get("tobs_s"))
+    utc = mjd_to_utc(meta.get("mjd_transit"))
+    nbin = meta.get("nbin", shapes.get("nbin"))
+    nsub = meta.get("nsub", shapes.get("nsub"))
+    nchan = meta.get("nchan", shapes.get("nchan"))
+    flags = [n for k, n in (("binary", "binary"), ("low_dm", "low DM"))
+             if _flag(meta.get(k))]
+
+    def ms(v, spec):
+        return _fmt(v * 1e3 if not math.isnan(v) else v, spec, " ms")
+
+    col_a = [
+        ("transit (UTC)", utc.strftime("%Y-%m-%d %H:%M:%S") if utc else DASH),
+        ("transit MJD", _fmt(meta.get("mjd_transit"), ".5f")),
+        ("pointing dec", _fmt(meta.get("dec_pointing"), "+.2f", "°")),
+        ("S1400", _fmt(meta.get("s1400_mjy"), ".2f", " mJy")),
+        ("W50", _fmt(meta.get("w50_ms"), ".2f", " ms")),
+        ("flags", ", ".join(flags) if flags else "none"),
+    ]
+    col_b = [
+        ("P0 catalogue", ms(p_cat, ".6f")),
+        ("P best (topo)", ms(p_best, ".6f")),
+        ("DM catalogue", _fmt(meta.get("dm_cat"), ".2f")),
+        ("DM best", _fmt(meta.get("best_dm"), ".2f")),
+        ("t_obs", (_fmt(tobs, ".0f", " s") + f"  ({tobs / 60:.1f} min)")
+         if not math.isnan(tobs) else DASH),
+        ("nbin / nsub / nchan", f"{nbin if nbin is not None else DASH} / "
+                                f"{nsub if nsub is not None else DASH} / "
+                                f"{nchan if nchan is not None else DASH}"),
+        ("valid fraction", _fmt(meta.get("valid_frac"), ".3f")
+         + (f"   ({nzap} ch zapped)" if nzap else "")),
+    ]
+    y0, dy = 0.98, 0.135
+    for x_k, x_v, col in ((0.0, 0.17, col_a), (0.37, 0.56, col_b)):
+        for i, (k, v) in enumerate(col):
+            y = y0 - i * dy
+            ax.text(x_k, y, k, transform=ax.transAxes, ha="left", va="top",
+                    fontsize=8.5, color=INK2)
+            ax.text(x_v, y, v, transform=ax.transAxes, ha="left", va="top",
+                    fontsize=8.5, color=INK)
+    # Hero: measured S/N, then expected + efficiency.
+    xh = 0.80
+    ax.text(xh, y0, "S/N", transform=ax.transAxes, ha="left", va="top",
+            fontsize=8.5, color=INK2)
+    ax.text(xh, y0 - 0.12, _fmt(snr, ".1f") if not math.isnan(snr)
+            else "no detection", transform=ax.transAxes, ha="left", va="top",
+            fontsize=24 if not math.isnan(snr) else 14, color=INK,
+            fontweight="semibold")
+    ax.text(xh, y0 - 0.48, "expected", transform=ax.transAxes, ha="left",
+            va="top", fontsize=8.5, color=INK2)
+    ax.text(xh + 0.085, y0 - 0.48, _fmt(exp, ".1f"), transform=ax.transAxes,
+            ha="left", va="top", fontsize=8.5, color=INK)
+    ax.text(xh, y0 - 0.615, "efficiency", transform=ax.transAxes, ha="left",
+            va="top", fontsize=8.5, color=INK2)
+    ax.text(xh + 0.085, y0 - 0.615, _fmt(eff, ".2f"), transform=ax.transAxes,
+            ha="left", va="top", fontsize=8.5, color=INK)
+
+
+# ---------------------------------------------------------------------------
+# Render
+# ---------------------------------------------------------------------------
+
+
+def render_fold(arrays: Mapping[str, Any], meta: Mapping[str, Any],
+                out_png: str, *, dpi: int = 100) -> str:
+    """Render one fold to ``out_png`` (written atomically). Returns the path."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    meta = dict(meta or {})
+    prof = _arr(arrays, "profile", 1)
+    pt = _arr(arrays, "phase_time", 2)
+    pf = _arr(arrays, "phase_freq", 2)
+    sub_mjd = _arr(arrays, "sub_mjd", 1)
+    freqs = _arr(arrays, "freqs_mhz", 1)
+    dm, dm_snr = _arr(arrays, "dm_trials", 1), _arr(arrays, "dm_snr", 1)
+    p, p_snr = _arr(arrays, "p_trials_s", 1), _arr(arrays, "p_snr", 1)
+    shapes = {"nbin": prof.size or (pt.shape[1] if pt.size else None),
+              "nsub": pt.shape[0] if pt.size else None,
+              "nchan": pf.shape[0] if pf.size else None}
+
+    cmap = _cmap()
+    fig = Figure(figsize=(14.0, 9.0), dpi=dpi, facecolor="white")
+    FigureCanvasAgg(fig)
+    gs = fig.add_gridspec(2, 3, left=0.055, right=0.985, top=0.905,
+                          bottom=0.065, width_ratios=[1.0, 1.0, 0.9],
+                          height_ratios=[1.0, 2.6], wspace=0.26, hspace=0.12)
+    ax_prof = fig.add_subplot(gs[0, 0])
+    ax_pt = fig.add_subplot(gs[1, 0], sharex=ax_prof)
+    ax_hdr = fig.add_subplot(gs[0, 1:])
+    ax_pf = fig.add_subplot(gs[1, 1])
+    right = gs[1, 2].subgridspec(2, 1, hspace=0.42)
+    ax_dm = fig.add_subplot(right[0])
+    ax_p = fig.add_subplot(right[1])
+
+    mjd_t = _num(meta.get("mjd_transit"))
+    _panel_profile(ax_prof, prof)
+    ax_prof.tick_params(labelbottom=False)
+    _panel_phase_time(ax_pt, pt, sub_mjd, mjd_t, _num(meta.get("tobs_s")),
+                      cmap)
+    nzap = _panel_phase_freq(ax_pf, pf, freqs, cmap)
+    _panel_dm(ax_dm, dm, dm_snr, _num(meta.get("best_dm")),
+              _num(meta.get("dm_cat")))
+    _panel_period(ax_p, p, p_snr, _num(meta.get("best_p")),
+                  _num(meta.get("p0_cat")))
+    _header(ax_hdr, meta, nzap, shapes)
+
+    psr = str(meta.get("psr") or "unknown pulsar")
+    fig.text(0.055, 0.965, f"PSR {psr}", ha="left", va="center",
+             fontsize=15, color=INK, fontweight="semibold")
+    sub = str(meta.get("job_id") or "")
+    fig.text(0.055 + 0.0105 * (len(psr) + 5), 0.964, sub, ha="left",
+             va="center", fontsize=9, color=INK2)
+    fig.text(0.985, 0.012,
+             "dsart.x2.psr.plot · 2x search pulsar beam · rendered "
+             + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+             ha="right", va="bottom", fontsize=7, color=INK3)
+
+    out_png = os.fspath(out_png)
+    d = os.path.dirname(os.path.abspath(out_png))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".plot-", suffix=".png", dir=d)
+    os.close(fd)
+    try:
+        fig.savefig(tmp, format="png", dpi=dpi, facecolor="white")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out_png)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return out_png
+
+
+def render(npz_path: str, out_png: str, *, dpi: int = 100) -> str:
+    """fold.npz -> PNG. Returns ``out_png``."""
+    arrays, meta = load_fold(npz_path)
+    return render_fold(arrays, meta, out_png, dpi=dpi)
+
+
+# ---------------------------------------------------------------------------
+# Synthetic folds (dev / tests only)
+# ---------------------------------------------------------------------------
+
+
+def synthetic_fold(*, psr: str = "B1933+16", job_id: Optional[str] = None,
+                   mjd_transit: float = 61378.94042, p0: float = 0.358738,
+                   dm: float = 158.52, snr: float = 45.0,
+                   snr_expected: float = 70.0, nbin: int = 128, nsub: int = 32,
+                   nchan: int = 64, tobs_s: float = 840.0,
+                   zap: tuple = (5, 6, 7, 30, 31), detect: bool = True,
+                   seed: int = 0) -> tuple[dict, dict]:
+    """A plausible fold (arrays, meta) following the CONTRACT.md schema.
+
+    ``detect=False`` gives pure noise and a NaN S/N (a non-detection).
+    """
+    rng = np.random.default_rng(seed)
+    f32 = np.float32
+    phase = (np.arange(nbin) + 0.5) / nbin
+    w = 0.012
+    shape = np.exp(-0.5 * ((phase - 0.3) / w) ** 2)
+    shape += 0.35 * np.exp(-0.5 * ((phase - 0.33) / (0.6 * w)) ** 2)
+    amp = 1.0 if detect else 0.0
+    t_rel = (np.arange(nsub) + 0.5) / nsub - 0.5          # -0.5 .. 0.5
+    beam = np.exp(-0.5 * (t_rel / 0.3) ** 2)               # drift through beam
+    pt = rng.standard_normal((nsub, nbin)) + amp * 2.5 * beam[:, None] * shape
+    freqs = 1498.5 - 2.9297 * np.arange(nchan)
+    spec = (freqs / 1400.0) ** -1.6
+    pf = rng.standard_normal((nchan, nbin)) + amp * 1.6 * spec[:, None] * shape
+    zapped = sorted({int(z) for z in zap if 0 <= int(z) < nchan})
+    pf[zapped, :] = np.nan
+    prof = pt.mean(axis=0)
+    off = np.abs(phase - 0.3) > 0.1
+    prof = (prof - np.median(prof[off])) / (np.std(prof[off]) or 1.0)
+    sub_mjd = mjd_transit + t_rel * tobs_s / 86400.0
+    dm_trials = dm + np.linspace(-6.0, 6.0, 61)
+    p_trials = p0 + np.linspace(-2.0e-6, 2.0e-6, 61)
+    if detect:
+        dm_snr = snr / np.sqrt(1.0 + ((dm_trials - dm - 0.2) / 1.2) ** 2)
+        p_snr = snr / np.sqrt(1.0 + ((p_trials - p0 - 1.5e-7) / 4e-7) ** 2)
+        best_dm, best_p, s = dm + 0.2, p0 + 1.5e-7, snr
+    else:
+        dm_snr = np.zeros_like(dm_trials)
+        p_snr = np.zeros_like(p_trials)
+        best_dm, best_p, s = math.nan, math.nan, math.nan
+    dm_snr = dm_snr + rng.normal(0.0, 0.6, dm_trials.size) + (0 if detect else 3)
+    p_snr = p_snr + rng.normal(0.0, 0.6, p_trials.size) + (0 if detect else 3)
+    if job_id is None:
+        utc = mjd_to_utc(mjd_transit)
+        job_id = f"{psr}_{utc:%Y%m%dT%H%M%S}" if utc else f"{psr}_synthetic"
+    meta = {
+        "psr": psr, "job_id": job_id, "mjd_transit": mjd_transit,
+        "dm_cat": dm, "p0_cat": p0, "best_dm": best_dm, "best_p": best_p,
+        "snr": s, "snr_expected": snr_expected,
+        "efficiency": (s / snr_expected) if detect else math.nan,
+        "nbin": nbin, "nsub": nsub, "nchan": nchan, "tobs_s": tobs_s,
+        "valid_frac": 1.0 - len(zapped) / max(nchan, 1), "s1400_mjy": 42.0,
+        "w50_ms": 2.1, "dec_pointing": 16.27, "binary": False, "low_dm": False,
+    }
+    arrays = {
+        "profile": prof.astype(f32), "phase_time": pt.astype(f32),
+        "phase_freq": pf.astype(f32), "sub_mjd": sub_mjd.astype(np.float64),
+        "freqs_mhz": freqs.astype(f32), "dm_trials": dm_trials.astype(f32),
+        "dm_snr": dm_snr.astype(f32), "p_trials_s": p_trials.astype(np.float64),
+        "p_snr": p_snr.astype(f32),
+    }
+    return arrays, meta
+
+
+def _json_default(o):
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.bool_):
+        return bool(o)
+    raise TypeError(type(o))
+
+
+def meta_json(meta: Mapping) -> str:
+    """JSON text with NaN -> null (strict JSON for result.json / npz meta)."""
+    clean = {k: (None if isinstance(v, float) and not math.isfinite(v) else v)
+             for k, v in dict(meta).items()}
+    return json.dumps(clean, default=_json_default, allow_nan=False)
+
+
+def write_fold_npz(path: str, arrays: Mapping[str, Any],
+                   meta: Mapping[str, Any]) -> str:
+    """Write a fold.npz in the CONTRACT.md layout (``meta`` = 0-d str)."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    np.savez(path, meta=np.array(meta_json(meta)), **dict(arrays))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Optional[list] = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m dsart.x2.psr.plot",
+        description="Render a folded pulsar transit (fold.npz) to a PNG.")
+    ap.add_argument("npz", nargs="?", help="fold.npz")
+    ap.add_argument("png", nargs="?", help="output PNG")
+    ap.add_argument("--synthetic", metavar="DIR",
+                    help="write a synthetic fold.npz + plot.png into DIR")
+    ap.add_argument("--dpi", type=int, default=100)
+    a = ap.parse_args(argv)
+    if a.synthetic:
+        arrays, meta = synthetic_fold()
+        npz = write_fold_npz(os.path.join(a.synthetic, "fold.npz"), arrays,
+                             meta)
+        print(render(npz, os.path.join(a.synthetic, "plot.png"), dpi=a.dpi))
+        return 0
+    if not (a.npz and a.png):
+        ap.error("need fold.npz and out.png (or --synthetic DIR)")
+    print(render(a.npz, a.png, dpi=a.dpi))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

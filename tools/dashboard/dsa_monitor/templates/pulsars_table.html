@@ -1,0 +1,28 @@
+<div class="psr-table-wrap">
+<table class="psr">
+    <thead>
+    <tr>
+        <th>UTC (transit)</th><th>PSR</th><th class="num">DM</th><th class="num">P0 (ms)</th>
+        <th class="num">S1400 (mJy)</th><th>state</th><th class="num">S/N</th>
+        <th class="num">expected</th><th class="num">efficiency</th><th class="num">t_obs (s)</th><th></th>
+    </tr>
+    </thead>
+    <tbody>
+    {% for r in rows %}
+    <tr>
+        <td class="mono">{{ r.utc }}</td>
+        <td><a href="/pulsars/history/{{ r.psr|urlencode }}" title="history of {{ r.psr }}">{{ r.psr }}</a>{% if r.flags %} <span class="psr-small">({{ r.flags }})</span>{% endif %}</td>
+        <td class="num">{{ r.dm }}</td>
+        <td class="num">{{ r.p0_ms }}</td>
+        <td class="num">{{ r.s1400 }}</td>
+        <td><span class="psr-state {{ r.state_cls }}">{{ r.state }}</span></td>
+        <td class="num">{{ r.snr }}</td>
+        <td class="num">{{ r.snr_expected }}</td>
+        <td class="num">{{ r.efficiency }}</td>
+        <td class="num">{{ r.tobs }}</td>
+        <td><a href="/pulsars/{{ r.job_id|urlencode }}">details</a></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>

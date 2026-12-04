@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}{{ v.psr if v else 'Pulsar' }} {{ job_id }} – DSA Monitor{% endblock %}
+{% block head_extra %}{% include "pulsars_style.html" %}{% endblock %}
+
+{% block content %}
+{% if not v %}
+<div class="banner warn">{{ error }}</div>
+<p><a href="/pulsars">← all pulsar transits</a></p>
+{% else %}
+<div class="card">
+    <div class="psr-head">
+        <h2 style="margin:0;">PSR {{ v.psr }}</h2>
+        <span class="psr-state {{ v.state_cls }}">{{ v.state }}</span>
+        <span class="psr-small">{{ v.job_id }} · transit {{ v.utc }} UTC</span>
+        <a class="psr-small" href="/pulsars/history/{{ v.psr|urlencode }}">history</a>
+        <a class="psr-small" href="/pulsars">← all transits</a>
+    </div>
+    <div class="psr-grid">
+        <div class="psr-stat"><div class="k">S/N</div><div class="v">{{ v.snr }}</div></div>
+        <div class="psr-stat"><div class="k">expected S/N</div><div class="v">{{ v.snr_expected }}</div></div>
+        <div class="psr-stat"><div class="k">efficiency</div><div class="v">{{ v.efficiency }}</div></div>
+        <div class="psr-stat"><div class="k">DM (cat.)</div><div class="v">{{ v.dm }}</div></div>
+        <div class="psr-stat"><div class="k">P0 (ms)</div><div class="v">{{ v.p0_ms }}</div></div>
+        <div class="psr-stat"><div class="k">S1400 (mJy)</div><div class="v">{{ v.s1400 }}</div></div>
+        <div class="psr-stat"><div class="k">t_obs (s)</div><div class="v">{{ v.tobs }}</div></div>
+    </div>
+    {% if v.flags %}<p class="psr-small">flags: {{ v.flags }}</p>{% endif %}
+    {% if v.notes %}<p class="psr-small">notes: {{ v.notes }}</p>{% endif %}
+</div>
+
+<div class="plot-card">
+    {% if plot_ok %}
+    <a href="/pulsars/img/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/img/{{ v.job_id|urlencode }}.png" alt="fold diagnostic for {{ v.psr }}"></a>
+    {% else %}
+    <div class="banner info" style="margin:0;">No plot yet{% if v.state not in ('folded', 'failed') %} — the transit is {{ v.state }}{% endif %}.</div>
+    {% endif %}
+</div>
+
+<div class="psr-cols">
+    <div class="card">
+        <h3>result.json</h3>
+        {% if result_items %}
+        <table class="metric">
+            {% for k, val in result_items %}<tr><th>{{ k }}</th><td>{{ val }}</td></tr>{% endfor %}
+        </table>
+        {% else %}<p class="psr-small">{{ result_note or 'empty' }}</p>{% endif %}
+    </div>
+    <div class="card">
+        <h3>database row</h3>
+        <table class="metric">
+            {% for k, val in db_items %}<tr><th>{{ k }}</th><td>{{ val }}</td></tr>{% endfor %}
+        </table>
+    </div>
+</div>
+{% endif %}
+{% endblock %}

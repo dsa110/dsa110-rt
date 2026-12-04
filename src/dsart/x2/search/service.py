@@ -439,6 +439,12 @@ def mon_payloads(svc: OwnerService, *, opoint: str) -> Dict[str, dict]:
         pattern_build_ok=int(all(v.get("ok") for v in eng.build_status.values())),
         pattern_id=str(next(iter(eng.build_status.values()), {}).get("pattern_id", "")),
         plan_id=plan.plan_id, ts_wall_unix=now)
+    tap = getattr(eng, "psr_tap", None)
+    if tap is not None:
+        try:
+            out[f"{base}/compute/{svc.g}"]["psrtrack"] = tap.status()
+        except Exception:                                    # noqa: BLE001
+            pass
     for s in plan.dms:
         st = eng.states[s.d]
         sk = st.layer2._s_k.detach().cpu().numpy()
@@ -560,6 +566,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--prime-cycles", type=int, default=2,
                    help="throwaway cycles of a twin engine on in-memory data before the live engine "
                         "(first-use costs out of the first live cycle; 0 = off)")
+    # pulsar track tap (docs/x2/psrfold/CONTRACT.md): jobs from etcd /cmd/psrtrack/,
+    # per-stream pulsar-beam filterbanks under --psrtrack-dir/<job_id>/
+    p.add_argument("--psrtrack-enable", action="store_true",
+                   help="run the pulsar track tap (default off)")
+    p.add_argument("--psrtrack-dir", default="/home/ubuntu/data/psrtrack")
+    p.add_argument("--psrtrack-budget-ms", type=float, default=3.0,
+                   help="per-cycle tap cost (host or GPU) above which, for 3 cycles in a row, "
+                        "the lowest-priority job is dropped")
+    p.add_argument("--psrtrack-max-jobs", type=int, default=8, help="concurrent jobs per half")
+    p.add_argument("--psrtrack-poll-s", type=float, default=5.0, help="etcd job poll period")
+    p.add_argument("--psrtrack-lag-drop-ms", type=float, default=3000.0,
+                   help="ring lag above which (3 cycles in a row) a job is dropped; a "
+                        "lag-recovery seek drops one at once")
     p.add_argument("--log-level", default="INFO")
     a = p.parse_args(argv)                  # strict: a stray (e.g. 1x) argument fails loudly
     logging.basicConfig(level=getattr(logging, a.log_level.upper(), logging.INFO))
@@ -646,6 +665,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                        max_lag_cycles=int(a.max_lag_cycles))
     mon = MonThread(svc, opoint=a.opoint, put=_etcd_put(), interval_s=a.mon_interval_s)
     mon.start()
+    tap, tap_link = (start_psr_tap(svc, a, node=node, geom=geom, clock=clock)
+                     if a.psrtrack_enable else (None, None))
     n = 0
     idle_s = 0.0
     try:
@@ -663,6 +684,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             n += 1
     finally:
         mon.stop_ev.set()
+        if tap is not None:
+            eng.psr_tap = None
+            tap.stop()
+        if tap_link is not None:
+            tap_link.stop()
         if listener is not None:
             listener.stop()
         if emitter is not None:
@@ -670,6 +696,37 @@ def main(argv: Optional[List[str]] = None) -> int:
         if retention is not None:
             retention.stop()
     return 0
+
+
+def start_psr_tap(svc: "OwnerService", a, *, node: str, geom: dict, clock: "MjdClock") -> tuple:
+    """Attach the pulsar track tap to the half's engine: ``(PsrTap, EtcdLink)``,
+    or ``(None, None)`` when the set-up fails (logged; the search runs on)."""
+    try:
+        from ..psr.jobs import EtcdLink
+        from ..psr.tap import PsrTap, TapConfig
+
+        link = EtcdLink(poll_s=a.psrtrack_poll_s)
+        sched, m = svc.sched, svc.mon
+
+        def lag():
+            return float(max(m.lag_ms.values(), default=0.0)), int(sched.n_seeks)
+
+        tap = PsrTap(svc.eng, cfg=TapConfig(out_dir=a.psrtrack_dir,
+                                            budget_ms=float(a.psrtrack_budget_ms),
+                                            max_jobs=int(a.psrtrack_max_jobs),
+                                            lag_drop_ms=float(a.psrtrack_lag_drop_ms)),
+                     sid=svc.sid, g=svc.g, host=node, cell_rad=float(geom["cell_l_rad"]),
+                     mjd_of_native=clock.mjd_of_native, jobs=link.snapshot,
+                     publish=link.publish, lag_fn=lag)
+        link.start()
+        tap.start()
+        svc.eng.psr_tap = tap
+        _LOG.info("psrtrack tap on: dir %s, budget %.1f ms, max %d jobs", a.psrtrack_dir,
+                  a.psrtrack_budget_ms, a.psrtrack_max_jobs)
+        return tap, link
+    except Exception:                                        # noqa: BLE001 -- search first
+        _LOG.exception("psrtrack tap set-up failed; the search runs without it")
+        return None, None
 
 
 def _value_map_for(op, antpos_path: str, dec_deg: float):

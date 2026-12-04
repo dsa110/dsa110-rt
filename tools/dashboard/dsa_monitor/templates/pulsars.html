@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Pulsars – DSA Monitor{% endblock %}
+{% block head_extra %}{% include "pulsars_style.html" %}{% endblock %}
+
+{% block content %}
+<div class="card">
+    <div class="psr-head">
+        <h2 style="margin:0;">Pulsar transits{% if psr %} — {{ psr }}{% endif %}</h2>
+        <span class="psr-small">catalogue pulsars folded from the 2x search's pulsar beam, newest first</span>
+        {% if psr %}<a class="psr-small" href="/pulsars">all pulsars</a>
+        <a class="psr-small" href="/pulsars/history/{{ psr|urlencode }}">history plot</a>{% endif %}
+    </div>
+    {% if counts %}
+    <div class="psr-counts" style="margin-top:8px;">
+        {% for s in states %}{% if counts.get(s) %}<span><span class="psr-state {{ s }}">{{ s }}</span> {{ counts.get(s) }}</span>{% endif %}{% endfor %}
+        {% for s, n in counts.items() %}{% if s not in states %}<span><span class="psr-state">{{ s }}</span> {{ n }}</span>{% endif %}{% endfor %}
+    </div>
+    {% endif %}
+    <form class="controls" method="get" action="/pulsars" style="margin:10px 0 0;">
+        <label for="psr">PSR</label>
+        <input id="psr" name="psr" value="{{ psr or '' }}" placeholder="e.g. J1935+1616" size="14">
+        <button class="btn" type="submit">filter</button>
+    </form>
+</div>
+
+{% if error %}
+<div class="banner info">{{ error }} — nothing to show yet.</div>
+{% elif not rows %}
+<div class="banner info">No transits recorded{% if psr %} for {{ psr }}{% endif %} yet.</div>
+{% else %}
+<div class="card">
+    {% include "pulsars_table.html" %}
+    <p class="psr-small" style="margin-top:8px;">{{ rows|length }} transit(s) · database {{ db }} (read-only)</p>
+</div>
+{% endif %}
+{% endblock %}

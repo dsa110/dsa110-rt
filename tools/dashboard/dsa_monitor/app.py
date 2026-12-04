@@ -347,6 +347,11 @@ app.jinja_env.auto_reload = False
 # must never be browser-cached).
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 2592000          # 30 days
 
+# Pulsars tab (psrfold transit folds, read-only): routes in psrfold_pages.py.
+import psrfold_pages  # noqa: E402
+
+app.register_blueprint(psrfold_pages.bp)
+
 
 @app.template_global()
 def static_v(filename: str) -> str:

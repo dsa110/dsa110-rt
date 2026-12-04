@@ -459,6 +459,29 @@ class GpuBackend:
     def layer2_sigma(self, st, taps: torch.Tensor, max_samples: int) -> torch.Tensor:
         return torch.from_numpy(self.to_host({0: self.layer2_launch(st, taps, max_samples)})[0])
 
+    def psr_tap(self, st, geom, yx: np.ndarray, t0: int, n: int, *,
+                max_tmp_bytes: int = 32 << 20) -> tuple:
+        """Pulsar track tap (``dsart.x2.psr.tap``) of stream rows ``[t0, t0 + n)``
+        for the jobs at fractional pixels ``yx [J, 2]`` (row, col), on the
+        COMPUTE stream after the cycle's work (the code ring rows are the ones
+        this cycle's K0 wrote; the next cycle's K0 is ordered after). Nothing
+        waits: the ``[S, J, n]`` result goes to pinned host memory
+        non-blocking; returns ``(host tensor, (start event, end event))`` --
+        the caller's writer thread waits on the end event, the timing is read
+        a cycle later with ``query()``. Not in ``gpu_ms`` (``pop_gpu_ms``
+        would then wait for it on the cycle thread)."""
+        from ..psr.tap import gpu_tap
+
+        x = self.dm[st.spec.d]
+        with _OnStream(self.compute):
+            e0 = self._ev(self.compute)
+            out = gpu_tap(x.codes, geom, np.ascontiguousarray(yx, dtype=np.float64), int(t0),
+                          int(n))
+            host = out.to("cpu", non_blocking=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e1.record(self.compute)
+        return host, (e0, e1)
+
     def pop_gpu_ms(self, by_stage: bool = False) -> dict:
         """Per DM since the last call (syncs): the compute-stream ms summed
         over stages (the duty numerator; ``h2d`` runs on the copy stream and

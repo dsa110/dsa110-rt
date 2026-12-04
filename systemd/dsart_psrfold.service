@@ -1,0 +1,35 @@
+[Unit]
+Description=DSA-110 dsart psrfold: catalogue-pulsar transit scheduler + collector + folder (h23)
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/docs/x2/psrfold/CONTRACT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs under the operator user: posts /cmd/psrtrack/<job> to etcd, rsyncs/ssh's
+# into the search nodes (nNN.pro.pvt, BatchMode) and writes
+# /dataz/dsa110/operations/psrfold. Folding phases come from PINT in the
+# chr-preview env (subprocess, see configs/psrfold.yaml fold.python).
+WorkingDirectory=/home/ubuntu/vikram/dev/dsa110-rt
+ExecStart=/home/ubuntu/anaconda3/envs/dsart_h23/bin/python -u -m dsart.services.psrfold --config /home/ubuntu/vikram/dev/dsa110-rt/configs/psrfold.yaml
+Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/src
+Environment=PATH=/home/ubuntu/anaconda3/envs/dsart_h23/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+# folding is numpy on one transit at a time; keep BLAS pools small
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=MPLBACKEND=Agg
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=60
+KillMode=mixed
+Nice=5
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsart_psrfold
+
+[Install]
+WantedBy=default.target

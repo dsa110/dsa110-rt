@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ psr }} history – DSA Monitor{% endblock %}
+{% block head_extra %}{% include "pulsars_style.html" %}{% endblock %}
+
+{% block content %}
+<div class="card">
+    <div class="psr-head">
+        <h2 style="margin:0;">PSR {{ psr }} — history</h2>
+        <a class="psr-small" href="/pulsars?psr={{ psr|urlencode }}">table only</a>
+        <a class="psr-small" href="/pulsars">← all transits</a>
+    </div>
+</div>
+{% if error %}
+<div class="banner info">{{ error }} — nothing to show yet.</div>
+{% else %}
+<div class="plot-card">
+    <img class="psr-fig" src="/pulsars/history/{{ psr|urlencode }}/plot.png" alt="S/N and efficiency of {{ psr }} vs date">
+</div>
+{% if rows %}
+<div class="card">
+    {% include "pulsars_table.html" %}
+</div>
+{% else %}
+<div class="banner info">No transits of {{ psr }} recorded yet.</div>
+{% endif %}
+{% endif %}
+{% endblock %}
