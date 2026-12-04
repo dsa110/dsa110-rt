@@ -576,6 +576,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "the lowest-priority job is dropped")
     p.add_argument("--psrtrack-max-jobs", type=int, default=8, help="concurrent jobs per half")
     p.add_argument("--psrtrack-poll-s", type=float, default=5.0, help="etcd job poll period")
+    p.add_argument("--psrtrack-budget-lag-ms", type=float, default=600.0,
+                   help="a cycle counts over budget only while the half's ring lag is also above "
+                        "this (normal 190-260 ms)")
     p.add_argument("--psrtrack-lag-drop-ms", type=float, default=3000.0,
                    help="ring lag above which (3 cycles in a row) a job is dropped; a "
                         "lag-recovery seek drops one at once")
@@ -714,6 +717,7 @@ def start_psr_tap(svc: "OwnerService", a, *, node: str, geom: dict, clock: "MjdC
         tap = PsrTap(svc.eng, cfg=TapConfig(out_dir=a.psrtrack_dir,
                                             budget_ms=float(a.psrtrack_budget_ms),
                                             max_jobs=int(a.psrtrack_max_jobs),
+                                            budget_lag_ms=float(a.psrtrack_budget_lag_ms),
                                             lag_drop_ms=float(a.psrtrack_lag_drop_ms)),
                      sid=svc.sid, g=svc.g, host=node, cell_rad=float(geom["cell_l_rad"]),
                      mjd_of_native=clock.mjd_of_native, jobs=link.snapshot,
