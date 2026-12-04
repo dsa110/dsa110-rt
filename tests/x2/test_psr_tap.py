@@ -297,6 +297,7 @@ def test_budget_drops_lowest_priority_first(tmp_path):
     src = _Src([_job("hi", 5, 20, prio=100.0), _job("lo", 17, 9, prio=1.0),
                 _job("mid", 12, 23, prio=50.0)])
     tap, puts = _tap(eng, tmp_path, src, budget_ms=0.0)       # always over budget
+    tap.lag_fn = lambda: (1000.0, 0)                          # ... while the half lags (> 600 ms)
     sky.fill(ring, spec, 0, 10 * spec.hop)
     states = []
     for k in range(8):
@@ -309,6 +310,22 @@ def test_budget_drops_lowest_priority_first(tmp_path):
     first_lo = [i for i, s in enumerate(states) if "lo" not in s]
     assert first_lo and first_mid and first_lo[0] < first_mid[0]
     assert puts[status_key("lo", 13, 1)]["state"] == "dropped"
+    tap.stop()
+
+
+def test_over_budget_without_lag_keeps_jobs(tmp_path):
+    # 2026-12-04: a C2 cutout build on the same GPU inflated the tap's measured
+    # time to ~100 ms while the search kept real time; that must not drop jobs
+    plan, ring, sky, eng, _ = _setup()
+    spec = plan.dms[0]
+    src = _Src([_job("hi", 5, 20, prio=100.0), _job("lo", 17, 9, prio=1.0)])
+    tap, puts = _tap(eng, tmp_path, src, budget_ms=0.0)       # always over budget
+    tap.lag_fn = lambda: (250.0, 0)                           # normal ring lag, no seeks
+    sky.fill(ring, spec, 0, 10 * spec.hop)
+    for k in range(8):
+        eng.process_cycle(k)
+        assert sorted(tap.runs) == ["hi", "lo"]
+    assert tap.counters["dropped_budget"] == 0
     tap.stop()
 
 

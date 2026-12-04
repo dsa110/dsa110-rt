@@ -31,7 +31,7 @@ last host<->device sync), on the engine's compute stream, as one batched
 matmul per DM (all its jobs); the device result goes to pinned host memory
 non-blocking and a writer thread waits on its event. Per-cycle cost is timed
 (host wall + CUDA events read the next cycle without a sync); over
-``budget_ms`` for 3 consecutive cycles, or a lag-recovery seek / sustained
+``budget_ms`` for 3 consecutive cycles while the half lags (> ``budget_lag_ms``), or a lag-recovery seek / sustained
 ring lag, drops the lowest-``priority`` job. A full writer queue drops rows
 (counted; the gap is zero-filled so time stays contiguous). Any exception
 fails only the affected job(s) and never leaves :meth:`PsrTap.on_cycle`.
@@ -314,6 +314,11 @@ class DmTapGeom:
 class TapConfig:
     out_dir: str = "/home/ubuntu/data/psrtrack"
     budget_ms: float = 3.0
+    #: a cycle counts over budget only while the half also lags (ring lag above
+    #: this; normal is 190-260 ms): 2026-12-04 a C2 cutout build on the same GPU
+    #: inflated the tap's measured time to ~100 ms with the search keeping real
+    #: time (no lag, no seek) and the budget rule dropped the job
+    budget_lag_ms: float = 600.0
     max_jobs: int = 8
     over_budget_cycles: int = 3
     lag_drop_ms: float = 3000.0
@@ -489,14 +494,15 @@ class PsrTap:
 
     def _policy(self) -> None:
         cfg = self.cfg
-        over = max(self.last_host_ms, self.last_gpu_ms) > float(cfg.budget_ms)
-        self._n_over = self._n_over + 1 if (over and self.runs) else 0
         lag_ms, seeks = 0.0, None
         if self.lag_fn is not None:
             try:
                 lag_ms, seeks = self.lag_fn()
             except Exception:                              # noqa: BLE001
                 lag_ms, seeks = 0.0, None
+        over = (max(self.last_host_ms, self.last_gpu_ms) > float(cfg.budget_ms)
+                and float(lag_ms) > float(cfg.budget_lag_ms))
+        self._n_over = self._n_over + 1 if (over and self.runs) else 0
         self._n_lag = self._n_lag + 1 if (float(lag_ms) > cfg.lag_drop_ms and self.runs) else 0
         seek = False
         if seeks is not None:
