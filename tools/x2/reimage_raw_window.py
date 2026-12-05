@@ -74,8 +74,12 @@ def owner_kernel_from_extra(extra: Optional[Dict[str, Any]]):
         return NEAREST
     if "owner_wu" not in ex:
         raise ValueError(f"slab owner_kernel {label!r} without its support; pass --owner-kernel")
-    return OwnerKernel("kb", float(ex["owner_wu"]), float(ex["owner_wv"]),
-                       float(ex["owner_beta_u"]), float(ex["owner_beta_v"]))
+    args = ("kb", float(ex["owner_wu"]), float(ex["owner_wv"]),
+            float(ex["owner_beta_u"]), float(ex["owner_beta_v"]))
+    norm = str(ex.get("owner_norm", "int") or "int")
+    if norm == "int":                    # the default (fixed shape); stub-compatible
+        return OwnerKernel(*args)
+    return OwnerKernel(*args, norm=norm)
 
 
 def owner_imager(base: Imager, *, kernel: Any = "auto", centre_pix: Optional[tuple] = None,

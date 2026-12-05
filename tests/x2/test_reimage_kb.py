@@ -62,8 +62,28 @@ def _k1_twin_has_weights() -> bool:
 @pytest.mark.parametrize("w,beta", [(1.5, 2.35), (1.75, 3.06), (1.0, 0.0)])
 def test_kb_axis_support_and_normalisation(w, beta):
     x = np.array([10.0, 10.3, 10.5 - 1e-9, 10.74, -3.2])
-    cells, wt = R._kb_axis(x, w, beta)
-    assert np.allclose(wt.sum(axis=1), 1.0)
+    cells, wt = R._kb_axis(x, w, beta, "sum")
+    assert np.allclose(wt.sum(axis=1), 1.0)                      # rejected variant
+    ci, wi = R._kb_axis(x, w, beta)                               # production: fixed shape
+    assert np.array_equal(ci, cells)
+    raw = np.where(wt > 0, wi * R._kb_integral(w, beta), 0.0)
+    d = np.abs(ci - x[:, None])
+    assert np.allclose(raw[wt > 0], np.i0(beta * np.sqrt(1 - (2 * d[wt > 0] / w) ** 2)))
+    xs = 10.0 + (np.arange(20000) + 0.5) / 20000                  # every fractional offset
+    assert abs(R._kb_axis(xs, w, beta)[1].sum(axis=1).mean() - 1.0) < 1e-4
+    try:                                                          # MAP's production builder
+        from dsart.x2.search.owner_kernel import kb_axis
+    except ImportError:
+        kb_axis = None
+    if kb_axis is not None:
+        for norm in ("int", "sum"):
+            tc, tw = kb_axis(x[:4], w, beta, norm)
+            rc, rw = R._kb_axis(x[:4], w, beta, norm)
+            for i in range(4):
+                a_ = {int(c): v for c, v in zip(tc[i], tw[i]) if v > 0}
+                b_ = {int(c): v for c, v in zip(rc[i], rw[i]) if v > 0}
+                assert a_.keys() == b_.keys()
+                assert np.allclose([a_[k] for k in a_], [b_[k] for k in a_], rtol=1e-12)
     for i in range(x.size):
         c = cells[i][cells[i] != -1] if x[i] > 0 else cells[i][wt[i] > 0]
         d = np.abs(c - x[i])

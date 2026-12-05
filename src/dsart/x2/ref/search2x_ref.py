@@ -224,10 +224,21 @@ def value_uv_cells(vm) -> List[tuple]:
     return out
 
 
-def _kb_axis(x: np.ndarray, width: float, beta: float) -> tuple:
+def _kb_integral(width: float, beta: float) -> float:
+    """``K_int = int_{-W/2}^{W/2} I0(beta sqrt(1 - (2 d / W)^2)) dd``
+    ``= W sinh(beta) / beta`` (``W`` at beta 0): the mean over the fractional
+    offset of a value's per-axis KB sum."""
+    b = float(beta)
+    return float(width) * (np.sinh(b) / b if b != 0.0 else 1.0)
+
+
+def _kb_axis(x: np.ndarray, width: float, beta: float, norm: str = "int") -> tuple:
     """Per value: the integer cells within ``width / 2`` of ``x`` and their KB
-    weights ``I0(beta sqrt(1 - (2 d / W)^2))`` normalised to sum 1 ->
-    ``(cells [V, K], w [V, K])`` (unused slots w = 0, cell = -1)."""
+    weights ``I0(beta sqrt(1 - (2 d / W)^2))`` -> ``(cells [V, K], w [V, K])``
+    (unused slots w = 0, cell = -1). ``norm="int"`` (production, gridkern PLAN
+    K1 as changed 2026-12-05 / study9): FIXED SHAPE, divided by the one
+    constant :func:`_kb_integral` (rows sum to 1 on average over x);
+    ``"sum"``: each row divided by its own sum (rejected: box rate x0.983)."""
     x = np.asarray(x, np.float64)
     h = 0.5 * float(width)
     K = int(np.ceil(float(width))) + 1
@@ -237,7 +248,12 @@ def _kb_axis(x: np.ndarray, width: float, beta: float) -> tuple:
     inside = d < h
     arg = np.clip(1.0 - (d / h) ** 2, 0.0, None)
     w = np.where(inside, np.i0(float(beta) * np.sqrt(arg)), 0.0)
-    w = w / w.sum(axis=1, keepdims=True)
+    if norm == "int":
+        w = w / _kb_integral(width, beta)
+    elif norm == "sum":
+        w = w / w.sum(axis=1, keepdims=True)
+    else:
+        raise ValueError(f"owner kernel norm {norm!r}: int | sum")
     return np.where(inside, cells, -1), w
 
 
@@ -245,8 +261,10 @@ def ref_kb_entries(vm, kernel=None, *, uv: Optional[List[tuple]] = None) -> List
     """Per stream the owner gridding entries ``(vidx, full-plane cell, weight)``
     of ``kernel`` (``owner_kernel.OwnerKernel``; None / nearest = the wire
     map's own cell, weight None): separable KB over the cells within W/2 of the
-    exact position (:func:`value_uv_cells`), ``w_u * w_v``, each axis summing
-    to 1; cells off the grid are dropped (none for the DSA-110 core).
+    exact position (:func:`value_uv_cells`), ``w_u * w_v``, each axis
+    normalised per ``kernel.norm`` (``"int"`` fixed shape when the kernel has
+    no ``norm``; :func:`_kb_axis`); cells off the grid are dropped (none for
+    the DSA-110 core).
     Feed to :func:`ref_grid_dedispersed` / :func:`ref_owner_csr`."""
     N = int(vm.n_grid)
     if kernel is None or getattr(kernel, "is_nearest", True):
@@ -264,6 +282,7 @@ def kb_entries_from_uv(uv: Sequence[tuple], kernel, *, n_grid: int) -> List[tupl
     ``(row_f [V], col_f [V])`` (array-index cells; NaN = unused value)."""
     N = int(n_grid)
     bu, bv = kernel.betas()
+    norm = str(getattr(kernel, "norm", "int") or "int")
     out = []
     for row_f, col_f in uv:
         row_f = np.asarray(row_f, np.float64)
@@ -271,8 +290,8 @@ def kb_entries_from_uv(uv: Sequence[tuple], kernel, *, n_grid: int) -> List[tupl
         bad = ~(np.isfinite(row_f) & np.isfinite(col_f))
         row_f = np.where(bad, -1e6, row_f)                         # -> off-grid, dropped
         col_f = np.where(bad, -1e6, col_f)
-        cr, wr = _kb_axis(row_f, kernel.wv, bv)                   # rows = v axis
-        cc, wc = _kb_axis(col_f, kernel.wu, bu)                   # cols = u axis
+        cr, wr = _kb_axis(row_f, kernel.wv, bv, norm)             # rows = v axis
+        cc, wc = _kb_axis(col_f, kernel.wu, bu, norm)             # cols = u axis
         V = row_f.size
         vidx = np.repeat(np.arange(V), cr.shape[1] * cc.shape[1])
         rr = np.repeat(cr, cc.shape[1], axis=1).reshape(-1)

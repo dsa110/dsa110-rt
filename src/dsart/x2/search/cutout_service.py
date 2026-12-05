@@ -165,7 +165,7 @@ def owner_meta(inp) -> dict:
     if kern is not None and not getattr(kern, "is_nearest", True):
         bu, bv = kern.betas()
         out.update(owner_wu=float(kern.wu), owner_wv=float(kern.wv), owner_beta_u=float(bu),
-                   owner_beta_v=float(bv))
+                   owner_beta_v=float(bv), owner_norm=str(getattr(kern, "norm", "int") or "int"))
     return out
 
 

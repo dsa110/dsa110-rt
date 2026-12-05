@@ -24,7 +24,7 @@ fine_global        i32 [n_fdm]             plan-global fine indices of d
 (optional) step_main / step_heavy f32 [n_stream, n], bits_main, bits_heavy,
 n_values, n_heavy, value_kind, n_sub, n_grid, pattern_id (u64),
 owner_kernel (str label), owner_id (str), owner_wu / owner_wv /
-owner_beta_u / owner_beta_v (f64)
+owner_beta_u / owner_beta_v (f64), owner_norm (str "int" | "sum")
 =================  ======================  ==========================================
 
 The value maps are NOT archived per event: the WIRE value map is a
@@ -81,7 +81,8 @@ REQUIRED_KEYS: Tuple[str, ...] = (
 _OPTIONAL_KEYS: Tuple[str, ...] = (
     "step_main", "step_heavy", "bits_main", "bits_heavy", "n_values",
     "n_heavy", "value_kind", "n_sub", "n_grid", "pattern_id",
-    "owner_kernel", "owner_id", "owner_wu", "owner_wv", "owner_beta_u", "owner_beta_v")
+    "owner_kernel", "owner_id", "owner_wu", "owner_wv", "owner_beta_u", "owner_beta_v",
+    "owner_norm")
 
 
 class RawArchiveError(ValueError):
