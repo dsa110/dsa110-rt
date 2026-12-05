@@ -37,6 +37,21 @@ The cost model is: rest of chain 2.64 µs (CP1-measured baselines ns4), K1 6.1e-
 | 2 | 1.75 × 1.5 (×1.160, modelled duty 0.702) or 1.5 × 1.75 (×1.155, 0.699) | measured duty ≤ 0.70; §0a |
 | 3 | 1.5 × 1.5 | ×1.144, modelled duty 0.665 |
 
+> **Added 2026-12-05 (`study8.py`, README "Hybrid search-side cost"); the target choice is the
+> user's and is unchanged here.**
+>
+> - **The duty column above is GPU-only.** The live halves are already busy 0.70–0.76 of the
+>   cycle in wall-clock terms (p50 141–153 ms) at GPU duty 0.52–0.57. About 36 / 50 ms (p50 /
+>   p99) per cycle is host time during which the GPU waits: the ring copy (~27 ms), ~10 ms of
+>   launches, and the Layer-1 round trip.
+> - **On today's engine (modelled):** 1.75² lands at wall u ≈ 0.92 with p99 ≈ 200 ms (gate
+>   181), and 1.5² at p99 ≈ 183 ms.
+> - **Before measuring KB in Phase B,** add overlap work: prefetch cycle k+1's ring copy during
+>   cycle k, graph launches, lagged Layer-1 with no A→B host round trip. Modelled with it: 1.75²
+>   at u ≈ 0.80, p99 ≈ 164 ms.
+> - **A fan-beam ring outside the box** (README) adds rate 0.138 for GPU duty +0.03–0.06. That
+>   is more than any kernel step: KB 1.5² + ring 0.687 vs 1.75² alone 0.562.
+
 ### 0a. Asymmetric options (per-class entries, `study6.py`)
 
 Run 2026-12-04 with the h23 `dsart_h23` env. It found 1773 classes at 5 cm grouping

@@ -167,3 +167,64 @@ exactly cancels the incoherent-arm loss (×0.599 vs ×0.943 × 0.831 = ×0.784).
 outside the box, which is why the hybrid is ×1.25. The 45" pixel scalloping (×0.831) is an
 uncosted term the same size as the gridding taper; finer pixels or peak interpolation would cut it
 for any imaging scheme.
+
+## Hybrid search-side cost, and 80–90 % load (`study8.py`, 2026-12-05)
+
+**Ring path** (fan beams outside the box): the intra-arm values are 83 EW-EW + 41 NS-NS
+redundancy classes, so 7,936 1-D entries per image (box K1: 114k–349k). The work is two c2r
+2048-point FFTs at 45" output sampling (FoV 25.6°, nearest-cell taper 0.991 over the ring), a
+boxcar over 922 beams, and a ring maximum that is separable: `boxcar(E_i + N_j) = boxcar(E_i) +
+boxcar(N_j)`, so a prefix max over |m| answers each EW beam in O(1). This is estimated from the
+measured G2 stage costs (K1 0.85, FFT 0.97, K3b 1.49 µs/image), not benchmarked: **+0.18–0.39
+µs/image = +5.6–12.4 ms/cycle = GPU duty +0.03–0.06**. The ring adds 0.138 of the full-PB rate.
+
+**The binding constraint is wall clock, not GPU duty.** The live halves (etcd, 06:49 UTC, psr tap
+on) run at GPU duty 0.52–0.57, but cycle wall p50 is 141–153 ms and p99 150–165 ms. Each cycle
+is therefore busy 0.70–0.76 of the 201.3 ms cycle. Per cycle, ~36 ms (p50) / ~50 ms (p99) is
+host time during which the GPU waits:
+
+- the ring → pinned copy (~27 ms), which must land before the first DM's K0/K1;
+- ~10 ms of launches;
+- the Layer-1 round trip between phases A and B.
+
+Two engine structures are modelled:
+
+- **S (today's):** wall = GPU + that host time.
+- **O (target):** prefetch cycle k+1's ring copy during cycle k, graph launches, lagged Layer-1
+  with no A→B host round trip. Wall = GPU + 10 / 14 ms (p50 / p99), including the ≤3 ms psr tap.
+
+Worst half (31,872 images/cycle). `u` = wall p50 / cycle; "drain" = time to clear a 600 ms lag
+excursion = 0.6 s · u/(1−u); ✗ = wall p99 over the 181 ms gate:
+
+| option | rate | GPU duty | S: u / p99 / drain | O: u / p99 / drain |
+| --- | --- | --- | --- | --- |
+| today (gridded, nearest) | 0.480 | 0.568 | 0.75 / 164 / 1.8 s | 0.62 / 128 / 1.0 s |
+| KB 1.5 × 1.5 | 0.549 | 0.660 | 0.84 / 183 ✗ / 3.1 s | 0.71 / 147 / 1.5 s |
+| KB 1.75 × 1.75 (the plan) | 0.562 | 0.747 | 0.92 / 200 ✗ / 7.3 s | 0.80 / 164 / 2.4 s |
+| KB 2 × 2 | 0.571 | 0.861 | 1.04 ✗ (falls behind) | 0.91 / 187 ✗ / 6.1 s |
+| **baselines, nearest + ring** | **0.618** | 0.574 | 0.75 / 165 / 1.8 s | 0.62 / 130 / 1.0 s |
+| KB 1.25 × 1.25 + ring | 0.663 | 0.631 | 0.81 / 177 / 2.5 s | 0.68 / 141 / 1.3 s |
+| **KB 1.5 × 1.5 + ring** | **0.687** | 0.705 | 0.88 / 192 ✗ / 4.5 s | 0.75 / 156 / 1.8 s |
+| KB 1.75 × 1.75 + ring | 0.700 | 0.792 | 0.97 / 209 ✗ / 19 s | 0.84 / 174 / 3.2 s |
+| KB 2 × 2 + ring | 0.709 | 0.906 | 1.08 ✗ (falls behind) | 0.96 / 196 ✗ / 13 s |
+
+Takeaways:
+
+1. **The ring is the cheapest rate on the menu.** Baselines-nearest + ring reaches 0.618
+   (×1.29 vs today) at today's load (u 0.75). That beats KB 1.75² alone (0.562) and KB 2² alone
+   (0.571).
+2. **The KB plan's duty model was GPU-only.** On today's engine, 1.75² lands at u ≈ 0.92 with
+   p99 ≈ the cycle, and even 1.5² misses the 181 ms p99 gate. These are modelled; Phase B would
+   measure them. The overlap work (structure O) is a prerequisite for anything beyond KB 1.25².
+3. **80–90 % load:** the halves are already at 0.70–0.76 in wall-clock terms. The tap's
+   pause counter shows 21–24 lag excursions over 600 ms per half in the 2 h since the 04:52
+   restart at today's load, and cutout re-imaging runs on another thread outside this wall time.
+   - 0.80 (structure O) is defensible: p99 ~165–175 ms, an excursion clears in ~2.5–3 s.
+   - 0.90 is not: p99 at or over the gate, excursions take 6–13 s to clear, and floods or cutout
+     bursts then end in lag-recovery seeks (lost sky).
+   - The extra load buys little: KB 1.5² + ring (0.687 at u 0.75) → KB 1.75² + ring (0.700 at
+     0.84) → KB 2² + ring (0.709 at 0.96).
+4. **80 / 90 % of the ideal rate** is a different target. 0.8 needs the hybrid plus most of the
+   45" scalloping recovered (KB box without scalloping 0.676 + ring 0.138 ≈ 0.81). 0.9 needs
+   coherent imaging of the whole 10 % circle (0.968 × 0.94 ≈ 0.91): a ~4× bigger image, so
+   roughly twice the search GPUs.
