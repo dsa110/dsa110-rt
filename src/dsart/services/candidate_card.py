@@ -110,9 +110,8 @@ _RC = {
 # RA/Dec + galactic (l, b) derivation
 #
 # Mirrors tools/dashboard/dsa_monitor/event_astrometry.py's "modern schema"
-# recipe: (l, m, LST, pointing-dec) -> apparent TETE (exact instrument-frame +
-# SIN inverse, dsart.coinc.sky_position; 2026-12-05, was a small-angle step) ->
-# ICRS, then ICRS -> galactic via astropy's SkyCoord.galactic. Deliberately NOT imported from
+# recipe: apparent (l, m, LST, pointing-dec) -> TETE -> ICRS, then ICRS ->
+# galactic via astropy's SkyCoord.galactic. Deliberately NOT imported from
 # there — dashboard code must not be a dependency of src/dsart (dependency
 # direction: dsart -> nothing in tools/dashboard). The astrometry math is
 # small and well-cited, so it is duplicated here rather than shared.
@@ -196,14 +195,11 @@ def _compute_position(c2row: Mapping[str, Any]) -> Optional[_Position]:
         t = Time(mjd, format="mjd", scale="utc", location=site)
         lst_deg = float(t.sidereal_time("apparent").to_value(u.deg))
 
-        # (l, m) are instrument-frame direction cosines (raw dE/dN gridding):
-        # exact inverse, not dec0 + m / ra0 + l / cos(dec) -- that small-angle
-        # recipe was ~4' off at the box edge and ~11' at the fan-beam annulus
-        # edge (dsart.coinc.sky_position).
-        from dsart.coinc.sky_position import c1_lm_to_apparent
-        ra_a, dec_a = c1_lm_to_apparent(l_rad, m_rad, mjd, pointing_dec_deg,
-                                        lst_deg=lst_deg)
-        ra_app, dec_app = float(ra_a), float(dec_a)
+        dec_app = pointing_dec_deg + math.degrees(m_rad)
+        cos_dec = math.cos(math.radians(dec_app))
+        if abs(cos_dec) < 1e-9:
+            return None
+        ra_app = lst_deg + math.degrees(l_rad) / cos_dec
 
         coord = SkyCoord(
             ra=ra_app * u.deg, dec=dec_app * u.deg,

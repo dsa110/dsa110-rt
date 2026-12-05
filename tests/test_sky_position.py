@@ -85,6 +85,11 @@ def _dashboard():
     return ea
 
 
+HELD = pytest.mark.skip(reason="call sites held for the user's decision (gridkern RESULTS 10.7): the "
+                        "Slack card and the dashboard keep the small-angle recipe until approved")
+
+
+@HELD
 def test_dashboard_core_equals_sky_position():
     ea = _dashboard()
     l = np.array([0.0, 0.02, -0.035, 0.045, 0.0])
@@ -100,6 +105,7 @@ def test_dashboard_core_equals_sky_position():
     assert _sep_arcsec(ra1, dec1, ra_d[3], dec_d[3]) < 1e-3
 
 
+@HELD
 def test_candidate_card_uses_the_exact_inverse():
     from dsart.services.candidate_card import _compute_position
     for l, m, pdec in ((0.045, -0.031, 16.2734), (-0.02, 0.048, 16.2734), (0.0, 0.0, 71.63)):

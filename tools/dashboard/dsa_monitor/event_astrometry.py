@@ -14,12 +14,8 @@ For an event whose Level3 JSON carries a ``c2`` block:
     ``m_median`` (rad, north-positive) and a *pointing declination*
     (array meridian dec, degrees).
   * ``LST`` = apparent sidereal time at OVRO at ``t_peak``.
-  * (l, m) are instrument-frame direction cosines (raw dE/dN gridding):
-    invert ``m_img = m cos(lat - dec0) + sin(lat - dec0)(l^2 + m^2)/2``
-    exactly, then the exact SIN deprojection about (LST, pointing dec)
-    gives (ra_apparent, dec_apparent). (Until 2026-12-05 the small-angle
-    ``dec0 + degrees(m)``, ``LST + degrees(l)/cos(dec)``: ~4' off at the
-    box edge, ~11' at the fan-beam annulus edge.)
+  * ``dec_apparent = pointing_dec_deg + degrees(m)``
+  * ``ra_apparent  = LST_deg + degrees(l) / cos(radians(dec_apparent))``
   * these are *apparent* (epoch-of-date / TETE) coordinates; the
     ``tete -> icrs`` transform (obstime = t_peak) moves the position
     ~0.3 deg and is **not** optional.
@@ -264,35 +260,16 @@ def _apparent_to_icrs(
     lst_deg: np.ndarray, l: np.ndarray, m: np.ndarray,
     pointing_dec_deg: np.ndarray, mjd: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Shared core: C2 (l, m) + LST + pointing-dec -> ICRS (deg).
+    """Shared core: apparent (l, m, LST, pointing-dec) -> ICRS (deg).
 
     Vectorized over 1-D arrays; also used for the scalar path.
-
-    (l, m) are INSTRUMENT-frame direction cosines (the search grids raw
-    dE/dN baselines, sky_astrometry.sky_to_instrument_lm), so: exact inverse
-    of that m compression, then the exact SIN deprojection about
-    (LST, pointing dec) -> apparent TETE -> ICRS. Until 2026-12-05 this was
-    ``dec = dec0 + deg(m)``, ``ra = LST + deg(l)/cos(dec)``: ~4' of Dec off
-    at the box edge (1.6 deg) and ~11' at the fan-beam annulus edge (2.9
-    deg). Same math as ``dsart.coinc.sky_position`` (the Slack card),
-    pinned equal by tests/test_sky_position.py.
     """
     from astropy.coordinates import SkyCoord
     from astropy.time import Time
     import astropy.units as u
 
-    l = np.asarray(l, dtype=np.float64)
-    m_img = np.asarray(m, dtype=np.float64)
-    d0 = np.radians(np.asarray(pointing_dec_deg, dtype=np.float64))
-    g = np.radians(OVRO_LAT_DEG) - d0
-    a, b = np.sin(g) / 2.0, np.cos(g)
-    c = a * l * l - m_img
-    m_sky = -2.0 * c / (b + np.sqrt(np.maximum(b * b - 4.0 * a * c, 0.0)))
-    n = np.sqrt(np.clip(1.0 - l * l - m_sky * m_sky, 0.0, None))
-    dec_app = np.degrees(np.arcsin(np.clip(
-        m_sky * np.cos(d0) + n * np.sin(d0), -1.0, 1.0)))
-    ra_app = lst_deg + np.degrees(
-        np.arctan2(l, n * np.cos(d0) - m_sky * np.sin(d0)))
+    dec_app = pointing_dec_deg + np.degrees(m)
+    ra_app = lst_deg + np.degrees(l) / np.cos(np.radians(dec_app))
     obstime = Time(np.asarray(mjd, dtype=np.float64),
                    format="mjd", scale="utc")
     coord = SkyCoord(
