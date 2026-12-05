@@ -29,13 +29,17 @@ import numpy as np
 
 from .filters import FilterBank, unpack_tk
 
-__all__ = ["Candidate2x", "decode_chunkmax", "decode_topk", "merge_c1", "NOISE_WARMUP_FLAG",
+__all__ = ["Candidate2x", "decode_chunkmax", "decode_topk", "merge_c1", "NOISE_WARMUP_FLAG", "ANNULUS_FLAG",
            "PARTIAL_FANIN_FLAG"]
 
 #: ``CandidateFlags.NOISE_WARMUP`` (Layer-2 burn-in), same bit as today.
 NOISE_WARMUP_FLAG = 1 << 3
 #: Owner-specific: the cycle had rows flagged invalid (fan-in deadline).
 PARTIAL_FANIN_FLAG = 1 << 7
+#: Owner-specific: found by the fan-beam annulus search outside the imaged box
+#: (gridkern/PLAN.md §4); its (l, m) pixel lies outside 3..252 on at least one axis
+#: and may be < 0 or >= n_grid.
+ANNULUS_FLAG = 1 << 8
 
 
 @dataclass(frozen=True)

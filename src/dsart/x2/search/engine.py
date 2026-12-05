@@ -108,6 +108,15 @@ class EngineConfig:
     cpu_impl: str = "twin"                   # CPU path: "twin" (exactness refs) | "fast" (cpu_fast)
     wait_timeout_s: Optional[float] = 0.0
     sigma_history_cycles: int = 160          # >= 30 s of 201 ms cycles
+    # ---- Phase O (gridkern/PLAN.md §2): host/GPU overlap; defaults = today's behaviour
+    fetch_chunks: int = 1                    # O1: copy each DM window in this many stream ranges
+    prefetch_next: bool = False              # O2: copy cycle k+1's rows while cycle k runs
+    dm_order: str = "tier"                   # O3: "tier" (tier A first) | "ready" (copy landed first)
+    layer1_device: bool = False              # O4: Layer-1 update on the device (no A->B D2H)
+    # ---- Phase R (gridkern/PLAN.md §4): fan-beam annulus outside the box
+    annulus_mode: str = "off"                # "off" | "shadow" (detect + log) | "emit" (to C1)
+    annulus_n1: int = 2048                   # 1-D grid cells at 45" output sampling
+    annulus_r_px: Optional[float] = None     # disc radius in pixels (None: 10 % PB point, 230.4)
 
     @classmethod
     def compat_1x(cls, **kw) -> "EngineConfig":
@@ -131,6 +140,7 @@ class DmInputs:
     value_sigma: Optional[list] = None   # per stream [V] decoded per-component std
     pattern_id: Optional[int] = None     # value-map pattern_id (SPEC §3)
     w_v: Optional[np.ndarray] = None     # [S, V] float32 f32(sqrt(n_v)); None = 1
+    annulus: Optional[object] = None     # annulus.AnnulusInputs (PLAN §4 R1); None = no annulus
 
     def weights(self) -> np.ndarray:
         """``w_v`` (ones when absent: 1x and unit-weight tests)."""

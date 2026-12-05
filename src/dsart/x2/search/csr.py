@@ -58,6 +58,13 @@ class OwnerCsr:
         ent_stream, ent_value: ``[n_ent]`` int32.
         ent_conj: ``[n_ent]`` int8 (1 = conjugate the value).
         pattern_id: 16-hex id over every input.
+        ent_weight: ``[n_ent]`` float32 per-entry owner-kernel weight (KB
+            ``w_u * w_v``), or None = 1 for every entry (nearest cell: today's
+            CSR, bit-identical). The per-value ``w_v`` (f32 sqrt(n)) and the
+            codec constants stay in ``DmInputs``; this is ONLY the kernel
+            product (plan gridkern/PLAN.md K2).
+        owner_id: owner-side id (wire pattern_id + owner kernel), None for
+            nearest (= ``pattern_id``).
     """
 
     n_grid: int
@@ -71,6 +78,8 @@ class OwnerCsr:
     ent_conj: np.ndarray
     pattern_id: str
     fold: str = "col"
+    ent_weight: Optional[np.ndarray] = None
+    owner_id: Optional[str] = None
 
     @property
     def n_half(self) -> int:
