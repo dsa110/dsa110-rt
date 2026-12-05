@@ -902,7 +902,7 @@ it yields to the live cycle.
 | x2/fu-c1flood (f7cf867) | Vectorised C1 decode/merge: flood host time per half 10.5 → 3.4 ms p50 (18 → 5 ms p99), scatter worst case 157 → 16 ms; emitted rows bit-identical (159 equivalence tests). C1 was never the flood p99 cause (§10.5). |
 | x2/fu-ringcopy (ce69441, 81858c5) | `rx4_pread_copy_ragged`: one GIL-free call per increment, ~15–20 % less fetch-thread CPU. Per-DM row-state mon (`ring_rows_{present,hole,missing,…}`, late-stream fields) to separate loss from timing in partial windows. The `test_overrun_counter_bumped_on_lapped_slot` failure (§9.9) was a real 1x lap-rule bug, fixed. `tools/ops/rebuild_c_ext.sh` (content-stamped, atomic) + `fleet_update` step 7, closing the §9.3 `.so` trap once h23 is pulled. |
 | x2/fu-psr (3598398, e51501a) | Tap launcher host path (one H2D, two launches per 8 jobs, one D2H). Expected S/N uses the effective width (log-efficiency scatter 0.405 → 0.320 dex over six folds). **Ring tap:** box / ring / mixed jobs (schema 2), 11 → 19 catalogue transits/day at DEC +16.27. The phase–time plot marks each sub-integration's source with a strip (box light, ring hatched dark, mixed dotted), labelled switch lines and a legend. Ring jobs only go out when every half reports `psrtrack.ring`. |
-| x2/fu-annulus | (pending) |
+| x2/fu-annulus (272dc56, 9d96bfa) | Annulus emit gate + own burn-in, C2 annulus policy, peak-member position, sentinel fix, exact sky inverse (call sites held); see §10.7. |
 | (mine) | 0507f1f `cpu_governor.sh`; 46ef8e2 recal guard. |
 
 **n01/n02 link loss is in the switch fabric** (cutout agent, read-only):
@@ -922,3 +922,101 @@ or a stopped node.
 
 Integrated tests on n13 (guarded, CPU), x2/kbring at f59e2f6 + 46ef8e2: 20 files touched by the
 merged branches, about 403 passed, 3 skipped, 0 failed; `test_inject_bot.py` 55 passed.
+
+### 10.7 Annulus emit prerequisites (x2/fu-annulus, 272dc56 / 9d96bfa), still in shadow
+
+All seven §9.6 items are implemented; **emit stays off** (no config change).
+- **Search side (`annulus.py`):** `AnnulusEmitGate` with its own rules, applied in order: ghost,
+  warm-up, partial fan-in (0x80), 12σ, no q64, arm balance, dense, multi-DM, hot column. In shadow
+  it logs exactly what emit would send. `AnnLayer2` replaces the box Layer-2 burn-in for the
+  annulus: the post-arm S/N 40–60 burst came from Welford's first-cube seed.
+- **C2 (`annulus_policy.py`):** annulus row cap of 60/min (burst 120), a 2.5 s hold so a box
+  member can join, a broadband veto, its own 30 s holdoff and a fire cap of 2/h. Clusters with an
+  annulus member take the peak member's (l, m). The (−1, −1) MANUAL sentinel is now decided by the
+  flag.
+- **Replay of today's shadow JSONL (3.57 fleet-hours)** through the gate and a C2 simulator:
+
+  | | C1 annulus rows/h | fleet events/h | annulus-only fires/h |
+  |---|---|---|---|
+  | before (emit on) | 13,516 | 120.8 | 7.29 |
+  | as shipped | 35.3 | 4.8 | 1.1 |
+
+  The trade-off is the literal 0x80 drop: about 64 % of events are partial fan-in, 90 % of those
+  with vf ≥ 0.9. `min_valid_fraction` 0.9 is the knob.
+- **Held for the user: the exact (l, m) → sky inverse at the call sites.** `dsart.coinc.sky_position`
+  inverts the instrument-frame model exactly (round trip < 0.05"). Against it, the old small-angle
+  recipe is 3–7' off at the box edge and 8–16' at the annulus edge, mostly Dec, from the
+  cos(lat − dec0) compression of the m axis.
+  - Wiring it into the Slack card (`candidate_card.py`) and the dashboard (`event_astrometry.py`)
+    would move **every** candidate's reported position, box included, by up to ~4–5' at the box
+    edge.
+  - The only on-sky check (B1933+16, 260709vmue, 1.3') sits at m ≈ 0.05°, which does not test the
+    m axis.
+  - So the call sites stay on the old recipe (6b8e9f6); the module and its model tests are merged.
+  - Re-apply from 272dc56 once approved, ideally after a real source at |m| ≳ 1° checks it.
+
+### 10.8 Second deploy (x2/main 6b8e9f6, armed 18:36:30)
+
+Stop 18:14:01 → `update_dsart` (20/20 at 6b8e9f6) → `_recv_ring` rebuilt on the four search nodes
+(`rx4_pread_copy_ragged` present) → GPU tests on stopped n13 → start → arm.
+- **GPU tests on stopped n13**, all passing:
+  - `test_psr_tap_launcher_gpu` 3 passed, 1 skipped;
+  - `test_annulus_gpu` 6 passed;
+  - `test_psr_tap` 23 passed, including production size;
+  - `test_psr_tap_kb` 30 passed.
+- **Incident, ~12 min.** `tools/ops/dsart-rt services restart` was meant to load the new
+  `dsart_rt.py`. Instead it **started a second orchestrator on every corr node**: production
+  orchestrators are session-launched, and the `dsart-rt` user unit is disabled. Both answered
+  `start`, giving duplicate captures and corr_fast, and corr_fast was ready on only 3/16 nodes.
+  Recovery: stop, stop the unit on the 16 nodes, check exactly one orchestrator per node, start.
+  No data flowed (nothing armed). The original orchestrators were kept, so **the arm-confirm
+  re-poke in `dsart_rt.py` is not loaded yet**. It needs `_orch_relaunch_cmd` after killing each
+  orchestrator. The capture C fix also still needs a rebuild on the corr nodes. Arm was verified
+  by hand: 32/32 captures WRITING.
+- **Ready at 18:36:16:**
+  - all 8 halves log `ring copy pread-c`, `ragged increments` and `annulus shadow`, with no
+    tracebacks;
+  - all 8 halves report mon `psrtrack.ring = true` and `psrtap-3`.
+- **Restart-transient fix verified live:** the array-burst core `fired_fraction` was 0.000 on all
+  16 corr nodes over arm + 51 … 292 s, where every earlier arm had 100 % from ~57 to ~245 s.
+  - The two dumps at arm + 245 / 266 s (eeam DM 548, nnhd DM 360) had data at the trigger.
+  - C3 rejected them on R12 (a 1355.3 MHz line) and R1, so neither reached Slack.
+- **Latency, 18:40–19:10** (`mon_sample_gc`, 137 sample times; `performance` governor):
+
+  | | p99 (64-cyc) | p50 | host p99 | windows ≤ 181 ms, excl. cutout spikes |
+  |---|---|---|---|---|
+  | 8 halves, range | 132.0–146.7 | 129.1–143.9 | **8.7–10.7** | 100 % (n13 h1 99 %) |
+  | same fleet 17:26–17:42 (fb53a1d, `performance`) | 137.7–157.2 | 133–145 | 10.7–19.5 | 96–100 % |
+
+  - Fleet p99 excluding spikes: median 141.1, 90th percentile 146.5.
+  - Host p99 fell ~40 % from the ragged copy, C1 vectorisation and the tap launcher together.
+  - 10 sample times were fleet-wide cutout spikes (§10.5), lag ≤ 1.6 s, 0 seeks on every half.
+  - The worst half, n01 h0, sits at 146.7; it was 187 this afternoon under `ondemand`.
+- **Fan-in diagnostics (new row-state mon, first 6 min):**
+  - writer-declared HOLE rows appear only on n01 (6.4e-5), which is its link loss;
+  - not-yet-written (MISSING) rows are 0.8–1.0 % on every node, i.e. timing;
+  - partial share is ~24 %;
+  - the late streams are structured: streams 0–3 lead (133–213 late windows per DM), then 12–15,
+    and every stream ≡ 3 mod 4. That points at one corr chgroup's TX and the last-sent sub-band of
+    each, and n03 is not loaded now. Mapping streams to corr nodes is the next step for §9.12.
+
+### 10.9 What the user has to do
+
+1. **Pull the h23 live checkout to x2/main (6b8e9f6)**, then restart:
+   - `dsa_monitor`: Control-tab arm check; `fleet_update` step 7, which rebuilds stale C extensions
+     on every node at the next `update_dsart` (~2.5 s per `.so`, three per node the first time);
+   - `dsart_c2`: per-row cutout masking in the plotter, annulus policy (inert in shadow),
+     cluster-position and sentinel fixes;
+   - `dsart_c3`: per-row cutouts in `cube_veto` / R12;
+   - `dsart_inject_bot`: the recal-guard fix;
+   - `dsart_psrfold`: ring / mixed jobs, the effective width, and the plot's box/ring source strip.
+     Ring jobs start once psrfold sees `psrtrack.ring` on every half, which they already report.
+2. **Decide:**
+   - persist the `performance` governor (`tools/ops/cpu_governor.sh install` on the 4 search
+     nodes);
+   - the held exact sky inverse (§10.7);
+   - annulus emit, and its 0x80 / 0.9 setting;
+   - whether to relaunch the corr orchestrators (arm confirm) and rebuild the capture binary
+     (`setup.py build_ext`, while stopped).
+3. **Network:** read the error counters on the ISL / LAG ports toward n01/n02's switch (§10.6).
+4. **Next engineering lever:** run cutout re-imaging at low priority and rate-limit it (§10.5).
