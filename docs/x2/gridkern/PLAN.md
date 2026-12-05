@@ -122,7 +122,11 @@ that survey.
   without `np.rint`.
 - Per axis, take the cells with |c − u| < W/2 and the KB weight I0(β√(1 − (2d/W)²)). β defaults
   to 2.35 at 1.5 and β_u 2.69, β_v 3.06 at 1.75, or `auto` from the study.
-- Σw = 1 per axis per value.
+- **Fixed kernel shape** (changed 2026-12-05, study9): divide by ONE constant per axis, the
+  kernel integral K_int = ∫ KB(d) dd over |d| < W/2 (= the mean over f of Σ_t KB(t − f)), so the
+  mean image scale matches nearest. NOT Σw = 1 per value: that equalises visibility weights
+  (centre 1.000 vs 0.982–0.986) but loses at the edges, box rate ×0.983 (1.5²: 0.907 vs 0.922;
+  1.75²: 0.926 vs 0.943). Intermediate (Σw)^−α is worse for every α > 0.
 - Mirror fold (col) exactly as `build_owner_csr` (443-473). A footprint that straddles u = 0
   puts entries in both halves, with conj flags.
 - Entry weight `ent_weight = w_u × w_v`. The per-value `w_v` = f32(sqrt(n)) and the codec

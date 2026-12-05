@@ -13,8 +13,9 @@ with ``A(f, x) = sum_t C(t - f) exp(2 pi i (t - f) x)`` for the owner kernel ``C
 Formats: ``gridded`` = per-channel placement (``study.rho_map``, the production
 value map until the K9 switch); ``baselines`` = each class value at its sub-band
 centre frequency (``study3.uv_sb``). Kernels: nearest; KB ``W_u x W_v`` with the
-production per-axis normalisation ``sum_t C(t - f) = 1`` (``A / A(f, 0)``; the
-study's ``kb`` is unnormalised, which changes rho at the 1e-3 level -- printed).
+production FIXED-SHAPE weights (the study's ``kb``; one constant per axis, which rho
+does not see). ``--per-value-norm`` gives the rejected ``sum_t C(t - f) = 1`` per value
+variant (``A / A(f, 0)``; box rate x0.983, docs/x2/gridkern/study9.py).
 
 Writes ``configs/x2/gridkern_response/<fmt>__<label>.npz`` (``rho [n_l, n_m]``
 float32 on the pixel-offset grid ``p_px`` for both axes -- first index l / image col,
@@ -59,7 +60,7 @@ def frac_hist(fmt: str) -> np.ndarray:
     raise ValueError(f"format {fmt!r}: gridded | baselines")
 
 
-def axis_A(kernel, W, beta, x, *, normalise=True) -> np.ndarray:
+def axis_A(kernel, W, beta, x, *, normalise=False) -> np.ndarray:
     """``A(f, x) [NB, nx]`` on the study's fractional-offset bins (S.FB)."""
     if kernel == "nearest":
         return S.A(S.FB, x, None, 1)
@@ -69,7 +70,7 @@ def axis_A(kernel, W, beta, x, *, normalise=True) -> np.ndarray:
     return A
 
 
-def rho(fmt: str, kern: OwnerKernel, p_px=P_PX, *, normalise=True) -> np.ndarray:
+def rho(fmt: str, kern: OwnerKernel, p_px=P_PX, *, normalise=False) -> np.ndarray:
     H = frac_hist(fmt)
     Ntot = H.sum()
     x = np.asarray(p_px, np.float64) / S.N_IMG
@@ -86,18 +87,19 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out-dir", default=str(OUT_DIR))
-    ap.add_argument("--raw", action="store_true",
-                    help="unnormalised KB (the study's kb: per-value weight sum_t C(t - f)) "
-                         "instead of the production sum C = 1 per axis")
+    ap.add_argument("--per-value-norm", action="store_true",
+                    help="KB weights normalised to sum_t C(t - f) = 1 per value (rejected, study9) "
+                         "instead of the production fixed shape")
+    ap.add_argument("--raw", action="store_true", help="accepted for compatibility; the default")
     args = ap.parse_args(argv)
-    norm = not args.raw
+    norm = bool(args.per_value_norm)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     c = len(P_PX) // 2
     for fmt, kern in CASES:
         t0 = time.time()
         r = rho(fmt, kern, normalise=norm)
-        r_un = rho(fmt, kern, normalise=False) if not kern.is_nearest else r
+        r_un = rho(fmt, kern, normalise=not norm) if not kern.is_nearest else r
         rate = S.rate(rho(fmt, kern, S.p, normalise=norm))
         lab = kern.label()
         e124 = int(np.argmin(np.abs(P_PX - 124)))
@@ -109,13 +111,13 @@ def main(argv=None) -> int:
                     rate_box=round(rate, 4), rho_centre=float(r[c, c]),
                     rho_edge_l=float(r[e124, c]), rho_edge_m=float(r[c, e124]),
                     rho_corner=float(r[e124, e124]),
-                    max_abs_unnormalised_minus_normalised=float(np.max(np.abs(r_un - r))),
+                    max_abs_other_normalisation_minus_this=float(np.max(np.abs(r_un - r))),
                     generator="tools/x2/gen_gridkern_response.py", t_unix=time.time())
         fn = out / f"{fmt}__{lab}.npz"
         np.savez_compressed(fn, rho=r.astype(np.float32), p_px=P_PX, meta=np.array(json.dumps(meta)))
         print(f"{fn.name}: rate {rate:.3f}  centre {r[c, c]:.4f}  edge l {r[e124, c]:.3f}  "
               f"edge m {r[c, e124]:.3f}  corner {r[e124, e124]:.3f}  "
-              f"|unnorm - norm| {meta['max_abs_unnormalised_minus_normalised']:.1e}  "
+              f"|other norm - this| {meta['max_abs_other_normalisation_minus_this']:.1e}  "
               f"flip-m asym {float(np.max(np.abs(r - r[:, ::-1]))):.1e}  "
               f"({time.time() - t0:.1f} s)", flush=True)
     return 0

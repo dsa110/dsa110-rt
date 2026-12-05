@@ -41,7 +41,8 @@ def test_installed_maps_and_production_numbers():
         assert float(g.at(x * 256 * CELL, 0.0)) > float(E.gridding_taper(x * 256 * CELL, 0.0))
     for lab in (KB15, KB175):
         k = E.response_map(lab)
-        assert k.fmt == "baselines" and k.exact and float(k.at(0.0, 0.0)) == pytest.approx(1.0)
+        # fixed-shape KB weights (study9): unequal visibility weights cost 1.4-1.8 % at the centre
+        assert k.fmt == "baselines" and k.exact and 0.975 < float(k.at(0.0, 0.0)) < 0.99
         # KB recovers response towards the edges
         assert float(k.at(e, e)) > float(g.at(e, e)) + 0.05
         assert float(k.at(e, 0.0)) > float(g.at(e, 0.0)) + 0.03
