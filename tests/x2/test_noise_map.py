@@ -275,5 +275,8 @@ def test_gpu_engine_kb_pixel_map_equals_cpu(kernel):
     # uniform random codes (~1.5 sigma_hat); x ~1.8 more for KB while K1 ignores
     # ent_weight (pre-K1-work-item kernels sum every footprint entry unweighted)
     assert 0.5 < sig < 5.0
-    assert np.max(np.abs(a - b)) / sig <= 5e-3
+    # fp32 FFT / fp16 store, plus the fp16 pixh scale (relative <= PIXH_REL_TOL) for KB
+    from dsart.x2.search.kernels_cuda import PIXH_REL_TOL
+    rel = 0.0 if kernel.is_nearest else PIXH_REL_TOL
+    assert np.all(np.abs(a - b) <= 5e-3 * sig + rel * np.abs(a))
     assert np.allclose(rings["cpu"][1].sigma_applied, rings["gpu"][1].sigma_applied, rtol=1e-3)
