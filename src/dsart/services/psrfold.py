@@ -102,7 +102,13 @@ DEFAULTS: Dict[str, Any] = {
              "block_s": 10.0, "zap_z": 5.0, "clip_sigma": 8.0, "zerodm_sigma": 7.0,
              "phase_model": "pint", "write_archive": True, "extra_zap_chans": [],
              "plot": True},
-    "expected": {"sefd_jy": 110.0, "bandwidth_hz": 187.5e6, "n_pol": 2},
+    "expected": {"sefd_jy": 110.0, "bandwidth_hz": 187.5e6, "n_pol": 2,
+                 # gridkern K8: exact response map of the active (format, owner kernel);
+                 # the kernel comes from the product (beam.json) / the half's mon payload
+                 # (owner_kernel, opoint); these override it when set
+                 "owner_kernel": None, "opoint": None,
+                 "response_dir": None,         # None: configs/x2/gridkern_response
+                 "search_mon_prefix": "/mon/search_rt/", "kernel_cache_s": 300.0},
 }
 
 
@@ -295,9 +301,63 @@ class PsrFoldService:
 
     def _plan_kw(self) -> Dict[str, Any]:
         s = self.cfg["schedule"]
+        kern, op, _src = self.active_kernel()
         return dict(plan=self.plan, gain_min=s["gain_min"], field_frac=s["field_frac"],
                     n_grid=s["n_grid"], cell_rad=s["cell_rad"], track_step_s=s["track_step_s"],
-                    sefd_jy=self.cfg["expected"]["sefd_jy"], min_window_s=s["min_window_s"])
+                    sefd_jy=self.cfg["expected"]["sefd_jy"], min_window_s=s["min_window_s"],
+                    owner_kernel=kern, opoint=op,
+                    response_dir=self.cfg["expected"].get("response_dir"))
+
+    # ------------------------------------------------------------------ owner kernel (K8)
+    def _half_status(self, sid: Any, g: Any) -> Optional[dict]:
+        """The search half's mon payload (``<search_mon_prefix><sid>/compute/<g>``)."""
+        if self.etcd is None or sid is None or g is None:
+            return None
+        try:
+            key = f"{self.cfg['expected']['search_mon_prefix']}{int(sid)}/compute/{int(g)}"
+            v = self.etcd.get(key)
+        except Exception as exc:                                   # noqa: BLE001
+            LOG.warning("half status s%s g%s unreadable: %s", sid, g, exc)
+            return None
+        return v if isinstance(v, dict) else None
+
+    def active_kernel(self, bj: Optional[Mapping[str, Any]] = None) -> Tuple[Optional[str], Optional[str], str]:
+        """``(owner kernel label, opoint, source)`` for the expected-S/N response map:
+        config override > the product's beam.json (written by the tap) > its half's mon
+        payload (``owner_kernel`` / ``opoint``; OPS publishes them) > any half's (cached
+        ``expected.kernel_cache_s``) > ``(None, None)`` = production gridded nearest."""
+        e = self.cfg["expected"]
+        if e.get("owner_kernel"):
+            return str(e["owner_kernel"]), e.get("opoint"), "config"
+        bj = bj or {}
+
+        def ok(lab):
+            return bool(lab) and not str(lab).startswith("kb?")
+        if ok(bj.get("owner_kernel")):
+            return str(bj["owner_kernel"]), bj.get("opoint") or e.get("opoint"), "beam.json"
+        st = self._half_status(bj.get("search_node_id"), bj.get("gpu_half")) if bj else None
+        if st and ok(st.get("owner_kernel")):
+            return str(st["owner_kernel"]), st.get("opoint") or bj.get("opoint"), "half mon"
+        now = self.now()
+        cache = getattr(self, "_kern_cache", None)
+        if cache is None or now - cache[0] > float(e.get("kernel_cache_s", 300.0)):
+            found: Tuple[Optional[str], Optional[str]] = (None, None)
+            try:
+                raw = self.etcd.get_prefix(e["search_mon_prefix"]) if self.etcd is not None else {}
+                labs: Dict[Tuple[str, Optional[str]], int] = {}
+                for k, v in (raw or {}).items():
+                    if "/compute/" in k and isinstance(v, dict) and ok(v.get("owner_kernel")):
+                        kk = (str(v["owner_kernel"]), v.get("opoint"))
+                        labs[kk] = labs.get(kk, 0) + 1
+                if labs:
+                    found = max(labs.items(), key=lambda x: x[1])[0]
+            except Exception as exc:                               # noqa: BLE001
+                LOG.warning("search mon read for the owner kernel failed: %s", exc)
+            cache = (now, found)
+            self._kern_cache = cache
+        if cache[1][0]:
+            return cache[1][0], cache[1][1] or bj.get("opoint") or e.get("opoint"), "halves mon"
+        return None, bj.get("opoint") or e.get("opoint"), "production default"
 
     def upcoming(self, dec: float, now_unix: float) -> List[_sch.TransitPlan]:
         cdec, ct, tps = self._tp_cache
@@ -734,11 +794,21 @@ class PsrFoldService:
                     coarse_d=jobj.get("coarse_d", spec.get("coarse_d")),
                     ra_deg=p.ra_deg if p else None, dec_deg=p.dec_deg if p else None)
         # expected-S/N gain track: the job's track (sky gain), else beam.json positions
-        # gain x gridding taper (2026-12-04): the primary-beam gain from the TRUE sky
-        # offset, the nearest-cell gridding taper at the IMAGE position the tap used
+        # gain x gridding response: the primary-beam gain from the TRUE sky offset, the
+        # EXACT image response of the active (format, owner kernel) at the IMAGE position
+        # the tap used (gridkern K8; the key stays "gridding_taper" for the DB / plots)
         gtrack = None
         tr = spec.get("track")
         n_grid = int(self.cfg["schedule"]["n_grid"])
+        kern, op, ksrc = self.active_kernel(bj)
+        rdir = self.cfg["expected"].get("response_dir")
+
+        def _resp(l_, m_, cell_):
+            s_, key_ = _exp.response_taper(l_, m_, owner_kernel=kern, opoint=op, cell_rad=cell_,
+                                           n_grid=n_grid, directory=rdir)
+            meta.update(response_map=key_, owner_kernel=kern or "nearest", opoint=op,
+                        owner_kernel_source=ksrc)
+            return s_
         if tr:
             tra = np.asarray(tr, np.float64).reshape(-1, 3)
             g, dt_tr = _exp.track_gain_dt(tra)                     # image-frame fallback
@@ -750,8 +820,7 @@ class PsrFoldService:
                     g = _exp.gain_from_lm(ls, ms)
                 except Exception as exc:                           # noqa: BLE001
                     LOG.warning("%s: sky gain failed (%s); image-frame gain used", job_id, exc)
-            tap = _exp.gridding_taper(tra[:, 1], tra[:, 2], n_grid=n_grid,
-                                      cell_rad=float(self.cfg["schedule"]["cell_rad"]))
+            tap = _resp(tra[:, 1], tra[:, 2], float(self.cfg["schedule"]["cell_rad"]))
             meta["gridding_taper"] = round(_exp.taper_factor(g, tap, dt_tr), 4)
             gtrack = np.column_stack([tra[:, 0], g * tap])
         elif bj.get("positions"):
@@ -760,7 +829,7 @@ class PsrFoldService:
             half = n_grid // 2
             l = cell * (pos[:, 2] - half)
             m = cell * (pos[:, 1] - half)
-            tap = _exp.gridding_taper(l, m, n_grid=n_grid, cell_rad=cell)
+            tap = _resp(l, m, cell)
             g = _exp.gain_from_lm(l, m)
             meta["gridding_taper"] = round(_exp.taper_factor(g, tap, 1.0), 4)
             gtrack = np.column_stack([pos[:, 0], g * tap])

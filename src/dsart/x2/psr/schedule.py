@@ -149,10 +149,14 @@ def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
                  track_step_s: float = 10.0, search_half_s: float = 2400.0,
                  sefd_jy: float = _exp.SEFD_ARRAY_JY, min_window_s: float = 60.0,
                  clip_start_mjd: Optional[float] = None,
-                 transit_mjd: Optional[float] = None) -> Optional[TransitPlan]:
+                 transit_mjd: Optional[float] = None, owner_kernel: Optional[str] = None,
+                 opoint: Optional[str] = None,
+                 response_dir: Optional[str] = None) -> Optional[TransitPlan]:
     """Window + track of the next (or in-progress) transit, or None if it never
     enters the field at this pointing. ``clip_start_mjd`` moves the start later
-    (e.g. to now, or to the start of stable pointing)."""
+    (e.g. to now, or to the start of stable pointing). ``owner_kernel`` / ``opoint``:
+    the active gridding for the expected S/N's exact response map (gridkern K8;
+    None = production gridded nearest)."""
     t_tr = transit_mjd if transit_mjd is not None else next_transit_mjd(
         psr.ra_deg, psr.dec_deg, now_mjd)
     step = float(track_step_s) / 86400.0
@@ -182,8 +186,11 @@ def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
     tg = _exp.gain_from_lm(tls, tms)
     track = [[float(a), float(b), float(c)] for a, b, c in zip(tt, tl, tm)]
     gg, dt = _exp.track_gain_dt(np.column_stack([tt, tls, tms]))
-    # gain from the true sky offset, gridding taper at the image position the tap uses
-    tap = _exp.gridding_taper(np.asarray(tl), np.asarray(tm), n_grid=n_grid, cell_rad=cell_rad)
+    # gain from the true sky offset, the exact gridding response at the image position
+    # the tap uses (gridkern K8)
+    tap, _key = _exp.response_taper(np.asarray(tl), np.asarray(tm), owner_kernel=owner_kernel,
+                                    opoint=opoint, n_grid=n_grid, cell_rad=cell_rad,
+                                    directory=response_dir)
     snr = _exp.expected_snr(s1400_mjy=psr.s1400_mjy, p0_s=psr.p0_s, w50_ms=psr.w50_ms,
                             gain=gg * tap, dt_s=dt, sefd_jy=sefd_jy)
     if plan is None:
