@@ -10,7 +10,7 @@
   un-flattened variance follows V(x) where it varies by x2.5-6.9 over the box;
 * the engine (CPU, production KB inputs) carries mask x image_scale x flat, the scalar
   ``image_scale`` = 1/sqrt(<V>) and ``noise_flat``; GPU engine == CPU engine with the
-  per-pixel (fp32 ``pix``) table on the fused FFT.
+  per-pixel (fp16 ``pixh``) table on the fused FFT.
 """
 from __future__ import annotations
 
@@ -249,7 +249,7 @@ torch = pytest.importorskip("torch")
 @pytest.mark.parametrize("kernel", [NEAREST, KB175])
 def test_gpu_engine_kb_pixel_map_equals_cpu(kernel):
     """Same random ring through backend='cpu' and backend='gpu' (fused K23): the image
-    rings agree (fp16 / fp32-FFT tolerance) and the KB map uses the fp32 pix table
+    rings agree (fp16 / fp32-FFT tolerance) and the KB map uses the fp16 pixh table
     (nearest keeps the 1-byte pcode table). K1 on both paths applies whatever
     ``ent_weight`` semantics the K1 work item gives them -- this checks the pixel map."""
     _vm, inp = prod_inputs(kernel)
@@ -266,8 +266,8 @@ def test_gpu_engine_kb_pixel_map_equals_cpu(kernel):
         else:
             x = eng._gpu.dm[0]
             img = x.image.float().cpu().numpy()
-            pc = getattr(x, "k23", {}).get("pcode") if getattr(x, "k23", None) else None
-            assert (pc is not None) == kernel.is_nearest
+            assert (x.k23["pcode"] is not None) == kernel.is_nearest
+            assert (x.k23["pixh"] is not None) == (not kernel.is_nearest)
         rows = np.arange(res.t0 - st.history, res.t0 + spec.hop) % st.R_img
         rings[backend] = (img[rows], res)
     a, b = rings["cpu"][0], rings["gpu"][0]
@@ -275,5 +275,8 @@ def test_gpu_engine_kb_pixel_map_equals_cpu(kernel):
     # uniform random codes (~1.5 sigma_hat); x ~1.8 more for KB while K1 ignores
     # ent_weight (pre-K1-work-item kernels sum every footprint entry unweighted)
     assert 0.5 < sig < 5.0
-    assert np.max(np.abs(a - b)) / sig <= 5e-3
+    # fp32 FFT / fp16 store, plus the fp16 pixh scale (relative <= PIXH_REL_TOL) for KB
+    from dsart.x2.search.kernels_cuda import PIXH_REL_TOL
+    rel = 0.0 if kernel.is_nearest else PIXH_REL_TOL
+    assert np.all(np.abs(a - b) <= 5e-3 * sig + rel * np.abs(a))
     assert np.allclose(rings["cpu"][1].sigma_applied, rings["gpu"][1].sigma_applied, rtol=1e-3)
