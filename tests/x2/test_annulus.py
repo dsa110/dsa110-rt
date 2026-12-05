@@ -1,0 +1,425 @@
+"""Fan-beam annulus (x2/search/annulus.py; docs/x2/gridkern/PLAN.md §4 R1-R5), CPU tests.
+
+Production geometry: the ``2x-baselines-ns4-cint4`` value map of the fixture array
+(tests/fixtures/x2/dsa110_antpos.npz). R7 items covered here:
+
+1. point sources through the exact class geometry: beams peak at the right offsets, and in
+   full-disc mode at the box image's own peak pixel (orientation / sign);
+2. co-add S/N = 0.710 x image S/N at the phase centre; beam-centre and half-pixel
+   (scalloping) responses equal the closed-form model of the 1-D nearest-cell grid;
+3. prefix-max pair search == brute force over all (i, j) (annulus and full disc), and the
+   twin detector == a brute-force filter + pair evaluation;
+4. noise only: pair-statistic exceedances match the Gaussian expectation;
+plus the CPU engine end to end (shadow vs emit, JSONL, mode off bit-identical).
+GPU items (twin vs CUDA, GPU engine vs CPU, cost) are in test_annulus_gpu.py.
+"""
+from __future__ import annotations
+
+import json
+import math
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+
+FIX = Path(__file__).resolve().parents[1] / "fixtures" / "x2" / "dsa110_antpos.npz"
+OPID = "2x-baselines-ns4-cint4"
+
+
+@lru_cache(maxsize=None)
+def _vm():
+    from dsart.grid.baseline_grid import build_value_map_for_opoint
+    from dsart.grid.sparsity_pattern import core_baseline_mask_from_station_numbers
+    from dsart.x2.opoint import opoint_from_id
+
+    z = np.load(FIX)
+    mask = core_baseline_mask_from_station_numbers(z["station"])
+    return build_value_map_for_opoint(opoint_from_id(OPID), z["antpos_e"], z["antpos_n"],
+                                      antpos_u=z["antpos_u"], is_core_baseline_mask=mask,
+                                      dec_deg=16.0)
+
+
+@lru_cache(maxsize=None)
+def _inp():
+    from dsart.x2.search.valuemap import dm_inputs_from_value_map
+    return dm_inputs_from_value_map(_vm(), s_main=0.3534, s_heavy=0.0547, bits_main=8)
+
+
+@lru_cache(maxsize=None)
+def _ann(full_disc=False):
+    from dsart.x2.search.annulus import build_annulus_inputs
+    return build_annulus_inputs(_vm(), _inp(), full_disc=full_disc)
+
+
+def _direct_uv(csr, vals):
+    """Noise-free K1 in float64: per cell ``0.5 sign sum(val or conj)`` with ``vals[s]
+    [V]`` the decoded x weighted values."""
+    es, ev, ec = csr.ent_stream, csr.ent_value, csr.ent_conj.astype(bool)
+    x = np.array([vals[s][v] for s, v in zip(es, ev)])
+    x = np.where(ec, np.conj(x), x)
+    acc = np.add.reduceat(x, csr.cell_ptr[:-1].astype(np.int64))
+    return 0.5 * csr.sign.astype(np.float64) * acc
+
+
+def _weighted(y):
+    w = _inp().weights()
+    return [y[s] * w[s][:y[s].size] for s in range(len(y))]
+
+
+def _beams(x_pix, y_pix, ann=None, amp=1.0):
+    from dsart.x2.search.annulus import beams_from_uv_np, point_source_stream_values
+    ann = ann or _ann()
+    y = point_source_stream_values(_vm(), x_pix, y_pix, amp=amp)
+    uv = _direct_uv(ann.csr, _weighted(y))
+    return beams_from_uv_np(uv[None, :], ann)[0].astype(np.float64)        # [2, NB]
+
+
+def _image(x_pix, y_pix, amp=1.0):
+    """Box image (sigma units, the engine's image scale) of the same source."""
+    from dsart.image.imager import compute_edge_mask
+    from dsart.x2.search.annulus import point_source_stream_values
+    from dsart.x2.search.csr import expected_image_sigma
+    from dsart.x2.search.fft import FftPlan, image_from_uv_twin
+
+    inp = _inp()
+    N = 256
+    y = point_source_stream_values(_vm(), x_pix, y_pix, amp=amp)
+    uv = _direct_uv(inp.csr, _weighted(y))
+    mask = compute_edge_mask(n_grid=N, kernel_support=1, dtype=np.float64)
+    scale = 1.0 / expected_image_sigma(inp.csr, inp.value_sigma)
+    img = image_from_uv_twin(uv[None, :].astype(np.complex64), FftPlan.build(inp.csr),
+                             (mask * scale).astype(np.float32))
+    return np.asarray(img, dtype=np.float64).reshape(N, N)
+
+
+# ---------------------------------------------------------------------------------------
+# R1 inputs
+# ---------------------------------------------------------------------------------------
+def test_inputs_geometry_and_weights():
+    ann = _ann()
+    s = ann.summary()
+    assert ann.n_ant == (47, 35) and ann.n_class == (69, 34)
+    assert ann.n_dropped == 0 and ann.H == 230 and ann.NB == 461
+    assert (ann.box_lo, ann.box_hi, ann.jp0, ann.jn0) == (-125, 124, 125, 126)
+    # one entry per (stream, intra-arm value): 64 x (69 + 34); no value at k = 0
+    assert ann.csr.n_entries == 64 * 103 and np.all(ann.cell_k > 0)
+    assert ann.csr.n_active <= 2 * ann.n_half and np.all(np.diff(ann.cell_flat) > 0)
+    # natural weights: a^2, b^2 = summed contribution counts = baselines x channels
+    per = 192 // 4
+    assert ann.a2 == 47 * 46 / 2 * per * 64 and ann.b2 == 35 * 34 / 2 * per * 64
+    assert abs(ann.expected_ratio - math.sqrt((47 * 46 + 35 * 34) / (82 * 81))) < 1e-9
+    assert abs(ann.expected_ratio - 0.710) < 0.001
+    assert abs(ann.aw ** 2 - 0.645) < 0.002 and abs(ann.bw ** 2 - 0.355) < 0.002
+    # the annulus: disc minus the box, ~pi r^2 - 250^2 pixels
+    npx = s["n_pixels"]
+    assert abs(npx - (math.pi * 230.4 ** 2 - 250 ** 2)) < 0.01 * npx
+    assert _ann(True).n_pixels() == int((np.abs(np.arange(-230, 231))[None, :]
+                                         <= ann.r_tab[:, None]).sum())
+    # expected beam noise matches a Monte Carlo of unit-noise values
+    rng = np.random.default_rng(1)
+    vs = _inp().value_sigma
+    acc = []
+    for _ in range(40):
+        y = [(rng.standard_normal(v.size) + 1j * rng.standard_normal(v.size)) for v in vs]
+        uv = _direct_uv(ann.csr, _weighted(y))
+        from dsart.x2.search.annulus import beams_from_uv_np
+        acc.append(beams_from_uv_np(uv[None, :], ann)[0])
+    sd = np.std(np.stack(acc), axis=(0, 2))
+    assert np.all(np.abs(sd - 1.0) < 0.03), sd
+
+
+def test_with_annulus_and_off_is_default():
+    from dsart.x2.search.annulus import with_annulus
+    from dsart.x2.search.engine import EngineConfig
+    inp2 = with_annulus(_inp(), _vm())
+    assert inp2.annulus is not None and _inp().annulus is None
+    assert inp2.csr is _inp().csr
+    assert EngineConfig().annulus_mode == "off"
+
+
+# ---------------------------------------------------------------------------------------
+# R7 (1): positions
+# ---------------------------------------------------------------------------------------
+@pytest.mark.parametrize("col,row", [(128 + 200, 128 + 30), (128 - 180, 128 + 120),
+                                     (128 + 15, 128 - 210), (128 - 150, 128 - 160),
+                                     (128 + 229, 128 - 5)])
+def test_annulus_beams_peak_at_source(col, row):
+    ann = _ann()
+    b = _beams(col, row, ann)
+    i = int(np.argmax(b[0])) - ann.H
+    j = int(np.argmax(b[1])) - ann.H
+    assert (i, j) == (col - 128, row - 128)
+    assert ann.allowed()[i + ann.H, j + ann.H]
+
+
+@pytest.mark.parametrize("col,row", [(90, 150), (128, 129), (40, 200), (230, 30)])
+def test_full_disc_matches_image_pixel(col, row):
+    """Full-disc mode in the box: the co-add peak pixel == the box image's peak pixel."""
+    ann = _ann(True)
+    img = _image(col, row)
+    r_img, c_img = np.unravel_index(int(np.argmax(img)), img.shape)
+    b = _beams(col, row, ann)
+    from dsart.x2.search.annulus import pair_bruteforce
+    S, q = pair_bruteforce(b[0][None].astype(np.float32), b[1][None].astype(np.float32), ann)
+    i = int(np.argmax(S[0]))
+    assert (int(q[0, i]) + 128 - ann.H, i + 128 - ann.H) == (r_img, c_img) == (row, col)
+
+
+# ---------------------------------------------------------------------------------------
+# R7 (2): S/N vs the image and the scalloping model
+# ---------------------------------------------------------------------------------------
+def _arm_model(x_pix, y_pix, beam):
+    """Closed-form beam response (sigma units, unit amplitude) of each arm at beam offset
+    ``beam = (i, j)`` from the exact class uv and the 1-D cell rounding."""
+    from dsart.x2.search.annulus import _class_arms, _stream_lambda
+    vm, ann = _vm(), _ann()
+    arm, _ = _class_arms(vm, 3.0)
+    cell1 = vm.cell_lambda * 256 / ann.n1
+    num = np.zeros(2)
+    den = np.zeros(2)
+    for s, sv in enumerate(vm.streams):
+        lam = _stream_lambda(vm, s)
+        cid = sv.class_id.astype(np.int64)
+        n = sv.n_contrib.astype(np.float64)
+        u1 = -vm.classes.class_uvw_m[cid, 0] / lam / cell1
+        v1 = -vm.classes.class_uvw_m[cid, 1] / lam / cell1
+        for a, (crd, off) in enumerate(((u1, beam[0]), (v1, beam[1]))):
+            sel = arm[cid] == a
+            k = np.rint(crd[sel])
+            ph = 2 * np.pi * (k * off - u1[sel] * (x_pix - 128) - v1[sel] * (y_pix - 128)) / ann.n1
+            num[a] += np.sum(n[sel] * np.cos(ph))
+            den[a] += np.sum(n[sel])
+    return num / np.sqrt(den)
+
+
+def test_snr_ratio_at_phase_centre_and_beam_model():
+    ann = _ann()
+    amp = 1e-3
+    img = _image(128, 129, amp=amp)
+    s_img = img[129, 128]
+    b = _beams(128, 129, ann, amp=amp)
+    S = ann.aw * b[0][ann.H] + ann.bw * b[1][ann.H + 1]
+    ratio = S / s_img
+    assert abs(ratio - ann.expected_ratio) < 0.003, (ratio, ann.expected_ratio)
+    assert abs(s_img - amp * math.sqrt(ann.n_total)) < 1e-3 * s_img
+    # annulus beam centres and half-pixel offsets: pipeline == closed-form model
+    for col, row in [(128 + 200, 128 + 30), (128 - 160.5, 128 + 150), (128 + 20.5, 128 - 205.5)]:
+        b = _beams(col, row, ann, amp=amp)
+        i, j = int(np.argmax(b[0])) - ann.H, int(np.argmax(b[1])) - ann.H
+        mdl = amp * _arm_model(col, row, (i, j))
+        assert np.allclose([b[0][i + ann.H], b[1][j + ann.H]], mdl, rtol=2e-4), (b.max(1), mdl)
+
+
+def test_scalloping_mean_matches_model():
+    """Mean co-add response over sub-pixel offsets (both axes) at an annulus position:
+    pipeline vs model, and vs the ideal (no 1-D rounding) separable response."""
+    ann = _ann()
+    offs = np.linspace(-0.5, 0.5, 5)
+    got, mdl = [], []
+    for dx in offs:
+        for dy in offs:
+            col, row = 128 + 190 + dx, 128 - 40 + dy
+            b = _beams(col, row, ann, amp=1.0)
+            i, j = int(np.argmax(b[0])) - ann.H, int(np.argmax(b[1])) - ann.H
+            got.append(ann.aw * b[0].max() + ann.bw * b[1].max())
+            m = _arm_model(col, row, (i, j))
+            mdl.append(ann.aw * m[0] + ann.bw * m[1])
+    got, mdl = np.array(got), np.array(mdl)
+    peak = math.sqrt(ann.a2 + ann.b2)
+    assert np.allclose(got, mdl, rtol=2e-4)
+    rel = got / peak
+    # worst case at the pixel corner, mean ~0.9 (study7 <s^1.5> 0.925 over a uniform cell)
+    assert 0.80 < rel.min() < rel.mean() < rel.max() <= 1.0 + 1e-6, rel
+
+
+# ---------------------------------------------------------------------------------------
+# R7 (3): pair search == brute force; twin detector == brute-force detector
+# ---------------------------------------------------------------------------------------
+@pytest.mark.parametrize("full_disc", [False, True])
+def test_prefix_pair_equals_bruteforce(full_disc):
+    from dsart.x2.search.annulus import _PairTables, pair_bruteforce
+    ann = _ann(full_disc)
+    rng = np.random.default_rng(5)
+    Eh = rng.standard_normal((40, ann.NB)).astype(np.float32)
+    Nh = rng.standard_normal((40, ann.NB)).astype(np.float32)
+    Nh[3, :] = 0.0                                            # ties: first occurrence
+    tabs = _PairTables(ann)
+    M, q = tabs.best_j(Nh)
+    S = np.float32(ann.aw) * Eh + np.float32(ann.bw) * M
+    Sb, qb = pair_bruteforce(Eh, Nh, ann)
+    assert np.array_equal(S, Sb)
+    rows = [r for r in range(40) if r != 3]
+    assert np.array_equal(q[rows], qb[rows])
+    al = ann.allowed()
+    assert np.all(al[np.arange(ann.NB)[None, :].repeat(40, 0), q])
+
+
+def _filtered(x, flt, c_first, n_c, row0=0):
+    """Direct convolution reference: filter output at centres [c_first, c_first+n_c)."""
+    h = flt.taps()
+    out = np.zeros((n_c,) + x.shape[1:], dtype=np.float64)
+    for ci in range(n_c):
+        c = c_first + ci
+        rows = np.arange(c - flt.a, c - flt.a + flt.length) - row0
+        out[ci] = np.tensordot(h, x[rows].astype(np.float64), axes=(0, 0))
+    return out
+
+
+def test_twin_detector_equals_bruteforce():
+    from dsart.x2.search.annulus import annulus_detect_twin, pair_bruteforce
+    from dsart.x2.search.filters import FilterBank
+    ann = _ann()
+    bank = FilterBank.b3x()
+    rng = np.random.default_rng(7)
+    F, n_c, c_first = 1, 64, 160
+    R = 512
+    ring = rng.standard_normal((R, F, 2, ann.NB)).astype(np.float16)
+    ring[c_first + 20: c_first + 26, 0, 0, ann.H + 190] += np.float16(3.0)   # a burst
+    ring[c_first + 20: c_first + 26, 0, 1, ann.H - 60] += np.float16(3.0)
+    si = np.full((F, 2), 0.9, dtype=np.float32)
+    sk = (1.0 / np.tile(bank.seeds, 2)).astype(np.float32).reshape(2, -1)
+    best, pk, beste, taps = annulus_detect_twin(ring, ring_row0=0, c_first=c_first, n_c=n_c,
+                                                sigma_inv=si, s_inv=sk, bank=bank, ann=ann,
+                                                tap_beams=np.array([0, 100, 460]))
+    xs = np.clip(ring.astype(np.float32) * si[None, :, :, None], -250, 250)
+    ref = np.full((F, ann.NB), -np.inf)
+    for k, flt in enumerate(bank.filters):
+        z = _filtered(xs, flt, c_first, n_c)                                # [n_c, F, 2, NB]
+        # fp32 running sums (K3b's lag sets): error ~ eps x (state scale) x iterations
+        tol = 1e-6 * float(np.abs(z).max()) * (flt.length + n_c)
+        assert np.max(np.abs(taps[0, k, :, 1] - z[:, :, 0, 100].T)) < tol, (k, tol)
+        S, _q = pair_bruteforce((z[:, :, 0] * sk[0, k]).astype(np.float32),
+                                (z[:, :, 1] * sk[1, k]).astype(np.float32), ann)
+        ref = np.maximum(ref, S.max(axis=0))
+    assert np.max(np.abs(best[0] - ref)) < 2e-3, np.max(np.abs(best[0] - ref))
+    q = int(np.argmax(best[0]))
+    assert q == ann.H + 190 and (int(pk[0, 0, q]) >> 16) == ann.H - 60
+
+
+# ---------------------------------------------------------------------------------------
+# R7 (4): noise-only false alarms
+# ---------------------------------------------------------------------------------------
+def test_noise_pair_exceedances_match_gaussian():
+    """White unit-Gaussian beams, unit Layer-1, Layer-2 = the bank seeds: every pair
+    statistic S_ij(t, k) is N(0, 1), so the expected number of exceedances over all
+    allowed (i, j), centres and filters is n_trials * Q(T) (no excess)."""
+    from dsart.x2.search.filters import FilterBank
+    from scipy.stats import norm
+    ann = _ann()
+    bank = FilterBank.b3x()
+    rng = np.random.default_rng(11)
+    n_c, F = 64, 3
+    pre = bank.max_length
+    x = rng.standard_normal((n_c + pre, F, 2, ann.NB)).astype(np.float16).astype(np.float32)
+    al = ann.allowed()
+    n_pairs = int(al.sum())
+    thr = (3.0, 3.5, 4.0)
+    cnt = np.zeros(len(thr))
+    for k, flt in enumerate(bank.filters):
+        z = _filtered(x, flt, bank.max_a + 1, n_c) / flt.norm             # [n_c, F, 2, NB]
+        E = z[:, :, 0].reshape(-1, ann.NB)
+        Nn = z[:, :, 1].reshape(-1, ann.NB)
+        assert abs(np.std(E) - 1.0) < 0.05 and abs(np.std(Nn) - 1.0) < 0.05
+        # per (row, i): count of allowed j with aw E_i + bw N_j > T
+        for ti, T in enumerate(thr):
+            need = (T - ann.aw * E) / ann.bw                                # [rows, i]
+            for r in range(E.shape[0]):
+                ok = Nn[r][None, :] > need[r][:, None]
+                cnt[ti] += np.count_nonzero(ok & al)
+    n_trials = n_pairs * n_c * F * len(bank)
+    exp = n_trials * norm.sf(np.array(thr))
+    ratio = cnt / exp
+    assert np.all(np.abs(ratio - 1.0) < 0.25), (cnt, exp, ratio)
+
+
+# ---------------------------------------------------------------------------------------
+# CPU engine end to end
+# ---------------------------------------------------------------------------------------
+def _raw_rows(vm, inp, y):
+    """Per stream wire values ``y[s] [n, V]`` complex -> frame-v2 raw rows (quantised
+    with the reference row rule, like synth.SyntheticSky)."""
+    from dsart.x2.ref.search2x_ref import quantize_rowrule
+    from dsart.x2.search.codec import as_stream_formats, pack_frame2_rows
+    fm = as_stream_formats(inp.fmt, len(vm.streams))
+    S = len(vm.streams)
+    n = y[0].shape[0]
+    raw = np.zeros((S, n, fm.row_bytes), dtype=np.uint8)
+    for s in range(S):
+        f = fm[s]
+        nh = f.n_heavy
+        re = np.zeros((n, f.n_values), dtype=np.int64)
+        im = np.zeros((n, f.n_values), dtype=np.int64)
+        re[:, :nh], im[:, :nh] = quantize_rowrule(y[s][:, :nh], 0.0547, 8, False)
+        re[:, nh:], im[:, nh:] = quantize_rowrule(y[s][:, nh:], 0.3534, f.bits, False)
+        raw[s, :, :f.row_bytes] = pack_frame2_rows(re, im, f)
+    return raw
+
+
+def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, burst=None,
+            seed=3, noise=1.0):
+    """One tier-A DM (2 fine DMs), 64 streams, the production value map; noise + an
+    optional burst ``(col, row, cycle_row, amp)`` in fine DM 0."""
+    from dataclasses import replace
+    from dsart.x2.search.engine import EngineConfig, OwnerEngine
+    from dsart.x2.search.geometry import owner_plan_from_tiers
+    from dsart.x2.search.ring import MemoryRing
+    from dsart.x2.search.annulus import point_source_stream_values
+
+    vm = _vm()
+    fine = np.array([60.0, 61.0])
+    plan = owner_plan_from_tiers([dict(name="A", t_native=16, coarse=np.array([60.5]), fine=fine,
+                                       f2c=np.zeros(2, int))], half=0, n_sub=4, csf=2, n_halves=1)
+    spec = plan.dms[0]
+    inp = _inp()
+    if mode != "off":
+        inp = replace(inp, annulus=_ann(full_disc))
+    S = len(vm.streams)
+    V = int(max(sv.n_values for sv in vm.streams))
+    n_rows = (n_cycles + 2) * spec.hop + spec.max_pos + 64
+    rng = np.random.default_rng(seed)
+    y = [noise * (rng.standard_normal((n_rows, V)) + 1j * rng.standard_normal((n_rows, V)))
+         for _ in range(S)]
+    if burst is not None:
+        col, row, t_b, amp = burst
+        vis = point_source_stream_values(vm, col, row, amp=amp)
+        for s in range(S):
+            r = t_b - int(spec.shifts[0, s])
+            y[s][r:r + 2] += vis[s][None, :]
+    raw = _raw_rows(vm, inp, y)
+    ring = MemoryRing({spec.d: inp.fmt}, S, t_buf=n_rows + 8)
+    ring.push(spec.d, 0, raw)
+    cfg = EngineConfig(backend=backend, cpu_impl="fast", fft_mode="pruned" if backend == "cpu" else "fused",
+                       layer2_n_burnin=0, annulus_mode=mode,
+                       annulus_dir=str(tmp_path) if tmp_path is not None else None,
+                       k1_impl="staged", k3b_impl="reg" if backend == "gpu" else "v1")
+    return OwnerEngine(plan, {spec.d: inp}, ring, cfg), spec
+
+
+@pytest.mark.slow
+def test_engine_cpu_shadow_emit_and_off(tmp_path):
+    from dsart.x2.search.candidates import ANNULUS_FLAG
+    col, row = 128 + 196, 128 - 41
+    burst = (col, row, 2 * 384 + 150, 0.006)
+    res = {}
+    for mode in ("off", "shadow", "emit"):
+        d = tmp_path / mode
+        eng, spec = _engine(mode, d, burst=burst)
+        outs = [eng.process_cycle(k) for k in (1, 2, 3)]
+        res[mode] = (eng, outs)
+    off, shadow, emit = (res[m][1] for m in ("off", "shadow", "emit"))
+    # off and shadow: identical box candidates, nothing annulus-flagged in the output
+    for a, b in zip(off, shadow):
+        assert [c for c in a.candidates] == [c for c in b.candidates]
+        assert not any(c.flags & ANNULUS_FLAG for c in b.candidates)
+    st = res["shadow"][0].annulus_status()
+    assert st["mode"] == "shadow" and st["errors"] == 0 and st["cands_total"] >= 1, st
+    lines = [json.loads(s) for s in (tmp_path / "shadow" / "annulus_half0.jsonl").read_text().splitlines()]
+    top = max(lines, key=lambda r: r["snr"])
+    assert (top["l"], top["m"]) == (row, col) and top["fdm_local"] == 0, top
+    assert top["snr"] > 9.55 and top["snr_ew"] > top["snr_ns"] > 0
+    em = [c for c in emit[1].candidates if c.flags & ANNULUS_FLAG]
+    assert em and (em[0].l, em[0].m) == (row, col)
+    assert res["off"][0].annulus is None and res["off"][0].annulus_status() == {"mode": "off"}

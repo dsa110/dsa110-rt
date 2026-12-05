@@ -117,6 +117,7 @@ class EngineConfig:
     annulus_mode: str = "off"                # "off" | "shadow" (detect + log) | "emit" (to C1)
     annulus_n1: int = 2048                   # 1-D grid cells at 45" output sampling
     annulus_r_px: Optional[float] = None     # disc radius in pixels (None: 10 % PB point, 230.4)
+    annulus_dir: Optional[str] = None        # shadow/emit candidate JSONL directory (None: log only)
 
     @classmethod
     def compat_1x(cls, **kw) -> "EngineConfig":
@@ -287,6 +288,12 @@ class OwnerEngine:
         if self.cfg.backend == "gpu":
             from .gpu_backend import GpuBackend
             self._gpu = GpuBackend(self)
+        # Phase R fan-beam annulus (annulus.py, gridkern/PLAN.md §4): None when off or no
+        # DM carries AnnulusInputs; its hooks below never raise into the cycle
+        self.annulus = None
+        if self.cfg.annulus_mode != "off":
+            from .annulus import AnnulusEngine
+            self.annulus = AnnulusEngine.maybe(self)
         # optional pulsar track tap (dsart.x2.psr.tap.PsrTap): run at the end
         # of every cycle, after the cycle's last host<->device sync; it never
         # raises into the cycle
@@ -306,6 +313,10 @@ class OwnerEngine:
         return 1.0 / sig
 
     # ------------------------------------------------------------------
+    def annulus_status(self) -> dict:
+        """Annulus counters for the mon payload (``AnnulusEngine.status``)."""
+        return self.annulus.status() if self.annulus is not None else dict(mode="off")
+
     def status(self) -> dict:
         """Published at start (plan "Fail loudly"): per-DM pattern/CSR build."""
         return dict(half=self.plan.half, opoint=self.plan.opoint, plan_id=self.plan.plan_id,
@@ -576,9 +587,12 @@ class OwnerEngine:
             idx = np.linspace(0, flat.shape[1] - 1, cfg.layer2_max_samples).astype(np.int64)
             flat = flat[:, idx]
         sig_k = sigma_clipped_std_batched(torch.from_numpy(np.ascontiguousarray(flat)))
-        return self._dm_finish(st, k, t0, sig_k, None, best, tk, sigma_new=sigma_new,
-                               sigma_applied=sigma_applied, s_k_applied=s_k_applied,
-                               keep_maps=keep_maps, tm=tm)
+        res = self._dm_finish(st, k, t0, sig_k, None, best, tk, sigma_new=sigma_new,
+                              sigma_applied=sigma_applied, s_k_applied=s_k_applied,
+                              keep_maps=keep_maps, tm=tm)
+        if self.annulus is not None and st.inp.annulus is not None:     # ANN hook (CPU twins)
+            self.annulus.cpu_dm(st, k, res)
+        return res
 
     def _prefetch_pool(self):
         if getattr(self, "_pool", None) is None:
@@ -618,6 +632,8 @@ class OwnerEngine:
             t0, t1 = self._dm_image(st, k, tms[st.spec.d], copied=copies.get(st.spec.d))
             rows[st.spec.d] = (t0, t1)
             l1_dev[st.spec.d] = gpu.layer1_launch(st, t0)
+            if self.annulus is not None and st.inp.annulus is not None:  # ANN hook A
+                self.annulus.gpu_image(st, k)
         a = time.perf_counter()
         ph["a_host"] = 1e3 * (a - t_ph)
         l1_host = gpu.to_host(l1_dev)
@@ -635,6 +651,8 @@ class OwnerEngine:
             vals, idx, tkv, shapes[d], taps = gpu.k3b_topk_launch(
                 st, t0 - st.delay, sig[d][3], sig[d][4], self._n_top(st.spec))
             b_dev[d] = (vals, idx, tkv, gpu.layer2_launch(st, taps, self.cfg.layer2_max_samples))
+            if self.annulus is not None and st.inp.annulus is not None:  # ANN hook B
+                self.annulus.gpu_detect(st, k, b_dev)
             tms[d]["k3b_ms"] = 1e3 * (time.perf_counter() - a)
         a = time.perf_counter()
         ph["b_host"] = 1e3 * (a - t_ph)
@@ -652,6 +670,8 @@ class OwnerEngine:
                                      (vals, idx, tkv, shapes[d]), None, None,
                                      sigma_new=sigma_new, sigma_applied=sigma_applied,
                                      s_k_applied=s_k_applied, keep_maps=keep_maps, tm=tms[d])
+            if self.annulus is not None and st.inp.annulus is not None:  # ANN hook C
+                self.annulus.finish(st, k, b_host, out[d])
         ph["c_host"] = 1e3 * (time.perf_counter() - t_ph)
         for key in ("k0_ms", "image_ms", "layer1_ms", "k3b_ms", "decode_ms"):
             ph[key] = float(sum(t.get(key, 0.0) for t in tms.values()))
