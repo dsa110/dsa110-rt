@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import gc
 import os
-import threading
 import time
 from collections import deque
 from typing import Optional
@@ -42,11 +41,15 @@ class GcMon:
         self.frozen = 0
         self.freeze_ms = 0.0
         self._t: Optional[float] = None
-        self._lock = threading.Lock()
         self._installed = False
 
     def _cb(self, phase: str, info: dict) -> None:
-        # the collector runs with the GIL held and is not re-entrant: one start/stop pair
+        # NO LOCK HERE. The callback runs on whichever thread's allocation triggered the
+        # collection, with the GIL held, and the collector is not re-entrant: these
+        # updates are already atomic. A lock shared with status() self-deadlocked live
+        # (2026-12-05, n01 h1): an allocation inside status()'s locked section ran a
+        # collection on the same thread, _cb blocked on the held lock forever, and every
+        # later collection on any thread -- the cycle thread included -- would have too.
         if phase == "start":
             self._t = time.perf_counter()
             return
@@ -56,11 +59,11 @@ class GcMon:
             return
         ms = 1e3 * (time.perf_counter() - t)
         g = min(2, max(0, int(info.get("generation", 0))))
-        with self._lock:
-            self.n[g] += 1
-            self.ms_total[g] += ms
-            self.ms_max[g] = max(self.ms_max[g], ms)
-            self.recent.append((time.monotonic(), g, ms))
+        self.n[g] += 1
+        self.ms_total[g] += ms
+        if ms > self.ms_max[g]:
+            self.ms_max[g] = ms
+        self.recent.append((time.monotonic(), g, ms))
 
     def install(self) -> "GcMon":
         if not self._installed:
@@ -86,13 +89,24 @@ class GcMon:
         self.frozen = int(gc.get_freeze_count())
         return self.frozen
 
+    def _snapshot(self) -> list:
+        """``list(recent)`` copies in C without allocating per item; a collection on
+        another thread can still append mid-copy ("deque mutated during iteration"):
+        retry, never lock (see ``_cb``)."""
+        for _ in range(100):
+            try:
+                return list(self.recent)
+            except RuntimeError:
+                continue
+        return []
+
     def status(self, window_s: float = 60.0) -> dict:
         now = time.monotonic()
-        with self._lock:
-            rec = [(g, ms) for t, g, ms in self.recent if now - t <= window_s]
-            out = dict(collections_total=list(self.n),
-                       ms_total=[round(x, 1) for x in self.ms_total],
-                       ms_max=[round(x, 1) for x in self.ms_max])
+        snap = self._snapshot()
+        rec = [(g, ms) for t, g, ms in snap if now - t <= window_s]
+        out = dict(collections_total=list(self.n),
+                   ms_total=[round(x, 1) for x in self.ms_total],
+                   ms_max=[round(x, 1) for x in self.ms_max])
         for g in (0, 1, 2):
             v = np.array([ms for gg, ms in rec if gg == g])
             out[f"gen{g}_last_{int(window_s)}s"] = dict(
