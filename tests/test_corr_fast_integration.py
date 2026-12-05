@@ -1844,6 +1844,46 @@ def test_warmup_resets_detector_state(monkeypatch) -> None:
     assert ctx.multi_dm_coarse_dm._prev_block_n == -1
 
 
+class _FullResetRFI(_ResettableRFI):
+    """Has RFIFlagger.reset_state (warmup counter + array-burst baselines +
+    persistence) as well as reset_warmup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reset_state_calls = 0
+
+    def reset_state(self) -> None:
+        self.reset_state_calls += 1
+
+
+def test_warmup_prefers_the_full_rfi_reset(monkeypatch) -> None:
+    """2026-12-05 post-arm transient: the dummy blocks seed the array-burst
+    detector (gain reference + band baselines, ~17x the sky's power for
+    uniform random int4) and reset_warmup used to re-arm only the counter.
+    The warm-up must call RFIFlagger.reset_state when it exists (once, after
+    the last dummy block) and fall back to reset_warmup otherwise."""
+    ctx = _make_warmup_ctx()
+    ctx.rfi_flagger = _FullResetRFI()
+    order: list = []
+
+    def _fake(page_arr, *, ctx, block_n):  # noqa: ANN001
+        order.append(("block", block_n, ctx.rfi_flagger.reset_state_calls))
+        return None
+
+    monkeypatch.setattr(_cfi, "process_block", _fake)
+    _warmup_pipeline_jit(ctx, expected_fada_bytes=FADA_BYTES_PER_BLOCK,
+                         n_blocks=3)
+    assert ctx.rfi_flagger.reset_state_calls == 1
+    assert ctx.rfi_flagger.reset_warmup_calls == 0
+    # every dummy block ran BEFORE the reset
+    assert [o[2] for o in order] == [0, 0, 0]
+
+    # duck-typed flaggers without reset_state still get reset_warmup
+    legacy = _ResettableRFI()
+    _cfi.reset_rfi_state(legacy)
+    assert legacy.reset_warmup_calls == 1
+
+
 def test_warmup_zero_blocks_is_noop(monkeypatch) -> None:
     """n_blocks=0 (DSART_FAST_WARMUP_BLOCKS=0) disables the pass entirely:
     process_block is never called and state is left untouched."""

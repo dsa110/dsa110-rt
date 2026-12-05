@@ -4031,7 +4031,7 @@ def _warmup_pipeline_jit(
         if ctx.static_sky is not None:
             ctx.static_sky.reset()
         if ctx.rfi_flagger is not None:
-            ctx.rfi_flagger.reset_warmup()
+            reset_rfi_state(ctx.rfi_flagger)
         if ctx.multi_dm_coarse_dm is not None:
             ctx.multi_dm_coarse_dm._prev_vis_stokes_i = None
             ctx.multi_dm_coarse_dm._prev_block_n = -1
@@ -4039,6 +4039,26 @@ def _warmup_pipeline_jit(
         "kernel warmup: done in %.1fs; fast-path kernels hot, detector "
         "state reset", time.monotonic() - t0,
     )
+
+
+def reset_rfi_state(flagger) -> None:
+    """Reset every per-cube state of the RFI flagger after a dummy-block warm-up:
+    the warmup counter, the array-burst detector's baselines and the persistence
+    latches (:meth:`dsart.rfi.combine.RFIFlagger.reset_state`).
+
+    2026-12-05: the warm-ups called only ``reset_warmup()``, which then reset the
+    counter alone, so the array-burst gain reference / band baselines stayed
+    seeded from the dummy pages (uniform random int4, ~17x the sky's power). After
+    every arm the core group fired in every sample from ~57 s to ~242 s on every
+    corr node (whole sub-band excised, the search blind) and then flickered off;
+    that edge is what put faint low-DM candidates on Slack ~4 min after each arm.
+    A flagger without ``reset_state`` (an older or duck-typed one) gets
+    ``reset_warmup`` as before."""
+    fn = getattr(flagger, "reset_state", None)
+    if callable(fn):
+        fn()
+    else:
+        flagger.reset_warmup()
 
 
 def _prewarm_rfi_far(ctx) -> None:

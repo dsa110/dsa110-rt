@@ -326,6 +326,38 @@ def test_output_lag_and_release_order_cpu(small) -> None:
     assert [o.block_n for o in orch.flush()] == [2, 3]
 
 
+class _StatefulFlagger(_ScheduledFlagger):
+    """Records which reset the warm-up asked for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reset_warmup_calls = 0
+        self.reset_state_calls = 0
+
+    def reset_warmup(self) -> None:
+        self.reset_warmup_calls += 1
+        super().reset_warmup()
+
+    def reset_state(self) -> None:
+        self.reset_state_calls += 1
+        self.n = 0
+
+
+def test_warmup_resets_every_rfi_state_cpu(small) -> None:
+    """2026-12-05: the dummy pages ran through the flagger and only its warm-up
+    counter was reset, leaving the array-burst baselines seeded from them (whole
+    sub-band excised ~57-242 s after every arm). The warm-up must ask for the
+    full reset (RFIFlagger.reset_state)."""
+    ctx = _ctx(1, torch.device("cpu"))
+    fl = _StatefulFlagger()
+    ctx.rfi_flagger = fl
+    orch = PipelinedCorrFast(ctx, expected_fada_bytes=small)
+    orch.warmup(2)
+    assert fl.reset_state_calls == 1
+    assert fl.reset_warmup_calls == 0
+    assert fl.n == 0                                  # the dummies' flag calls are forgotten
+
+
 def test_stage_timer_never_blocks_and_bounds_pending() -> None:
     t = cfi.StageTimer(device="cpu", window=4, max_pending=2)
     for k in range(10):

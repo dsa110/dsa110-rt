@@ -46,8 +46,10 @@ def test_ws_o_2x_criteria_file_loads_and_gates_in_ms() -> None:
     names = [c.name for c in ev.classes]
     assert names[:2] == ["bright_frb_extragalactic", "wide_frb_extragalactic"]
     req = ev.classes[0].require
-    assert req["width_median_max_ms"] == 8.3        # 2026-11-11: wide needs S/N 20
+    assert req["width_median_max_ms"] == 8.3        # narrow only; >= 8.4 ms is the wide class
     assert req["dm_median_max_pc_cc"] == 3100.0
+    wide = ev.classes[1].require
+    assert wide["snr_max_min"] == 14.0              # 2026-12-04 (63d8073): 20 -> 14 again
     assert ev.evaluate(_stats(32, 524.288)).name == "wide_frb_extragalactic"   # 16.8 ms, S/N 20
     ev2 = CriteriaEvaluator(CRIT_2X, opoint=SEL2)
     assert ev2.evaluate(_stats(33, 524.288)).name not in (
@@ -55,15 +57,26 @@ def test_ws_o_2x_criteria_file_loads_and_gates_in_ms() -> None:
     ev3 = CriteriaEvaluator(CRIT_2X, opoint=SEL2)
     assert ev3.evaluate(_stats(4, 524.288, dm=3050.0)).name == \
         "bright_frb_extragalactic"
-    ev4 = CriteriaEvaluator(CRIT_2X, opoint=SEL2)                              # wide, S/N 19
-    assert ev4.evaluate(_stats(16, 524.288, snr=19.0)).action == "log_only"    # threshold 20
+    # the wide threshold is 14: S/N 19 at 8.4 ms dumps (it did not at 20, 11-11..12-04),
+    # S/N 13.9 is below it (and too wide for the narrow-only faint class)
+    ev4 = CriteriaEvaluator(CRIT_2X, opoint=SEL2)
+    assert ev4.evaluate(_stats(16, 524.288, snr=19.0)).name == "wide_frb_extragalactic"
+    ev4b = CriteriaEvaluator(CRIT_2X, opoint=SEL2)
+    assert ev4b.evaluate(_stats(16, 524.288, snr=13.9)).action == "log_only"
     # 261111kzsk + bvxk: one injection clustered as wide (S/N 45) then narrow
-    # (S/N 144) 14 ms later -- the shared holdoff dumps it once
+    # (S/N 144) 14 ms later. Since 2026-12-04 the holdoff is ONE-WAY: a wide dump
+    # does not hold off the narrow classes (the narrow cluster dumps again -- a
+    # duplicate, not a loss), while a wide cluster waits 30 s after a narrow dump.
     clock = {"t": 0.0}
     ev5 = CriteriaEvaluator(CRIT_2X, opoint=SEL2, now=lambda: clock["t"])
     assert ev5.evaluate(_stats(32, 524.288, snr=45.0, dm=1029.0)).name == "wide_frb_extragalactic"
     clock["t"] = 0.014
-    assert ev5.evaluate(_stats(2, 524.288, snr=144.0, dm=999.0)).action == "log_only"
+    assert ev5.evaluate(_stats(2, 524.288, snr=144.0, dm=999.0)).name == "bright_frb_extragalactic"
+    clock["t"] = 100.0
+    ev6 = CriteriaEvaluator(CRIT_2X, opoint=SEL2, now=lambda: clock["t"])
+    assert ev6.evaluate(_stats(2, 524.288, snr=144.0, dm=999.0)).name == "bright_frb_extragalactic"
+    clock["t"] = 100.014
+    assert ev6.evaluate(_stats(32, 524.288, snr=45.0, dm=1029.0)).action == "log_only"
 
 
 def test_ws_o_2x_search_config_parses_with_2x_defaults() -> None:

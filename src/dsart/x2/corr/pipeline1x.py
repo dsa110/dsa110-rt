@@ -365,7 +365,10 @@ class PipelinedCorrFast:
             if ctx.static_sky is not None:
                 ctx.static_sky.reset()
             if ctx.rfi_flagger is not None:
-                ctx.rfi_flagger.reset_warmup()
+                # everything the dummy pages touched, incl. the array-burst
+                # baselines (2026-12-05: reset_warmup alone left them seeded
+                # from the dummies -> whole-band excision ~57-242 s per arm)
+                cfi.reset_rfi_state(ctx.rfi_flagger)
             if ctx.multi_dm_coarse_dm is not None:
                 ctx.multi_dm_coarse_dm._prev_vis_stokes_i = None
                 ctx.multi_dm_coarse_dm._prev_block_n = -1
