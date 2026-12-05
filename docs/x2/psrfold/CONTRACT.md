@@ -73,6 +73,26 @@ Tracks stay within |l|, |m| <= 0.48 * N * cell (inside the imaged field).
   overlap `[mjd_start, mjd_stop]`. Several jobs may be active at once, on the
   same or different halves. The scheduler deletes the key after collection.
 
+**Schema 2 -- ring (fan-beam) and mixed jobs (x2/fu-psr, 2026-12-05).** A transit
+outside the imaged box (|l| or |m| > 0.48 N cell) is folded from the annulus's fan
+beams; one crossing the box edge is ONE job, box inside the box field and ring
+outside. Schema 2 adds
+
+```json
+{"schema": 2, "kind": "ring|mixed",
+ "segments": [[mjd_from, mjd_to, "box|ring"], ...]}
+```
+
+ascending, contiguous, covering `[mjd_start, mjd_stop]` (`kind` must match the
+segments). A box job stays schema 1 with exactly the keys above. Taps before
+x2/fu-psr skip schema 2 as bad jobs (never an aliased box beam), and psrfold posts
+schema 2 only while EVERY search half's mon payload says `psrtrack.ring = true` (tap
+code reads schema 2 AND the half has the annulus geometry, i.e. `--annulus` shadow /
+emit); `psrtrack.ring_error` says why not. Ring windows: gain >= 0.10 (R10) and
+`g * s_ring >= 0.375 x` the transit's best `g * s` (equal-weight fold optimum); a pure
+ring transit needs expected S/N >= 5; ring stubs < 30 s at a box window's ends are
+trimmed (`schedule.ring` in psrfold.yaml).
+
 ## Node status -- etcd `/mon/psrtrack/<job_id>/s<sid>g<g>` (JSON; tap writes)
 
 ```json
@@ -108,7 +128,14 @@ e.g. `nearest`, `kb1.75x1.75b2.69,3.06`; `kb?...` when the tap could not name it
   (`[min, max]` along the track of the per-pixel image scale / `image_scale`; null
   for a uniform map). psrfold's expected S/N uses the exact response map of
   `owner_kernel` on the op-point's format (gridkern K8,
-  `configs/x2/gridkern_response/`).
+  `configs/x2/gridkern_response/`). Since x2/fu-psr also `kind`, `segments`
+  (per row: `[[first_sample, n, "box"|"ring"|"gap"], ...]`, gap = zero-filled rows),
+  `rows_by_src`, `seg_norm` (`{box: {noise, response 1}, ring: {noise, response =
+  expected_ratio}}`), `job_segments` (the spec's MJD segments) and, for ring / mixed
+  jobs, `ring` (fan-beam geometry: n1, arm weights aw / bw, expected_ratio). Ring rows
+  hold `aw*EW + bw*NS` of the per-arm fan beams in `sigma_arm` units (box rows: engine
+  image units): normalise within one segment. The ring response map is
+  `configs/x2/gridkern_response/baselines__ring.npz` (`tools/x2/gen_ring_response.py`).
 * `DONE`: empty file written last, after beam.fil is closed.
 
 ## h23 products -- `/dataz/dsa110/operations/psrfold/<YYYYMMDD>/<job_id>/`
@@ -133,7 +160,17 @@ the transit page and (latest fold) on the pulsar's history page, and serves
 | `p_trials_s`, `p_snr` | `[np]` | S/N vs trial (topocentric) period |
 | `pd_trials` | `[npd]` (f64) | trial topocentric apparent Pdot (s/s); grid of +-1 turn of quadratic drift at the ends |
 | `ppdot_snr` | `[npd, np]` | S/N over (Pdot, P); the row at the ephemeris Pdot equals `p_snr` |
-| `meta` | 0-d str | JSON: psr, job_id, mjd_transit, dm_cat, p0_cat, best_dm, best_p, snr, snr_expected, efficiency, nbin, nsub, nchan, tobs_s, valid_frac, s1400_mjy, w50_ms, dec_pointing, binary, low_dm; from 2026-12-05 also p_topo_ephem, pdot_topo_ephem, best_p_ppdot, best_pdot, snr_ppdot |
+| `sub_source` | `[nsub]` (str) | tap source per sub-integration: box / ring / mixed (minority > 10 %) / gap (x2/fu-psr; all "box" for products without segments) |
+| `sub_frac` | `[nsub, 3]` | fraction of box / ring / gap rows per sub-integration |
+| `seg_t`, `seg_src` | `[k, 2]` (f64), `[k]` (str) | source runs in seconds from the file start |
+| `meta` | 0-d str | JSON: psr, job_id, mjd_transit, dm_cat, p0_cat, best_dm, best_p, snr, snr_expected, efficiency, nbin, nsub, nchan, tobs_s, valid_frac, s1400_mjy, w50_ms, dec_pointing, binary, low_dm; from 2026-12-05 also p_topo_ephem, pdot_topo_ephem, best_p_ppdot, best_pdot, snr_ppdot; from x2/fu-psr also kind, sources ({box, ring}: n_samples, duration_s, n_sub, snr at the global on-pulse window, snr_expected, efficiency), segments_s, w_meas_ms, w_model_ms, w_eff_ms, width_source (measured / model / caller), snr_expected_w50, efficiency_w50 |
+
+`snr_expected` (x2/fu-psr, RESULTS 9.11) uses the EFFECTIVE width: the fold's measured
+on-pulse width (boxcar bins x P / nbin) when S/N >= `expected.width_snr_min` (15), else
+`W50 (+) P/nbin (+) tsamp (+) stage-1 smearing` in quadrature
+(`expected.width_model_ms`); the catalogue-W50 number is kept as `snr_expected_w50`.
+Ring segments use the ring response map, box segments the box map; the scheduler's
+`snr_expected` / `priority` use the model width.
 
 `result.json` = the `meta` dict plus `state`, `plot`, `archive`, `fil`.
 
@@ -154,7 +191,9 @@ JSON (non-finite -> null) with `version` (1), `generated_unix`, `generated_utc`,
 `stable_min_s`, `n_catalog`, and `transits` (by window start): psr (J name), psr_name,
 job_tag, mjd_transit, mjd_start, mjd_stop, mjd_post, utc_transit, utc_start,
 utc_stop, duration_s, dm, p0_s, s1400_mjy, w50_ms, binary, low_dm, coarse_d, fine_dm,
-gain_peak, min_sep_deg, snr_expected. The dashboard joins a planned transit to its
+gain_peak, min_sep_deg, snr_expected; since x2/fu-psr also kind, segments, snr_by_src,
+w_model_ms, snr_expected_w50 per transit and a top-level `ring` {enabled, capable,
+reason, n_halves}. The dashboard joins a planned transit to its
 DB row by psr + transit within 0.02 d (live row preferred over a cancelled one).
 
 ## Slews (user requirement: must work automatically at any new dec)

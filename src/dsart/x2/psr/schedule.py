@@ -4,7 +4,17 @@
   its recording window (primary-beam power gain >= ``gain_min`` AND
   ``|l|, |m| <= field_frac * N * cell`` in the C1 frame) and the ``[mjd, l, m]``
   track every ``track_step_s`` via
-  :func:`dsart.x2.psr.astrometry.radec_to_c1_lm`;
+  :func:`dsart.x2.psr.astrometry.radec_to_c1_lm`. With ``ring`` (x2/fu-psr) the
+  window also takes the annulus outside the box: RING samples (the fan-beam tap) where
+  the gain is >= ``ring.gain_min`` (0.10: the annulus's own R10 reach) AND the
+  per-sample signal ``g * s_ring`` is >= ``ring.gain_rel`` (0.375) of the best
+  ``g * s`` the transit reaches (the fold weights samples equally, and a sample raises
+  an equal-weight sum's S/N only above half the mean signal; for a Gaussian gain track
+  that truncation sits at 0.375 of the peak). One job, one fold: ``segments``
+  ``[[mjd_from, mjd_to, "box"|"ring"], ...]`` (box inside the box field, where the box
+  response is >= the ring's everywhere but the field corners: KB 1.75 edge 0.81 / 0.84,
+  corner 0.69 vs ring 0.70); a transit that never enters the box is a pure ring job
+  and is planned only when its expected S/N is >= ``ring.snr_min``;
 * :func:`dm_indices` -- ``coarse_d`` / ``fine_global`` from the live tiered DM plan;
 * :func:`job_spec` -- the etcd ``/cmd/psrtrack/<job_id>`` JSON;
 * :class:`PointingMonitor` -- is the array pointed and still (``/mon/array/dec``,
@@ -101,6 +111,16 @@ class TransitPlan:
     snr_expected: float
     gain_peak: float
     min_sep_deg: float
+    #: "box" | "ring" | "mixed" (x2/fu-psr); ring / mixed jobs post as schema 2
+    kind: str = "box"
+    #: ``[[mjd_from, mjd_to, "box"|"ring"], ...]`` covering the window (one box segment
+    #: for a box job)
+    segments: List[list] = field(default_factory=list)
+    #: expected S/N per source (box / ring segments); total = quadrature sum
+    snr_by_src: Dict[str, float] = field(default_factory=dict)
+    #: effective (model) width used for snr_expected, and the old W50-only number
+    w_model_ms: Optional[float] = None
+    snr_expected_w50: Optional[float] = None
 
     @property
     def job_tag(self) -> str:
@@ -143,6 +163,75 @@ def _contiguous_run(mask: np.ndarray, centre: int) -> Optional[Tuple[int, int]]:
     return i0, i1
 
 
+#: ring planning defaults (psrfold.yaml ``schedule.ring``; module doc)
+RING_DEFAULTS: Dict[str, Any] = {"enabled": False, "gain_min": 0.10, "gain_rel": 0.375,
+                                 "min_seg_s": 30.0,
+                                 "snr_min": 5.0}
+
+
+def _ring_cfg(ring: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not ring:
+        return None
+    rc = dict(RING_DEFAULTS)
+    rc.update({k: v for k, v in dict(ring).items() if v is not None})
+    return rc if rc.get("enabled", True) else None
+
+
+def _segments_from_grid(grid: np.ndarray, src: Sequence[str], edge: np.ndarray,
+                        t0: float, t1: float) -> List[list]:
+    """``[[mjd_from, mjd_to, src], ...]`` over ``[t0, t1]`` from per-grid-point sources;
+    a source change between two points is placed where ``edge`` (``max(|l|, |m|) - lim``,
+    < 0 inside the box) crosses zero (linear in time)."""
+    cuts: List[Tuple[float, str]] = [(float(grid[0]), src[0])]
+    for i in range(len(src) - 1):
+        if src[i + 1] != src[i]:
+            e0, e1 = float(edge[i]), float(edge[i + 1])
+            f = e0 / (e0 - e1) if e0 != e1 else 0.5
+            f = min(1.0, max(0.0, f))
+            cuts.append((float(grid[i] + f * (grid[i + 1] - grid[i])), src[i + 1]))
+    out: List[list] = []
+    for j, (a, s) in enumerate(cuts):
+        b = cuts[j + 1][0] if j + 1 < len(cuts) else float("inf")
+        a, b = max(a, t0), min(b, t1)
+        if j == 0:
+            a = t0
+        if j + 1 == len(cuts):
+            b = t1
+        if b > a:
+            if out and out[-1][2] == s:
+                out[-1][1] = float(b)
+            else:
+                out.append([float(a), float(b), s])
+    return out
+
+
+def kind_of(segments: Sequence[Sequence[Any]]) -> str:
+    srcs = {str(s[2]) for s in segments} or {"box"}
+    return "box" if srcs == {"box"} else "ring" if srcs == {"ring"} else "mixed"
+
+
+def src_per_time(segments: Sequence[Sequence[Any]], t: np.ndarray) -> np.ndarray:
+    """Source label per time (nearest segment outside them; "box" without segments)."""
+    t = np.asarray(t, np.float64)
+    if not segments:
+        return np.full(t.shape, "box", dtype=object)
+    starts = np.array([float(s[0]) for s in segments])
+    i = np.clip(np.searchsorted(starts, t, side="right") - 1, 0, len(segments) - 1)
+    return np.array([str(segments[k][2]) for k in i], dtype=object)
+
+
+def width_inputs(psr: Pulsar, plan, coarse_d: int) -> Dict[str, Any]:
+    """The tap / fold numbers :func:`expected.width_model_ms` needs at scheduling time
+    (tap sample of the coarse DM's tier, the fold's nbin, the coarse DM)."""
+    from .fold import nbin_for
+    tn = getattr(plan, "coarse_t_native", None)
+    tsamp = (float(tn[coarse_d]) if tn is not None else 16.0) * _exp.NATIVE_S
+    cdm = getattr(plan, "coarse_dm", None)
+    dm_c = float(cdm[coarse_d]) if cdm is not None else None
+    return dict(tsamp_s=tsamp, nbin=nbin_for(float(psr.p0_s), tsamp), dm=float(psr.dm),
+                dm_coarse=dm_c)
+
+
 def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
                  plan=None, gain_min: float = 0.25, field_frac: float = 0.48,
                  n_grid: int = N_GRID, cell_rad: float = CELL_RAD,
@@ -151,12 +240,16 @@ def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
                  clip_start_mjd: Optional[float] = None,
                  transit_mjd: Optional[float] = None, owner_kernel: Optional[str] = None,
                  opoint: Optional[str] = None,
-                 response_dir: Optional[str] = None) -> Optional[TransitPlan]:
+                 response_dir: Optional[str] = None,
+                 ring: Optional[Mapping[str, Any]] = None) -> Optional[TransitPlan]:
     """Window + track of the next (or in-progress) transit, or None if it never
     enters the field at this pointing. ``clip_start_mjd`` moves the start later
     (e.g. to now, or to the start of stable pointing). ``owner_kernel`` / ``opoint``:
     the active gridding for the expected S/N's exact response map (gridkern K8;
-    None = production gridded nearest)."""
+    None = production gridded nearest). ``ring``: ring planning (module doc;
+    :data:`RING_DEFAULTS`), None / disabled = box windows only, exactly as before
+    x2/fu-psr."""
+    rc = _ring_cfg(ring)
     t_tr = transit_mjd if transit_mjd is not None else next_transit_mjd(
         psr.ra_deg, psr.dec_deg, now_mjd)
     step = float(track_step_s) / 86400.0
@@ -167,7 +260,21 @@ def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
                              instrument=False, correct=False)
     g = _exp.gain_from_lm(ls, ms)
     lim = float(field_frac) * int(n_grid) * float(cell_rad)
-    mask = (g >= gain_min) & (np.abs(l) <= lim) & (np.abs(m) <= lim)
+    edge = np.maximum(np.abs(l), np.abs(m)) - lim
+    inbox = edge <= 0
+    mask = (g >= gain_min) & inbox
+    if rc is not None:
+        s_box, _ = _exp.response_taper(np.asarray(l), np.asarray(m), owner_kernel=owner_kernel,
+                                       opoint=opoint, n_grid=n_grid, cell_rad=cell_rad,
+                                       directory=response_dir)
+        s_ring, _ = _exp.ring_taper(np.asarray(l), np.asarray(m), cell_rad=cell_rad,
+                                    directory=response_dir)
+        sig = g * np.where(inbox, s_box, s_ring)
+        reach = (~inbox) & (g >= float(rc["gain_min"]))
+        cand = mask | reach
+        if cand.any():
+            pk = float(sig[cand].max())
+            mask = mask | (reach & (sig >= float(rc["gain_rel"]) * pk))
     run = _contiguous_run(mask, k)
     if run is None:
         return None
@@ -177,6 +284,22 @@ def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
         t0 = float(clip_start_mjd)
     if (t1 - t0) * 86400.0 < min_window_s:
         return None
+    src_grid = ["box" if inbox[i] else "ring" for i in range(i0, i1 + 1)]
+    segments = _segments_from_grid(grid[i0:i1 + 1], src_grid, edge[i0:i1 + 1], t0, t1)
+    if rc is not None:
+        # a ring stub at either end of a box window (one grid step past the box edge) is
+        # not worth a source switch: trim it
+        min_seg = float(rc.get("min_seg_s", 30.0)) / 86400.0
+        while len(segments) > 1 and segments[0][2] == "ring" \
+                and segments[0][1] - segments[0][0] < min_seg:
+            segments.pop(0)
+        while len(segments) > 1 and segments[-1][2] == "ring" \
+                and segments[-1][1] - segments[-1][0] < min_seg:
+            segments.pop()
+        t0, t1 = float(segments[0][0]), float(segments[-1][1])
+        if (t1 - t0) * 86400.0 < min_window_s:
+            return None
+    kind = kind_of(segments)
     # track every <= track_step_s covering [t0, t1] (endpoints included)
     n = max(2, int(math.ceil((t1 - t0) / step)) + 1)
     tt = np.linspace(t0, t1, n)
@@ -186,22 +309,31 @@ def plan_transit(psr: Pulsar, dec_pointing: float, now_mjd: float, *,
     tg = _exp.gain_from_lm(tls, tms)
     track = [[float(a), float(b), float(c)] for a, b, c in zip(tt, tl, tm)]
     gg, dt = _exp.track_gain_dt(np.column_stack([tt, tls, tms]))
-    # gain from the true sky offset, the exact gridding response at the image position
-    # the tap uses (gridkern K8)
-    tap, _key = _exp.response_taper(np.asarray(tl), np.asarray(tm), owner_kernel=owner_kernel,
-                                    opoint=opoint, n_grid=n_grid, cell_rad=cell_rad,
-                                    directory=response_dir)
-    snr = _exp.expected_snr(s1400_mjy=psr.s1400_mjy, p0_s=psr.p0_s, w50_ms=psr.w50_ms,
-                            gain=gg * tap, dt_s=dt, sefd_jy=sefd_jy)
+    # gain from the true sky offset, the exact response at the image position the tap
+    # uses: the box map (gridkern K8) in box segments, the ring map in ring segments
+    srcs = src_per_time(segments, tt)
+    resp, _keys = _exp.segment_response(np.asarray(tl), np.asarray(tm), srcs,
+                                        owner_kernel=owner_kernel, opoint=opoint,
+                                        n_grid=n_grid, cell_rad=cell_rad, directory=response_dir)
     if plan is None:
         plan = load_plan()
     cd, fg, low = dm_indices(psr.dm, plan.fine_dm, plan.fine_to_coarse)
+    w_model = _exp.width_model_ms(psr.w50_ms, psr.p0_s, **width_inputs(psr, plan, cd))
+    kw = dict(s1400_mjy=psr.s1400_mjy, p0_s=psr.p0_s, dt_s=dt, sefd_jy=sefd_jy)
+    snr = _exp.expected_snr(w50_ms=w_model, gain=gg * resp, **kw)
+    snr_w50 = _exp.expected_snr(w50_ms=psr.w50_ms, gain=gg * resp, **kw)
+    by_src = {s: float(_exp.expected_snr(w50_ms=w_model, gain=np.where(srcs == s, gg * resp, 0.0),
+                                         **kw))
+              for s in sorted(set(srcs.tolist()))}
+    if kind == "ring" and rc is not None and snr < float(rc["snr_min"]):
+        return None
     sep = float(np.degrees(np.arcsin(np.min(np.sqrt(ls ** 2 + ms ** 2)))))
     return TransitPlan(psr=psr, dec_pointing=float(dec_pointing), mjd_transit=float(t_tr),
                        mjd_start=t0, mjd_stop=t1, track=track, gain=[float(x) for x in tg],
                        coarse_d=cd, fine_global=fg, fine_dm=float(plan.fine_dm[fg]),
                        low_dm=low, snr_expected=float(snr), gain_peak=float(np.max(g[i0:i1 + 1])),
-                       min_sep_deg=sep)
+                       min_sep_deg=sep, kind=kind, segments=segments, snr_by_src=by_src,
+                       w_model_ms=float(w_model), snr_expected_w50=float(snr_w50))
 
 
 def upcoming(psrs: Iterable[Pulsar], dec_pointing: float, now_mjd: float, *,
@@ -221,8 +353,10 @@ def upcoming(psrs: Iterable[Pulsar], dec_pointing: float, now_mjd: float, *,
 
 
 def job_spec(tp: TransitPlan, job_id: str, *, created_unix: Optional[float] = None) -> dict:
-    """The etcd ``/cmd/psrtrack/<job_id>`` JSON (CONTRACT.md "Job spec")."""
-    return {
+    """The etcd ``/cmd/psrtrack/<job_id>`` JSON (CONTRACT.md "Job spec"). A box job is
+    schema 1, byte-compatible with every tap; a ring / mixed job is schema 2 with
+    ``kind`` and ``segments`` (taps before x2/fu-psr skip it as a bad job)."""
+    spec = {
         "schema": 1,
         "job_id": job_id,
         "psr": tp.psr.jname,
@@ -240,6 +374,11 @@ def job_spec(tp: TransitPlan, job_id: str, *, created_unix: Optional[float] = No
         "mjd_transit": float(tp.mjd_transit),
         "dec_pointing": float(tp.dec_pointing),
     }
+    if tp.kind != "box":
+        spec["schema"] = 2
+        spec["kind"] = str(tp.kind)
+        spec["segments"] = [[float(a), float(b), str(c)] for a, b, c in tp.segments]
+    return spec
 
 
 def validate_job_spec(spec: Mapping[str, Any]) -> None:
@@ -257,8 +396,18 @@ def validate_job_spec(spec: Mapping[str, Any]) -> None:
             raise ValueError(f"{k} not an int")
         if ty in (str, list) and not isinstance(v, ty):
             raise ValueError(f"{k} not a {ty.__name__}")
-    if spec["schema"] != 1:
-        raise ValueError("schema != 1")
+    if spec["schema"] not in (1, 2):
+        raise ValueError("schema not 1 or 2")
+    if spec["schema"] == 2 or "segments" in spec or "kind" in spec:
+        # exactly what the tap will parse (dsart.x2.psr.jobs; numpy only)
+        from .jobs import TrackJob
+        job = TrackJob.from_dict(dict(spec))
+        if job.seg_mjd is not None:
+            if job.seg_mjd[0, 0] > spec["mjd_start"] + 1e-9 \
+                    or job.seg_mjd[-1, 1] < spec["mjd_stop"] - 1e-9:
+                raise ValueError("segments do not cover the window")
+            if np.any(job.seg_mjd[1:, 0] > job.seg_mjd[:-1, 1] + 1e-9):
+                raise ValueError("gap between segments")
     if not spec["mjd_stop"] > spec["mjd_start"]:
         raise ValueError("mjd_stop <= mjd_start")
     tr = np.asarray(spec["track"], dtype=np.float64)

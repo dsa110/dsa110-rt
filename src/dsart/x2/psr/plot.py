@@ -54,6 +54,16 @@ RAMP = ["#ffffff", "#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e",
 MJD_EPOCH = datetime(1858, 11, 17, tzinfo=timezone.utc)
 DASH = "–"           # en dash for missing values
 
+# Tap source of each sub-integration (fold.npz ``sub_source``; x2/fu-psr): told apart by
+# lightness AND pattern AND a text label, so the strip reads in greyscale.
+SRC_STYLE = {
+    "box": dict(face="#f4f4f4", edge="#9c9c9c", hatch="", label="box"),
+    "ring": dict(face="#6e6e6e", edge="#2b2b2b", hatch="xxx", label="ring (fan)"),
+    "mixed": dict(face="#c2c2c2", edge="#4d4d4d", hatch="...", label="box+ring"),
+    "gap": dict(face=ZAP_FACE, edge=ZAP_HATCH, hatch="////", label="no data"),
+}
+KIND_LABEL = {"ring": "ring beam", "mixed": "box + ring"}
+
 
 def _cmap():
     from matplotlib.colors import LinearSegmentedColormap
@@ -247,8 +257,95 @@ def _panel_profile(ax, prof: np.ndarray) -> None:
     ax.margins(y=0.08)
 
 
+def _src_labels(sub_source: Any, nsub: int) -> Optional[np.ndarray]:
+    """``sub_source`` as a str array of length ``nsub`` (unknown labels -> "box"), or
+    None when absent / mismatched (pre-x2/fu-psr folds)."""
+    if sub_source is None:
+        return None
+    try:
+        a = np.asarray(sub_source).astype(str).ravel()
+    except (TypeError, ValueError):
+        return None
+    if a.size != nsub:
+        return None
+    return np.array([s if s in SRC_STYLE else "box" for s in a], dtype=object)
+
+
+def _src_boundaries(seg_t: Any, seg_src: Any) -> list:
+    """``[(t_s, src_before, src_after), ...]``: times (s from the file start) where the
+    tap source changes between box and ring (gaps between them are skipped)."""
+    try:
+        t = np.asarray(seg_t, np.float64).reshape(-1, 2)
+        s = [str(x) for x in np.asarray(seg_src).astype(str).ravel()]
+    except (TypeError, ValueError):
+        return []
+    if len(s) != t.shape[0]:
+        return []
+    out, last = [], None
+    for (a, _b), src in zip(t, s):
+        if src not in ("box", "ring"):
+            continue
+        if last is not None and src != last:
+            out.append((float(a), last, src))
+        last = src
+    return out
+
+
+def _source_strip(ax, ye: np.ndarray, labels: np.ndarray, bounds_y: list) -> None:
+    """Thin strip right of the phase-time panel: one cell per sub-integration styled by
+    its tap source (:data:`SRC_STYLE`), runs labelled in text; dashed lines across the
+    panel at each box / ring change, each side labelled; a legend above the panel."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    st = ax.inset_axes([1.012, 0.0, 0.05, 1.0])
+    st.set_xlim(0.0, 1.0)
+    st.set_ylim(ax.get_ylim())
+    st.set_xticks([])
+    st.set_yticks([])
+    for sp in st.spines.values():
+        sp.set_color(SPINE)
+        sp.set_linewidth(0.6)
+    span = abs(float(ye[-1] - ye[0])) or 1.0
+    n = labels.size
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and labels[j + 1] == labels[i]:
+            j += 1
+        sty = SRC_STYLE[labels[i]]
+        st.axhspan(ye[i], ye[j + 1], facecolor=sty["face"], edgecolor=sty["edge"],
+                   hatch=sty["hatch"], lw=0.0)
+        if abs(ye[j + 1] - ye[i]) >= 0.07 * span:
+            st.text(0.5, 0.5 * (ye[i] + ye[j + 1]), labels[i], rotation=90, ha="center",
+                    va="center", fontsize=7, color=INK, gid="src-strip-label",
+                    bbox=dict(facecolor="white", edgecolor="none", pad=0.8, alpha=0.9))
+        i = j + 1
+    for y, before, after in bounds_y:
+        for a in (ax, st):
+            a.axhline(y, color=INK, lw=0.9, ls=(0, (5, 2)), zorder=4, gid="src-boundary")
+        kw = dict(transform=ax.get_yaxis_transform(), ha="right", fontsize=7, color=INK,
+                  zorder=5, bbox=dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.85))
+        # later times are UP (ylim ascending): the new source above the line
+        ax.text(0.985, y, f"{after} ↑", va="bottom", gid="src-boundary-label", **kw)
+        ax.text(0.985, y, f"{before} ↓", va="top", gid="src-boundary-label", **kw)
+    present = [s for s in ("box", "ring", "mixed", "gap") if s in set(labels.tolist())]
+    handles = [Patch(facecolor=SRC_STYLE[s]["face"], edgecolor=SRC_STYLE[s]["edge"],
+                     hatch=SRC_STYLE[s]["hatch"], lw=0.6, label=SRC_STYLE[s]["label"])
+               for s in present]
+    if bounds_y:
+        handles.append(Line2D([], [], color=INK, lw=0.9, ls=(0, (5, 2)),
+                              label="switch"))
+    leg = ax.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.065, 1.0),
+                    ncol=len(handles), fontsize=7, frameon=False, handlelength=1.6,
+                    handleheight=1.0, columnspacing=0.9, borderaxespad=0.15)
+    leg.set_gid("src-legend")
+
+
 def _panel_phase_time(ax, pt: np.ndarray, sub_mjd: np.ndarray,
-                      mjd_transit: float, tobs_s: float, cmap) -> None:
+                      mjd_transit: float, tobs_s: float, cmap, *,
+                      sub_source: Any = None, seg_t: Any = None, seg_src: Any = None,
+                      tstart_mjd: float = math.nan, kind: Optional[str] = None) -> None:
     _style(ax, "phase – time")
     _hatch_bg(ax)
     ax.set_xlim(0.0, 2.0)
@@ -257,6 +354,7 @@ def _panel_phase_time(ax, pt: np.ndarray, sub_mjd: np.ndarray,
         _note(ax, "no sub-integrations")
         return
     nsub, nbin = pt.shape
+    labels = _src_labels(sub_source, nsub)
     t0 = mjd_transit
     ylabel = "minutes from transit"
     if math.isnan(t0):
@@ -266,11 +364,21 @@ def _panel_phase_time(ax, pt: np.ndarray, sub_mjd: np.ndarray,
         y = (sub_mjd - t0) * 1440.0
         order = np.argsort(y)
         y, pt = y[order], pt[order]
+        if labels is not None:
+            labels = labels[order]
         sub_w = (tobs_s / 60.0 / nsub) if tobs_s > 0 else 1.0
         ye = _edges(y, sub_w)
+        t_file0 = tstart_mjd if not math.isnan(tstart_mjd) else float(sub_mjd.min()) - 0.5 * (
+            sub_w / 1440.0)
+
+        def y_of(t_s: float) -> float:
+            return (t_file0 + t_s / 86400.0 - t0) * 1440.0
     else:
         ye = np.arange(nsub + 1, dtype=np.float64)
         ylabel = "sub-integration"
+
+        def y_of(t_s: float) -> float:
+            return t_s / (tobs_s / nsub) if tobs_s > 0 else math.nan
     xe = np.arange(2 * nbin + 1, dtype=np.float64) / nbin
     z = np.ma.masked_invalid(_two_turns(pt))
     if z.mask.all():
@@ -285,6 +393,17 @@ def _panel_phase_time(ax, pt: np.ndarray, sub_mjd: np.ndarray,
     _hatch_rows(ax, ye, ~np.isfinite(pt).any(axis=1))
     ax.set_ylim(ye[0], ye[-1])
     ax.set_ylabel(ylabel)
+    has_ring = labels is not None and bool(np.isin(labels, ("ring", "mixed")).any())
+    if has_ring:
+        bounds = [(y_of(t), b, a) for t, b, a in _src_boundaries(seg_t, seg_src)]
+        lo_y, hi_y = sorted((float(ye[0]), float(ye[-1])))
+        bounds = [b for b in bounds if math.isfinite(b[0]) and lo_y < b[0] < hi_y]
+        _source_strip(ax, ye, labels, bounds)
+    else:
+        # a box job: as before x2/fu-psr plus an unobtrusive tag naming the beam
+        tag = "box beam" if kind in (None, "", "box") else KIND_LABEL.get(str(kind), str(kind))
+        ax.text(1.0, 1.01, tag, transform=ax.transAxes, ha="right", va="bottom",
+                fontsize=7, color=INK3, gid="src-tag")
 
 
 def _panel_phase_freq(ax, pf: np.ndarray, freqs: np.ndarray, cmap) -> int:
@@ -423,16 +542,27 @@ def _header(ax, meta: Mapping, nzap: int, shapes: Mapping[str, int]) -> None:
     nchan = meta.get("nchan", shapes.get("nchan"))
     flags = [n for k, n in (("binary", "binary"), ("low_dm", "low DM"))
              if _flag(meta.get(k))]
+    kind = str(meta.get("kind") or "box")
+    if kind in KIND_LABEL:
+        flags.insert(0, KIND_LABEL[kind])
 
     def ms(v, spec):
         return _fmt(v * 1e3 if not math.isnan(v) else v, spec, " ms")
 
+    w_eff = _num(meta.get("w_eff_ms"))
+    w_key, w_row = "W50", _fmt(meta.get("w50_ms"), ".2f", " ms")
+    if not math.isnan(w_eff):
+        # catalogue W50 / the effective width the expected S/N used (measured | model)
+        src = {"measured": "meas"}.get(str(meta.get("width_source") or ""),
+                                       str(meta.get("width_source") or ""))
+        w_key = "W50 / W_eff"
+        w_row = f"{_fmt(meta.get('w50_ms'), '.2f')} / {w_eff:.1f} ms" + (f" ({src})" if src else "")
     col_a = [
         ("transit (UTC)", utc.strftime("%Y-%m-%d %H:%M:%S") if utc else DASH),
         ("transit MJD", _fmt(meta.get("mjd_transit"), ".5f")),
         ("pointing dec", _fmt(meta.get("dec_pointing"), "+.2f", "°")),
         ("S1400", _fmt(meta.get("s1400_mjy"), ".2f", " mJy")),
-        ("W50", _fmt(meta.get("w50_ms"), ".2f", " ms")),
+        (w_key, w_row),
         ("flags", ", ".join(flags) if flags else "none"),
     ]
     col_b = [
@@ -472,6 +602,23 @@ def _header(ax, meta: Mapping, nzap: int, shapes: Mapping[str, int]) -> None:
             va="top", fontsize=8.5, color=INK2)
     ax.text(xh + 0.085, y0 - 0.615, _fmt(eff, ".2f"), transform=ax.transAxes,
             ha="left", va="top", fontsize=8.5, color=INK)
+    # ring / mixed jobs: measured (expected) S/N per tap source; time per source in col A
+    srcs = meta.get("sources") if isinstance(meta.get("sources"), Mapping) else {}
+    if kind in KIND_LABEL and srcs:
+        names = [n_ for n_ in ("box", "ring") if isinstance(srcs.get(n_), Mapping)]
+        for i, name in enumerate(names):
+            s_ = srcs[name]
+            ax.text(xh, y0 - 0.75 - 0.135 * i, f"{name} S/N", transform=ax.transAxes,
+                    ha="left", va="top", fontsize=8.5, color=INK2, gid="src-snr-label")
+            ax.text(xh + 0.085, y0 - 0.75 - 0.135 * i,
+                    f"{_fmt(s_.get('snr'), '.1f')} (exp {_fmt(s_.get('snr_expected'), '.1f')})",
+                    transform=ax.transAxes, ha="left", va="top", fontsize=8.5, color=INK)
+        mins = [_num(srcs[n_].get("duration_s")) / 60.0 for n_ in names]
+        y = y0 - 6 * dy
+        ax.text(0.0, y, "t " + " / ".join(names), transform=ax.transAxes, ha="left", va="top",
+                fontsize=8.5, color=INK2, gid="src-time-label")
+        ax.text(0.17, y, " / ".join(_fmt(m_, ".1f") for m_ in mins) + " min",
+                transform=ax.transAxes, ha="left", va="top", fontsize=8.5, color=INK)
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +629,27 @@ def _header(ax, meta: Mapping, nzap: int, shapes: Mapping[str, int]) -> None:
 def render_fold(arrays: Mapping[str, Any], meta: Mapping[str, Any],
                 out_png: str, *, dpi: int = 100) -> str:
     """Render one fold to ``out_png`` (written atomically). Returns the path."""
+    fig = figure_fold(arrays, meta, dpi=dpi)
+    out_png = os.fspath(out_png)
+    d = os.path.dirname(os.path.abspath(out_png))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".plot-", suffix=".png", dir=d)
+    os.close(fd)
+    try:
+        fig.savefig(tmp, format="png", dpi=dpi, facecolor="white")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out_png)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return out_png
+
+
+def figure_fold(arrays: Mapping[str, Any], meta: Mapping[str, Any], *, dpi: int = 100):
+    """The fold page as a matplotlib ``Figure`` (Agg canvas attached; nothing written)."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
@@ -515,7 +683,9 @@ def render_fold(arrays: Mapping[str, Any], meta: Mapping[str, Any],
     _panel_profile(ax_prof, prof)
     ax_prof.tick_params(labelbottom=False)
     _panel_phase_time(ax_pt, pt, sub_mjd, mjd_t, _num(meta.get("tobs_s")),
-                      cmap)
+                      cmap, sub_source=arrays.get("sub_source"), seg_t=arrays.get("seg_t"),
+                      seg_src=arrays.get("seg_src"), tstart_mjd=_num(meta.get("tstart_mjd")),
+                      kind=meta.get("kind"))
     nzap = _panel_phase_freq(ax_pf, pf, freqs, cmap)
     _panel_dm(ax_dm, dm, dm_snr, _num(meta.get("best_dm")),
               _num(meta.get("dm_cat")))
@@ -533,23 +703,7 @@ def render_fold(arrays: Mapping[str, Any], meta: Mapping[str, Any],
              "dsart.x2.psr.plot · 2x search pulsar beam · rendered "
              + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
              ha="right", va="bottom", fontsize=7, color=INK3)
-
-    out_png = os.fspath(out_png)
-    d = os.path.dirname(os.path.abspath(out_png))
-    os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".plot-", suffix=".png", dir=d)
-    os.close(fd)
-    try:
-        fig.savefig(tmp, format="png", dpi=dpi, facecolor="white")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, out_png)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    return out_png
+    return fig
 
 
 def render(npz_path: str, out_png: str, *, dpi: int = 100) -> str:

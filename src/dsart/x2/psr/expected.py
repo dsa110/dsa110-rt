@@ -14,7 +14,22 @@
   (:func:`gridding_taper`, kept as the fallback) said 0.656 / 0.656 / 0.431;
 * ``v(t)``: valid fraction of the band at t (1 when scheduling; from the data after
   the fold, so efficiency measures the delivered sensitivity of the valid data);
-* ``W``: catalogue W50 (or 5 % of P if missing); ``B`` = 187.5 MHz; ``n_pol`` = 2;
+* ``W``: the EFFECTIVE pulse width (x2/fu-psr, RESULTS 9.11; :func:`width_model_ms`,
+  :func:`effective_width_ms`): the width the fold's boxcar actually integrates. Before
+  the fold (scheduling, faint folds) the catalogue W50 broadened in quadrature by the
+  fold's phase bin ``P / nbin``, the tap sample and the stage-1 residual smearing; after
+  a fold with S/N >= :data:`WIDTH_SNR_MIN` the MEASURED on-pulse width (boxcar width x
+  ``P / nbin``). Catalogue W50 alone (kept as ``snr_expected_w50``) under-counts the
+  energy of multi-component / scattered profiles: B1133+16's double profile folded
+  at 0.13 of a W50-based expectation and 0.28 of the measured-width one;
+  ``B`` = 187.5 MHz; ``n_pol`` = 2;
+* RING (fan-beam) jobs: ``s(t)`` is the ring tap's own response
+  (:func:`ring_taper`, ``configs/x2/gridkern_response/baselines__ring.npz``,
+  ``tools/x2/gen_ring_response.py``): the optimally weighted EW + NS fan-beam pair at
+  the pulsar's exact position relative to the same perfect full-array image, 0.711 at
+  any position on the arms' common grid (sqrt of the arms' share of the baselines),
+  0.68-0.71 within R10; no beam scalloping (the tap sits AT the pulsar). Box and ring
+  expectations are therefore on one scale;
 * ``SEFD_array`` (Jy): an ESTIMATE, default 110 Jy (per-antenna SEFD ~10 kJy over
   ~90 antennas, coherent beam). The measured efficiency = snr / snr_exp folds every
   unmodelled loss in (beam-forming at a 45" pixel, RFI, quantisation, 8-bit search
@@ -192,6 +207,111 @@ def response_taper(l_rad, m_rad, *, owner_kernel: Optional[str] = None,
     if rm is None:
         return gridding_taper(l_rad, m_rad, n_grid=n_grid, cell_rad=cell_rad), "sinc"
     return rm.at(l_rad, m_rad, cell_rad=cell_rad), ("" if rm.exact else "~") + rm.key
+
+
+# ------------------------------------------------------------------ ring (fan-beam) response
+#: the ring tap's response map label (``<fmt>__ring.npz``, tools/x2/gen_ring_response.py)
+RING_KERNEL = "ring"
+#: used when no ring map is installed: the arms' share sqrt((a2 + b2) / n_total) at
+#: dec ~16 (0.7104) less the ~1 % mean fall-off within R10
+RING_RESPONSE_FALLBACK = 0.70
+
+
+def ring_response_map(directory=None) -> Optional[ResponseMap]:
+    """The ring tap's response map (``owner_kernel`` "ring"), or None."""
+    for (_f, lab), m in load_response_maps(directory).items():
+        if lab == RING_KERNEL or str(m.meta.get("kind", "")) == RING_KERNEL:
+            return m
+    return None
+
+
+def ring_taper(l_rad, m_rad, *, cell_rad: float = CELL_RAD,
+               directory=None) -> Tuple[np.ndarray, str]:
+    """``(s_ring(l, m), key)``: the ring tap's response at IMAGE offsets (l, m) relative to
+    the perfect full-array image (box maps' scale); ``"ring~const"`` with
+    :data:`RING_RESPONSE_FALLBACK` when no map is installed."""
+    rm = ring_response_map(directory)
+    if rm is None:
+        shp = np.broadcast(np.asarray(l_rad), np.asarray(m_rad)).shape
+        return np.full(shp, RING_RESPONSE_FALLBACK), "ring~const"
+    return rm.at(l_rad, m_rad, cell_rad=cell_rad), rm.key
+
+
+def segment_response(l_rad, m_rad, src, *, owner_kernel: Optional[str] = None,
+                     opoint: Optional[str] = None, cell_rad: float = CELL_RAD,
+                     n_grid: int = N_GRID, directory=None) -> Tuple[np.ndarray, Dict[str, str]]:
+    """Per-point response for a box / ring / mixed track: the box map where ``src`` is
+    "box", the ring map where it is "ring" (``src``: a string, or one per point).
+    Returns ``(s, {"box": key, "ring": key})`` (only the sources present)."""
+    l = np.asarray(l_rad, np.float64)
+    m = np.asarray(m_rad, np.float64)
+    srcs = np.broadcast_to(np.asarray(src, dtype=object), l.shape)
+    out = np.zeros(np.broadcast(l, m).shape)
+    keys: Dict[str, str] = {}
+    is_ring = np.asarray(srcs == RING_KERNEL, bool)
+    if (~is_ring).any():
+        s, keys["box"] = response_taper(l, m, owner_kernel=owner_kernel, opoint=opoint,
+                                        cell_rad=cell_rad, n_grid=n_grid, directory=directory)
+        out = np.where(~is_ring, s, out)
+    if is_ring.any():
+        s, keys["ring"] = ring_taper(l, m, cell_rad=cell_rad, directory=directory)
+        out = np.where(is_ring, s, out)
+    return out, keys
+
+
+# ------------------------------------------------------------------ effective width (9.11)
+NATIVE_S = 32.768e-6
+K_DM_MS = 4.148808e6                 # ms MHz^2 / (pc cm^-3)
+#: the tap's channel = one corner-turn stream: 187.5 MHz / 64
+STREAM_BW_MHZ = 187.5 / 64.0
+#: fold S/N above which the measured on-pulse width replaces the model
+WIDTH_SNR_MIN = 15.0
+
+
+def width_model_ms(w50_ms, p0_s: float, *, tsamp_s: float, nbin: Optional[int] = None,
+                   dm: Optional[float] = None, dm_coarse: Optional[float] = None,
+                   stream_bw_mhz: float = STREAM_BW_MHZ,
+                   freq_mhz: float = FREQ_HZ / 1e6) -> float:
+    """Effective width (ms) the fold sees for a catalogue W50, in quadrature::
+
+        W^2 = W50^2 + (P / nbin)^2 + tsamp^2 + t_stage1^2
+
+    ``P / nbin``: the fold's phase bin (``fold.nbin_for``: >= 2 tap samples); ``tsamp``:
+    the tap's stream sample (tier t_native x 32.768 us); ``t_stage1``: stage 1 aligns the
+    native channels WITHIN each stream at the coarse DM, so a pulsar at ``dm`` keeps
+    ``K |dm - dm_coarse| (f_lo^-2 - f_hi^-2)`` across one stream (the fold's own stage 2
+    across streams is exact). A missing / unphysical W50 is 5 % of P (as
+    :func:`duty_factor`)."""
+    p_ms = 1e3 * float(p0_s)
+    w = float(w50_ms) if (w50_ms is not None and math.isfinite(float(w50_ms))
+                          and float(w50_ms) > 0) else 0.05 * p_ms
+    terms = [w, 1e3 * float(tsamp_s)]
+    if nbin:
+        terms.append(p_ms / float(nbin))
+    if dm is not None and dm_coarse is not None and stream_bw_mhz > 0:
+        f_lo = float(freq_mhz) - 0.5 * float(stream_bw_mhz)
+        f_hi = float(freq_mhz) + 0.5 * float(stream_bw_mhz)
+        terms.append(K_DM_MS * abs(float(dm) - float(dm_coarse)) * (f_lo ** -2 - f_hi ** -2))
+    return float(math.sqrt(sum(t * t for t in terms)))
+
+
+def effective_width_ms(w_model_ms: float, w_meas_ms: Optional[float] = None,
+                       snr: Optional[float] = None, *,
+                       snr_min: float = WIDTH_SNR_MIN) -> Tuple[float, str]:
+    """``(W_eff ms, "measured" | "model")``: the fold's measured on-pulse width when the
+    fold is bright enough to measure it (S/N >= ``snr_min``), else the model. The
+    measured width is the boxcar the S/N was measured with, so the radiometer
+    expectation (a top-hat of width W carrying the pulse energy) then differs from the
+    measurement only by the energy fraction inside that boxcar: 0.84 for a Gaussian
+    (optimal boxcar 1.2 W50), similar for other shapes. With W = W50 the same Gaussian
+    gives 0.77, and a double profile like B1133+16's (W50 = one component) ~0.4: the
+    efficiency then measured profile shape, not sensitivity."""
+    try:
+        ok = (w_meas_ms is not None and snr is not None and math.isfinite(float(w_meas_ms))
+              and float(w_meas_ms) > 0 and float(snr) >= float(snr_min))
+    except (TypeError, ValueError):
+        ok = False
+    return (float(w_meas_ms), "measured") if ok else (float(w_model_ms), "model")
 
 
 def taper_factor(gain, taper, dt_s) -> float:
