@@ -355,19 +355,25 @@ Settings:
 - n13: KB 1.75², annulus off, Python defaults (the control);
 - everywhere: the flag-byte LUT `_classify_tags` (a659c4a).
 
-Interim medians, 12:54–13:18 (120 mon samples, 49 phase samples):
+Medians over 12:54–14:20 (86 min; 429 mon samples, 172 phase samples):
 
-| node | wall p50 | p99 (64-cyc), h0 / h1 | host p99, h0 / h1 | c_host p50 / p99 | windows > 181 ms, h0 / h1 | C1 rows/min, h0 / h1 |
+| node | wall p50 | p99 (64-cyc), h0 / h1 | host p99, h0 / h1 | c_host p50 / p99 | windows ≤ 181 ms, h0 / h1 | C1 rows/min, h0 / h1 |
 |---|---|---|---|---|---|---|
-| n01 | 134 | **151 / 194** | 34 / 80 | 8.4 / 32.7 | **7 %** / 68 % | 29 / 18 |
-| n02 | 143 | 179 / 175 | 48 / 42 | 4.5 / 15.1 | 45 % / 43 % | 13 / 12 |
-| n09 | 139 | 160 / 197 | 36 / 72 | 6.4 / 21.1 | 26 % / 65 % | 11 / 10 |
-| n13 | 135 | 164 / 161 | 51 / 49 | 13.0 / 31.3 | 26 % / 22 % | 10 / 9 |
+| n01 | 133 | **150 / 192** | 33 / 77 | 7.8 / 31.7 | **96 %** / 32 % | 10.8 / 7.0 |
+| n02 | 143 | 175 / 170 | 44 / 37 | 4.5 / 13.5 | 60 % / 68 % | 5.4 / 4.9 |
+| n09 | 139 | 156 / 190 | 32 / 65 | 6.0 / 20.6 | 86 % / 41 % | 4.2 / 4.0 |
+| n13 | 135 | 158 / 157 | 44 / 45 | 12.7 / 29.8 | 87 % / 90 % | 4.0 / 3.4 |
 
-The fleet's 64-cycle p99 had median 170, 90th percentile 230 and max 364. Lag was ≤ 1.7 s and
-there were 0 seeks.
+Over the round, the fleet's 64-cycle p99 had median 165, 90th percentile 213 and max 364; 70 %
+of all 13-s windows passed. Lag peaked at 1.7 s and there were 0 seeks.
 
-**Read this round with care: the RFI load fell.** C1 rows per minute against round 2:
+**n01 h1 and n09 h1 run ~35 ms slower than their h0** at equal or lower candidate load. On
+n02 and n13 the halves match. That is structural: DM ownership, or the GPU-1 / NUMA placement.
+It is not load, and not GC (no collections in steady state on any half).
+
+**Read this round with care: the RFI load fell.** C1 rows per minute in the round's first 26
+minutes, against round 2 (and the load kept falling: the table's whole-round rates are lower
+still):
 - n01 h0 52 → 29;
 - n02 ~22 → 12.5;
 - n09 ~15 → 10.5;
@@ -377,11 +383,16 @@ n02 changed only by the fleet-wide LUT, and its p99 still fell 44 ms, so most of
 round-3 gain on the loaded halves is load drift. The control n13, already lightly loaded, did
 not move (p99 162 → 164). The GIL knobs cannot be separated from that drift. What the round
 does show:
-- **at today's afternoon load, with the knobs, every half's median 64-cycle p99 is within
-  ~15 ms of the 181 gate;**
+- **at this afternoon's load, with the knobs, every half's median 64-cycle p99 is within
+  ~11 ms of the 181 gate;**
 - p50 is 133–143 everywhere;
-- n01 h0, the heaviest half, owning coarse DM 0, now passes in 93 % of windows, on KB 1.5²
-  without the annulus.
+- n01 h0, the heaviest half, owning coarse DM 0, passes in 96 % of windows, on KB 1.5²
+  without the annulus;
+- **KB 1.5² vs 1.75² at identical settings** (annulus + knobs: n09 vs n02, similar loads):
+  - p50 139 vs 143 (+4 ms for 1.75, as on the bench);
+  - GPU duty 0.606 vs 0.648 (+0.04);
+  - p99 per half 156 / 190 vs 175 / 170, which averages to 173 vs 172.5: no difference in the
+    tail.
 
 ### 6.6 The structural fix: the ring copy in one C call (2972a69)
 
