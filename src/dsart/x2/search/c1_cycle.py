@@ -71,6 +71,10 @@ class C1CyclePool:
         self.counters = dict(dropped_color=0, dropped_dmfloor=0, dropped_width=0,
                              width_escaped=0, escape_throttled=0, dropped_meter=0, cycles=0,
                              annulus_in=0, dropped_annulus_cap=0)
+        # (dm, width_ext, tier) -> (applied de-rate, passes the DM floor): both are pure
+        # functions of the key and cfg, evaluated per candidate before (RESULTS §9 item 13)
+        self._per_key: Dict[tuple, tuple] = {}
+        self._per_key_cfg: Optional[C1CycleConfig] = None
 
     def _tier_us(self, c: Candidate2x) -> float:
         return TIER_PERIOD_US.get(c.tier, self.cfg.ext_period_us)
@@ -78,15 +82,39 @@ class C1CyclePool:
     def _width_tier(self, c: Candidate2x) -> int:
         return max(1, int(round(c.width_ext * self.cfg.ext_period_us / self._tier_us(c))))
 
+    def _key_terms(self, c: Candidate2x) -> tuple:
+        """``(applied, floor_ok)`` of ``c``: the noise-colour de-rate divisor ``applied``
+        (``None`` when the de-rate is off) and whether ``c`` passes the DM-smearing floor
+        (``True`` when it is off) -- exactly the expressions of steps 1 and 2, memoised on
+        ``(dm, width_ext, tier)`` (a half sees a few hundred distinct keys)."""
+        cfg = self.cfg
+        if self._per_key_cfg is not cfg or len(self._per_key) > 65536:
+            self._per_key = {}
+            self._per_key_cfg = cfg
+        key = (c.dm, c.width_ext, c.tier)
+        got = self._per_key.get(key)
+        if got is None:
+            from ...services.search_compute import boxcar_noise_color_factor, dm_smear_samples
+
+            applied = None
+            if cfg.noise_color_strength is not None and cfg.noise_color_strength > 0:
+                f = boxcar_noise_color_factor(float(c.dm), self._width_tier(c),
+                                              chan_sum_factor=cfg.chan_sum_factor,
+                                              t_search_us=self._tier_us(c))
+                applied = 1.0 + float(cfg.noise_color_strength) * (f - 1.0)
+            ok = True
+            if cfg.dm_width_floor_frac is not None and cfg.dm_width_floor_frac > 0:
+                ok = (float(self._width_tier(c)) >= cfg.dm_width_floor_frac
+                      * dm_smear_samples(float(c.dm), chan_sum_factor=cfg.chan_sum_factor,
+                                         t_search_us=self._tier_us(c)))
+            got = self._per_key[key] = (applied, ok)
+        return got
+
     def filter(self, cands: List[Candidate2x], *, now_s: float, search_node_id: int = 0,
                gpu_half: int = 0,
                cal_probe_predicate: Optional[Callable] = None) -> Tuple[List[Candidate2x], list]:
         """One cycle's pooled candidates -> ``(kept Candidate2x, legacy rows)``."""
-        from ...services.search_compute import (
-            boxcar_noise_color_factor,
-            dm_smear_samples,
-            meter_candidates,
-        )
+        from ...services.search_compute import meter_candidates
 
         cfg = self.cfg
         cnt = self.counters
@@ -96,10 +124,7 @@ class C1CyclePool:
             floor = cfg.noise_color_snr_floor
             kept = []
             for c in cands:
-                f = boxcar_noise_color_factor(float(c.dm), self._width_tier(c),
-                                              chan_sum_factor=cfg.chan_sum_factor,
-                                              t_search_us=self._tier_us(c))
-                applied = 1.0 + float(cfg.noise_color_strength) * (f - 1.0)
+                applied = self._key_terms(c)[0]
                 if applied <= 1.0:
                     kept.append(c)
                     continue
@@ -111,9 +136,7 @@ class C1CyclePool:
             cands = kept
         # 2. DM-smearing floor (impulsive RFI at high trial DM)
         if cfg.dm_width_floor_frac is not None and cfg.dm_width_floor_frac > 0 and cands:
-            kept = [c for c in cands if float(self._width_tier(c)) >= cfg.dm_width_floor_frac
-                    * dm_smear_samples(float(c.dm), chan_sum_factor=cfg.chan_sum_factor,
-                                       t_search_us=self._tier_us(c))]
+            kept = [c for c in cands if self._key_terms(c)[1]]
             cnt["dropped_dmfloor"] += len(cands) - len(kept)
             cands = kept
         # 2b. annulus cap (gridkern R6): brightest max_annulus_per_cycle fan-beam
