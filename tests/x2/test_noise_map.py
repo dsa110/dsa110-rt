@@ -7,7 +7,7 @@
 * Monte Carlo of noise images (white complex noise per value with the decoded
   per-component sigma, K1 reference with the KB CSR, irfft2, the engine's pixel
   multiply): unit variance at every pixel to <= 1 % (block means), and the
-  un-flattened variance follows V(x) where it varies by up to x2.4;
+  un-flattened variance follows V(x) where it varies by x2.5-6.9 over the box;
 * the engine (CPU, production KB inputs) carries mask x image_scale x flat, the scalar
   ``image_scale`` = 1/sqrt(<V>) and ``noise_flat``; GPU engine == CPU engine with the
   per-pixel (fp32 ``pix``) table on the fused FFT.
@@ -126,7 +126,7 @@ def test_noise_map_vs_monte_carlo(kernel):
     if kernel.is_nearest:
         assert isinstance(sc, float)
         return
-    # the un-flattened variance follows V(x) (which varies by up to x2.4 over the box)
+    # the un-flattened variance follows V(x) (x3.8 / x6.9 over the box for KB 1.5 / 1.75)
     V = noise_variance_map(inp.csr, inp.value_sigma)
     raw = var / (np.abs(mult) ** 2 + (~act)) * act      # undo the multiply (active pixels)
     ratio = np.where(act, raw / V, 1.0)
