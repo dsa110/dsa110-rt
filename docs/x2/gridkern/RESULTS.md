@@ -493,7 +493,41 @@ fix is the same as for the cycle p99 (§6.3): less pread-path host time on the h
 option is moving the tap's per-row host bookkeeping onto the GPU path; `tap_gpu_ms` was ~1–15
 ms.
 
-### 7.2 B1133+16: PENDING (recording 14:26:37–14:39:07 on n01 h0, KB 1.5², round 3)
+### 7.2 B1133+16 (J1136+1551_20261205T142637): folded, S/N 117.3
+
+| | |
+|---|---|
+| psrfold state | **folded** (collected 14:40:50) |
+| fold S/N / expected | **117.3 / 909.5, efficiency 0.13** |
+| best DM | 5.84 (catalogue 4.84). S/N vs DM is flat, 112–117 over 0–15 pc/cc |
+| tap kernel | `kb1.5x1.5b2.35,2.35` (n01 h0, round 3) |
+| samples | 1,430,784 recorded, 1,411,613 valid (**98.66 %**) |
+| gaps | 18,432 gap rows = 48 paused cycles (1.3 %); `dropped_rows` 0 |
+| tap cost | `tap_ms_max` 100 ms; over-budget cycles 10 → 993 while recording |
+
+**A clean detection through the KB 1.5² tap.** The fold shows:
+- the two-component profile, resolved;
+- the pulsar present across the whole 12.5 min track (l from +0.026 to −0.026 rad at
+  m ≈ −0.0096);
+- no smearing from the low-DM path (flat S/N vs DM).
+
+The tap paused much less than for B0940+16 (1.3 % vs 4.1 % of rows), because n01 h0's p99 is
+now ~150 ms (§6.5).
+
+**The efficiency of 0.13 is not a kernel measurement.**
+- The expected-S/N model takes the catalogue W50 of 5.9 ms as the pulse width. The fold uses
+  256 bins of 4.6 ms, and its on-pulse window (both components) spans 6 bins, ~28 ms. That
+  alone is a factor of ~0.46.
+- B1133+16's flux was patchy over the transit. The phase–time panel concentrates the signal in
+  a few sub-integrations (around −1.3 and −3 min), as expected from its known strong intensity
+  variability and nulling.
+- The model's flux (20 mJy) and the old nearest-map response are the remaining unknowns.
+- KB vs nearest along this track is a ×1.0–1.1 effect, and 1.5 vs 1.75 is ≤ 1 % (§3).
+
+So neither transit can separate the two supports. What they establish is that the KB tap
+extraction, footprints, gap handling and fold chain work on-sky with both supports: 1.75²
+(B0940+16) and 1.5² (B1133+16). The support decision rests on the rate model (§2), the measured
+S/N chain (§3) and the live cost (§6).
 
 ## 8. What was built (x2/kbring → x2/main)
 
