@@ -6,7 +6,6 @@
 <div class="card">
     <div class="psr-head">
         <h2 style="margin:0;">Pulsar transits{% if psr %} — {{ psr }}{% endif %}</h2>
-        <span class="psr-small">catalogue pulsars folded from the 2x search's pulsar beam, newest first</span>
         {% if psr %}<a class="psr-small" href="/pulsars">all pulsars</a>
         <a class="psr-small" href="/pulsars/history/{{ psr|urlencode }}">history plot</a>{% endif %}
     </div>

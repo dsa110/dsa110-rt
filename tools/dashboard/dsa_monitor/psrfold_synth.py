@@ -5,6 +5,8 @@ Writes, under OUT (never the production psrfold root):
   OUT/psrfold.sqlite                       ``transits`` table (CONTRACT.md schema)
   OUT/<YYYYMMDD>/<job_id>/fold.npz         synthetic fold (dsart.x2.psr.plot)
   OUT/<YYYYMMDD>/<job_id>/plot.png         rendered diagnostic
+  OUT/<YYYYMMDD>/<job_id>/ppdot.png        P-Pdot optimisation figure
+  OUT/<YYYYMMDD>/<job_id>/psr.par          a minimal ephemeris
   OUT/<YYYYMMDD>/<job_id>/result.json      meta + state/plot/archive/fil
 
 A mix of states (folded detections over several days, one non-detection,
@@ -96,6 +98,10 @@ def make_tree(out: str, *, n_days: int = 4, render: bool = True,
             plot_path = os.path.join(jdir, "plot.png")
             if render:
                 P.render(npz, plot_path)
+                P.render_ppdot_file(npz, os.path.join(jdir, "ppdot.png"))
+            with open(os.path.join(jdir, "psr.par"), "w") as fh:
+                fh.write(f"PSRJ {s['psr']}\nF0 {1.0 / s['p0']:.12f}\nF1 0\n"
+                         f"PEPOCH 61000\nDM {s['dm']}\n")
             archive = os.path.join(jdir, "fold.ar")
             fil = os.path.join(jdir, "beam.fil")
             result_path = os.path.join(jdir, "result.json")

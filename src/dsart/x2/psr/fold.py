@@ -21,7 +21,9 @@ Pipeline (numpy only; scipy is not in the h23 service env):
    (exact, sub-sample dedispersion at the catalogue DM) into
    ``[nsub (~30 s), nchan, nbin]``, ``nbin = min(256, max(16, round(P / (2 tsamp))))``;
 6. DM trials (+-max(10, 0.1 DM)) by Fourier-rotating channel profiles, period trials
-   (+-1 turn of drift over the observation) by rotating sub-integrations;
+   (+-1 turn of drift over the observation) by rotating sub-integrations, and a
+   prepfold-style P-Pdot grid (those periods x +-1 turn of quadratic drift at the ends;
+   :func:`ppdot_search`, ``pd_trials`` / ``ppdot_snr`` in fold.npz);
 7. S/N = best circular boxcar on the profile; per-bin noise = sqrt(valid samples per bin)
    (samples are unit-variance after step 2), raised to the off-pulse scatter when that
    is larger and measured on >= 32 bins (:func:`noise_sigma`).
@@ -434,6 +436,32 @@ def fold_cube(data_cn: np.ndarray, valid_cn: np.ndarray, freqs: np.ndarray, tsam
     return cube, cnt
 
 
+def ppdot_search(sub_prof: np.ndarray, tobs: float, dfs: np.ndarray, sigma: float, *,
+                 n_pd: int = 41) -> Tuple[np.ndarray, np.ndarray]:
+    """prepfold-style P-Pdot grid: S/N of the profile after rotating each
+    sub-integration by the extra phase ``dphi(tau) = df tau + dfd tau^2 / 2``
+    (``tau`` from mid-observation) for every ``df`` in ``dfs`` (Hz) and ``dfd`` on a
+    grid spanning +-1 turn of quadratic drift at the ends (``|dfd| (T/2)^2 / 2 <= 1``).
+    The ``dfd = 0`` row is exactly the 1-D period search. Returns
+    ``(dfds [n_pd] Hz/s, snr [n_pd, len(dfs)])``."""
+    sub = np.asarray(sub_prof, np.float64)
+    nsub, nbin = sub.shape
+    dfs = np.asarray(dfs, np.float64)
+    n_pd = max(3, int(n_pd) | 1)                               # odd: dfd = 0 on the grid
+    tau = (np.arange(nsub) + 0.5) * (tobs / nsub) - 0.5 * tobs
+    dfds = np.linspace(-1.0, 1.0, n_pd) * 8.0 / tobs ** 2
+    X = np.fft.rfft(sub, axis=-1)                              # [nsub, nk]
+    k = np.arange(X.shape[-1], dtype=np.float64)
+    snr = np.zeros((n_pd, dfs.size))
+    for j, dfd in enumerate(dfds):
+        s = -(dfs[:, None] * tau[None, :] + 0.5 * dfd * tau[None, :] ** 2) * nbin   # [n_p, nsub]
+        profs = np.fft.irfft((X[None] * np.exp(2j * np.pi * s[..., None] * k / nbin)).sum(axis=1),
+                             n=nbin, axis=-1)                  # [n_p, nbin]
+        for i in range(dfs.size):
+            snr[j, i] = boxcar_snr(profs[i], sigma=sigma)[0]
+    return dfds, snr
+
+
 def dm_shift_bins(freqs: np.ndarray, d_dm: float, f_spin: float, nbin: int) -> np.ndarray:
     ftop = float(np.max(freqs))
     return f_spin * K_DM_S * d_dm * (1.0 / freqs ** 2 - 1.0 / ftop ** 2) * nbin
@@ -442,7 +470,8 @@ def dm_shift_bins(freqs: np.ndarray, d_dm: float, f_spin: float, nbin: int) -> n
 def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dict[str, Any]] = None,
               block_s: float = 10.0, sub_s: float = 30.0, zap_z: float = 5.0,
               clip_sigma: float = 8.0, zerodm_sigma: float = 7.0, n_dm: int = 81,
-              n_p: int = 101, extra_zap: Sequence[int] = (), phase_model: str = "pint",
+              n_p: int = 101, n_pd: int = 41, extra_zap: Sequence[int] = (),
+              phase_model: str = "pint",
               ra_deg: Optional[float] = None, dec_deg: Optional[float] = None,
               gain_track: Optional[np.ndarray] = None, snr_expected_fn=None,
               python: str = PULSAR_PYTHON, write_archive: bool = True,
@@ -550,6 +579,14 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
     p_trials = 1.0 / (f_mid + dfs)
     best_p = float(p_trials[int(np.argmax(p_snr))])
 
+    # ---- P-Pdot trials (2-D; the dfd = 0 row equals p_snr). Pdot is topocentric and
+    # apparent (the ephemeris' own fdot over the observation, binary motion included)
+    dfds, ppdot_snr = ppdot_search(sub_prof, tobs, dfs, sig, n_pd=n_pd)
+    fdot_eph = (model.freq(0.75 * tobs) - model.freq(0.25 * tobs)) / (0.5 * tobs)
+    pdot_eph = float(-fdot_eph / f_mid ** 2)
+    pd_trials = -(fdot_eph + dfds) / f_mid ** 2
+    jb, ib = np.unravel_index(int(np.argmax(ppdot_snr)), ppdot_snr.shape)
+
     # ---- outputs
     profile = ((prof - med) / sig).astype(np.float32)
     phase_time = _normalise_rows(sub_prof, off,
@@ -579,7 +616,9 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
     meta.update(dict(
         best_dm=best_dm, best_p=best_p, snr=float(snr), snr_expected=snr_exp,
         efficiency=eff, nbin=int(nbin), nsub=int(nsub), nchan=int(nch), tobs_s=float(tobs),
-        valid_frac=valid_frac, p_topo_ephem=float(p_topo), phase_model=model.kind,
+        valid_frac=valid_frac, p_topo_ephem=float(p_topo), pdot_topo_ephem=pdot_eph,
+        best_p_ppdot=float(p_trials[ib]), best_pdot=float(pd_trials[jb]),
+        snr_ppdot=float(ppdot_snr[jb, ib]), phase_model=model.kind,
         phase_model_note=pm_err, n_zapped=int(zap.sum()),
         zapped_chans=[int(c) for c in np.flatnonzero(zap)],
         on_pulse=[int(i0), int(w)], n_zerodm_clipped=n_zerodm, tstart_mjd=tstart,
@@ -597,7 +636,8 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
              phase_freq=phase_freq.astype(np.float32), sub_mjd=sub_mjd.astype(np.float64),
              freqs_mhz=freqs.astype(np.float32), dm_trials=dm_trials.astype(np.float32),
              dm_snr=dm_snr.astype(np.float32), p_trials_s=p_trials.astype(np.float64),
-             p_snr=p_snr.astype(np.float32), meta=np.array(meta_json))
+             p_snr=p_snr.astype(np.float32), pd_trials=pd_trials.astype(np.float64),
+             ppdot_snr=ppdot_snr.astype(np.float32), meta=np.array(meta_json))
     archive = None
     if write_archive:
         try:

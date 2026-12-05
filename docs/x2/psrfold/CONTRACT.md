@@ -105,7 +105,10 @@ Tracks stay within |l|, |m| <= 0.48 * N * cell (inside the imaged field).
 
 `beam.fil` + `beam.json` (pulled from the node; beam.fil deleted after 14 d),
 `psr.par` (`psrcat -e`), `fold.ar` (PSRFITS), `fold.npz`, `plot.png`,
-`result.json`. Database `/dataz/dsa110/operations/psrfold/psrfold.sqlite`.
+`ppdot.png` (P-Pdot optimisation, folds from 2026-12-05), `result.json`. Database
+`/dataz/dsa110/operations/psrfold/psrfold.sqlite`. The dashboard serves `psr.par`
+at `/pulsars/par/<job_id>.par` (`?download=1`) and `ppdot.png` at
+`/pulsars/ppdot/<job_id>.png`.
 
 `fold.npz` (FOLD writes, WEB reads; all float32 unless noted):
 
@@ -118,7 +121,9 @@ Tracks stay within |l|, |m| <= 0.48 * N * cell (inside the imaged field).
 | `freqs_mhz` | `[nchan]` | channel reference frequencies |
 | `dm_trials`, `dm_snr` | `[ndm]` | S/N vs trial DM |
 | `p_trials_s`, `p_snr` | `[np]` | S/N vs trial (topocentric) period |
-| `meta` | 0-d str | JSON: psr, job_id, mjd_transit, dm_cat, p0_cat, best_dm, best_p, snr, snr_expected, efficiency, nbin, nsub, nchan, tobs_s, valid_frac, s1400_mjy, w50_ms, dec_pointing, binary, low_dm |
+| `pd_trials` | `[npd]` (f64) | trial topocentric apparent Pdot (s/s); grid of +-1 turn of quadratic drift at the ends |
+| `ppdot_snr` | `[npd, np]` | S/N over (Pdot, P); the row at the ephemeris Pdot equals `p_snr` |
+| `meta` | 0-d str | JSON: psr, job_id, mjd_transit, dm_cat, p0_cat, best_dm, best_p, snr, snr_expected, efficiency, nbin, nsub, nchan, tobs_s, valid_frac, s1400_mjy, w50_ms, dec_pointing, binary, low_dm; from 2026-12-05 also p_topo_ephem, pdot_topo_ephem, best_p_ppdot, best_pdot, snr_ppdot |
 
 `result.json` = the `meta` dict plus `state`, `plot`, `archive`, `fil`.
 

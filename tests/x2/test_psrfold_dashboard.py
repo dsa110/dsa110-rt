@@ -136,6 +136,37 @@ def test_detail_and_image(client, env_tree):
     assert client.get(f"/pulsars/img/{quote(sched['job_id'], safe='')}.png").status_code == 404
 
 
+def test_par_file_and_ppdot_figure(client, env_tree):
+    root, rows = env_tree
+    folded = next(r for r in rows if r["psr"] == "B1933+16")
+    q = quote(folded["job_id"], safe="")
+    html = client.get("/pulsars/" + q).get_data(as_text=True)
+    assert f"/pulsars/ppdot/{q}.png" in html
+    assert "Ephemeris (psr.par)" in html and "PSRJ B1933+16" in html
+    assert f"/pulsars/par/{q}.par?download=1" in html
+    img = client.get(f"/pulsars/ppdot/{q}.png")
+    assert img.status_code == 200 and img.data.startswith(PNG)
+    par = client.get(f"/pulsars/par/{q}.par")
+    assert par.status_code == 200 and par.mimetype == "text/plain"
+    assert par.get_data(as_text=True).startswith("PSRJ B1933+16")
+    assert "attachment" not in par.headers.get("Content-Disposition", "")
+    dl = client.get(f"/pulsars/par/{q}.par?download=1")
+    assert 'attachment; filename=B1933+16.par' in dl.headers.get("Content-Disposition", "")
+    # the table links each folded transit's par file
+    assert f"/pulsars/par/{q}.par?download=1" in client.get("/pulsars").get_data(as_text=True)
+    # a scheduled transit has neither
+    sched = quote(next(r for r in rows if r["state"] == "scheduled")["job_id"], safe="")
+    assert client.get(f"/pulsars/ppdot/{sched}.png").status_code == 404
+    assert client.get(f"/pulsars/par/{sched}.par").status_code == 404
+    assert "no psr.par" in client.get("/pulsars/" + sched).get_data(as_text=True)
+    assert client.get("/pulsars/par/nope_20261204T000000.par").status_code == 404
+
+
+def test_index_has_no_tagline(client, env_tree):
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "folded from the 2x search" not in html
+
+
 def test_image_path_must_be_under_root(client, tmp_path, monkeypatch):
     import psrfold_synth
 

@@ -36,6 +36,23 @@
     {% endif %}
 </div>
 
+{% if ppdot_ok %}
+<div class="plot-card">
+    <a href="/pulsars/ppdot/{{ v.job_id|urlencode }}.png"><img class="psr-fig psr-fig-ppdot" src="/pulsars/ppdot/{{ v.job_id|urlencode }}.png" alt="P–Ṗ optimisation for {{ v.psr }}"></a>
+</div>
+{% elif plot_ok %}
+<p class="psr-small">No P–Ṗ optimisation plot for this transit (folded before the P–Ṗ search was added).</p>
+{% endif %}
+
+<div class="card">
+    <div class="psr-head">
+        <h3 style="margin:0;">Ephemeris (psr.par)</h3>
+        {% if par_text %}<a class="psr-small" href="/pulsars/par/{{ v.job_id|urlencode }}.par?download=1">download {{ v.psr }}.par</a>
+        <a class="psr-small" href="/pulsars/par/{{ v.job_id|urlencode }}.par">raw</a>{% endif %}
+    </div>
+    {% if par_text %}<pre class="psr-par">{{ par_text }}</pre>{% else %}<p class="psr-small">{{ par_note }}</p>{% endif %}
+</div>
+
 <div class="psr-cols">
     <div class="card">
         <h3>result.json</h3>

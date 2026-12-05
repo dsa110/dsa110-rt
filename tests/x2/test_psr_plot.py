@@ -112,9 +112,39 @@ def test_clim_and_edges_degenerate():
     assert np.allclose(P._edges(np.array([5.0]), 2.0), [4.0, 6.0])
 
 
+def test_ppdot_figure(tmp_path):
+    arrays, meta = P.synthetic_fold()
+    npz = P.write_fold_npz(str(tmp_path / "fold.npz"), arrays, meta)
+    out = P.render_ppdot_file(npz, str(tmp_path / "ppdot.png"))
+    assert out == str(tmp_path / "ppdot.png")
+    assert _png_size(out)[0] == 960 and _png_size(out)[1] in (819, 820)
+    assert os.path.getsize(out) > 20_000
+    assert not [p for p in os.listdir(tmp_path) if p.startswith(".plot-")]
+    # a non-detection (flat noise) still renders
+    a2, m2 = P.synthetic_fold(detect=False)
+    assert P.render_ppdot(a2, m2, str(tmp_path / "nd.png")) is not None
+
+
+def test_ppdot_figure_absent_for_old_folds(tmp_path):
+    arrays, meta = P.synthetic_fold()
+    for k in ("pd_trials", "ppdot_snr"):
+        arrays.pop(k)
+    assert P.render_ppdot(arrays, meta, str(tmp_path / "x.png")) is None
+    assert not (tmp_path / "x.png").exists()
+    arrays, meta = P.synthetic_fold()
+    arrays["ppdot_snr"] = arrays["ppdot_snr"][:, :5]          # shape mismatch
+    assert P.render_ppdot(arrays, meta, str(tmp_path / "y.png")) is None
+    arrays, meta = P.synthetic_fold()
+    arrays["ppdot_snr"] = np.full_like(arrays["ppdot_snr"], np.nan)
+    assert P.render_ppdot(arrays, meta, str(tmp_path / "z.png")) is None
+
+
 def test_cli(tmp_path):
     assert P.main(["--synthetic", str(tmp_path / "syn")]) == 0
     assert _png_size(tmp_path / "syn" / "plot.png") == (1400, 900)
     assert P.main([str(tmp_path / "syn" / "fold.npz"),
                    str(tmp_path / "again.png")]) == 0
     assert (tmp_path / "again.png").is_file()
+    assert P.main([str(tmp_path / "syn" / "fold.npz"), str(tmp_path / "a3.png"),
+                   "--ppdot", str(tmp_path / "pp.png")]) == 0
+    assert _png_size(tmp_path / "pp.png")[0] == 960

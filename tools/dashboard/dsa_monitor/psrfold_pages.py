@@ -13,6 +13,9 @@ Routes (Blueprint ``psrfold``, registered from app.py):
   /pulsars/<job_id>              one transit: plot + DB row + result.json
   /pulsars/img/<job_id>.png      the transit's plot.png (path from the DB,
                                  must resolve under the psrfold root)
+  /pulsars/ppdot/<job_id>.png    the transit's P-Pdot optimisation figure
+  /pulsars/par/<job_id>.par      the ephemeris the fold used (psr.par; text,
+                                 ?download=1 saves it as <PSR>.par)
   /pulsars/history/<psr>         one pulsar's transits over time
   /pulsars/history/<psr>/plot.png  S/N and efficiency vs date (two panels)
 
@@ -29,6 +32,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -43,6 +47,7 @@ DEFAULT_ROOT = "/dataz/dsa110/operations/psrfold"
 MJD_EPOCH = datetime(1858, 11, 17, tzinfo=timezone.utc)
 DASH = "–"
 RESULT_MAX_BYTES = 1 << 20
+PAR_MAX_BYTES = 64 << 10
 STATES = ("scheduled", "recording", "collected", "folded", "failed", "missing",
           "cancelled")
 PLAN_STALE_S = 600.0          # the service rewrites plan.json every 30-60 s
@@ -146,6 +151,32 @@ def plot_file(row: dict) -> Optional[str]:
     return q
 
 
+def product_file(row: dict, name: str) -> Optional[str]:
+    """``name`` in the transit's product directory (the directory of its
+    result.json, plot.png or beam.fil), iff it exists under the psrfold root."""
+    for key in ("result_path", "plot_path", "fil_path"):
+        p = row.get(key)
+        if p:
+            q = safe_product_path(os.path.join(os.path.dirname(str(p)), name))
+            if q is not None:
+                return q
+    return None
+
+
+def read_par(row: dict) -> tuple[Optional[str], str]:
+    """``(psr.par text, note)``; never raises."""
+    q = product_file(row, "psr.par")
+    if q is None:
+        return None, "no psr.par in the product directory (written when the transit is folded)"
+    try:
+        if os.path.getsize(q) > PAR_MAX_BYTES:
+            return None, "psr.par too large to show"
+        with open(q, encoding="utf-8", errors="replace") as fh:
+            return fh.read(), ""
+    except OSError as exc:
+        return None, f"psr.par unreadable: {exc}"
+
+
 def read_result(row: dict) -> tuple[Optional[dict], str]:
     """``(result.json dict, note)``; never raises."""
     q = safe_product_path(row.get("result_path"))
@@ -229,6 +260,7 @@ def view_row(row: dict) -> dict:
         "flags": _flags(row),
         "notes": str(row.get("notes") or ""),
         "has_plot": bool(row.get("plot_path") or row.get("result_path")),
+        "has_par": product_file(row, "psr.par") is not None,
     }
 
 
@@ -455,9 +487,12 @@ def pulsar_detail(job_id: str):
                                v=None, error=f"no transit {job_id}",
                                job_id=job_id), 404
     result, result_note = read_result(row)
+    par_text, par_note = read_par(row)
     resp = make_response(render_template(
         "pulsar_detail.html", active_tab="pulsars", job_id=job_id, error="",
         v=view_row(row), plot_ok=plot_file(row) is not None,
+        ppdot_ok=product_file(row, "ppdot.png") is not None,
+        par_text=par_text, par_note=par_note,
         db_items=_kv_items(row), result_items=_kv_items(result or {}),
         result_note=result_note,
         products=[(k, row.get(k) or DASH) for k in
@@ -478,6 +513,35 @@ def pulsar_img(job_id: str):
     if q is None:
         abort(404)
     return send_file(q, mimetype="image/png", max_age=60)
+
+
+def _row_or_404(job_id: str) -> dict:
+    try:
+        row = fetch_transit(job_id)
+    except DbUnavailable:
+        abort(404)
+    if row is None:
+        abort(404)
+    return row
+
+
+@bp.route("/pulsars/ppdot/<job_id>.png")
+def pulsar_ppdot(job_id: str):
+    q = product_file(_row_or_404(job_id), "ppdot.png")
+    if q is None:
+        abort(404)
+    return send_file(q, mimetype="image/png", max_age=60)
+
+
+@bp.route("/pulsars/par/<job_id>.par")
+def pulsar_par(job_id: str):
+    row = _row_or_404(job_id)
+    q = product_file(row, "psr.par")
+    if q is None:
+        abort(404)
+    name = re.sub(r"[^A-Za-z0-9+._-]", "_", str(row.get("psr") or job_id)) + ".par"
+    return send_file(q, mimetype="text/plain", max_age=60, download_name=name,
+                     as_attachment=request.args.get("download") == "1")
 
 
 @bp.route("/pulsars/history/<psr>")

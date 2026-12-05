@@ -16,7 +16,9 @@ truncated transit).
     python -m dsart.x2.psr.plot --synthetic out_dir/   # dev data (fold.npz + plot.png)
 
 Library: :func:`render` (path -> PNG), :func:`render_fold` (arrays + meta ->
-PNG), :func:`load_fold`, :func:`synthetic_fold` / :func:`write_fold_npz`.
+PNG), :func:`render_ppdot` / :func:`render_ppdot_file` (prepfold-style P-Pdot
+optimisation figure, ``ppdot.png``), :func:`load_fold`, :func:`synthetic_fold` /
+:func:`write_fold_npz`.
 """
 
 from __future__ import annotations
@@ -556,6 +558,147 @@ def render(npz_path: str, out_png: str, *, dpi: int = 100) -> str:
     return render_fold(arrays, meta, out_png, dpi=dpi)
 
 
+def _save(fig, out_png: str, dpi: int) -> str:
+    out_png = os.fspath(out_png)
+    d = os.path.dirname(os.path.abspath(out_png))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".plot-", suffix=".png", dir=d)
+    os.close(fd)
+    try:
+        fig.savefig(tmp, format="png", dpi=dpi, facecolor="white")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out_png)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return out_png
+
+
+def _pow10_scale(span: float) -> tuple[float, int]:
+    """``(scale, exponent)`` so ``value * scale`` is O(1-100) (exponent multiple of 3)."""
+    if not span > 0 or not math.isfinite(span):
+        return 1.0, 0
+    e = int(math.floor(math.log10(span) / 3.0) * 3)
+    return 10.0 ** -e, e
+
+
+def render_ppdot(arrays: Mapping[str, Any], meta: Mapping[str, Any], out_png: str, *,
+                 dpi: int = 100) -> Optional[str]:
+    """prepfold-style P-Pdot optimisation figure -> ``out_png``: S/N over the
+    (P, Pdot) grid relative to the ephemeris (dashed cross-hair), the best trial
+    (ring), and slices through it (S/N vs P at the best Pdot above, S/N vs Pdot
+    at the best P right). Returns None (writes nothing) when the fold has no
+    P-Pdot grid (folds before 2026-12-05)."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    meta = dict(meta or {})
+    p = _arr(arrays, "p_trials_s", 1)
+    pd = _arr(arrays, "pd_trials", 1)
+    z = _arr(arrays, "ppdot_snr", 2)
+    if p.size < 2 or pd.size < 2 or z.shape != (pd.size, p.size) or not np.isfinite(z).any():
+        return None
+    p_eph = _num(meta.get("p_topo_ephem"))
+    pd_eph = _num(meta.get("pdot_topo_ephem"))
+    p_eph = float(np.median(p)) if math.isnan(p_eph) else p_eph
+    pd_eph = float(np.median(pd)) if math.isnan(pd_eph) else pd_eph
+    # axes relative to the ephemeris, sorted ascending (P = 1/(f + df) runs backwards)
+    ox, oy = np.argsort(p), np.argsort(pd)
+    zz = np.where(np.isfinite(z), z, np.nan)[np.ix_(oy, ox)]
+    span_p = float(np.ptp(p))
+    xs_scale, unit_p = (1e6, "µs") if span_p >= 1e-6 or span_p == 0.0 else (1e9, "ns")
+    xs = (p[ox] - p_eph) * xs_scale
+    ys_scale, ey = _pow10_scale(float(np.max(np.abs(pd - pd_eph))))
+    ys = (pd[oy] - pd_eph) * ys_scale
+    jb, ib = np.unravel_index(int(np.nanargmax(zz)), zz.shape)
+    peak = float(zz[jb, ib])
+
+    fig = Figure(figsize=(9.6, 8.2), dpi=dpi, facecolor="white")
+    FigureCanvasAgg(fig)
+    gs = fig.add_gridspec(2, 3, left=0.105, right=0.93, top=0.81, bottom=0.08,
+                          width_ratios=[1.0, 0.30, 0.035], height_ratios=[0.30, 1.0],
+                          wspace=0.06, hspace=0.06)
+    ax = fig.add_subplot(gs[1, 0])
+    ax_t = fig.add_subplot(gs[0, 0], sharex=ax)
+    ax_r = fig.add_subplot(gs[1, 1], sharey=ax)
+    cax = fig.add_subplot(gs[1, 2])
+
+    _style(ax)
+    lo = float(np.nanmin(zz))
+    mesh = ax.pcolormesh(_edges(xs), _edges(ys), zz, cmap=_cmap(), vmin=lo,
+                         vmax=peak if peak > lo else lo + 1.0, shading="flat",
+                         rasterized=True)
+    if peak > 0 and np.isfinite(zz).all():
+        levels = [f * peak for f in (0.5, 0.75, 0.9) if f * peak > lo]
+        if levels:
+            cs = ax.contour(xs, ys, zz, levels=levels, colors="white", linewidths=0.8)
+            ax.clabel(cs, fmt={lv: f"{int(round(100 * lv / peak))}%" for lv in levels},
+                      fontsize=7, inline=True)
+    ax.axvline(0.0, color=INK3, lw=0.9, ls=(0, (3, 2)), zorder=3)
+    ax.axhline(0.0, color=INK3, lw=0.9, ls=(0, (3, 2)), zorder=3)
+    ax.plot([xs[ib]], [ys[jb]], ls="none", marker="o", ms=9, mfc="none",
+            mec=DATA_DARK, mew=2.0, zorder=4)
+    ax.annotate("ephemeris", (0.0, 1.0), xycoords=("data", "axes fraction"), xytext=(3, -2),
+                textcoords="offset points", ha="left", va="top", fontsize=7.5, color=INK2)
+    ax.set_xlabel(f"P − P$_{{eph}}$ (topocentric) [{unit_p}]")
+    ylab = r"$\dot{P}$ − $\dot{P}_{eph}$ [s/s]" if ey == 0 else \
+        rf"$\dot{{P}}$ − $\dot{{P}}_{{eph}}$ [10$^{{{ey}}}$ s/s]"
+    ax.set_ylabel(ylab)
+    cb = fig.colorbar(mesh, cax=cax)
+    cb.set_label("S/N", color=INK, fontsize=9)
+    cb.ax.tick_params(labelsize=8, colors=INK2, labelcolor=INK)
+    cb.outline.set_edgecolor(SPINE)
+
+    # slices through the best trial
+    _style(ax_t, "")
+    _grid(ax_t, "y")
+    ax_t.plot(xs, zz[jb], color=DATA, lw=1.1)
+    ax_t.plot([xs[ib]], [zz[jb, ib]], ls="none", marker="o", ms=5, mfc=DATA_DARK, mec="white")
+    ax_t.axvline(0.0, color=INK3, lw=0.9, ls=(0, (3, 2)))
+    ax_t.set_ylabel("S/N")
+    ax_t.tick_params(labelbottom=False)
+    ax_t.text(0.0, 1.04, r"S/N vs P at the best $\dot{P}$", transform=ax_t.transAxes,
+              fontsize=8.5, color=INK2, ha="left", va="bottom")
+    _style(ax_r, "")
+    _grid(ax_r, "x")
+    ax_r.plot(zz[:, ib], ys, color=DATA, lw=1.1)
+    ax_r.plot([zz[jb, ib]], [ys[jb]], ls="none", marker="o", ms=5, mfc=DATA_DARK, mec="white")
+    ax_r.axhline(0.0, color=INK3, lw=0.9, ls=(0, (3, 2)))
+    ax_r.set_xlabel("S/N")
+    ax_r.tick_params(labelleft=False)
+    ax_r.text(0.0, 1.01, r"S/N vs $\dot{P}$" + "\nat the best P", transform=ax_r.transAxes,
+              fontsize=8.5, color=INK2, ha="left", va="bottom")
+    ax.set_xlim(_edges(xs)[0], _edges(xs)[-1])
+    ax.set_ylim(_edges(ys)[0], _edges(ys)[-1])
+
+    psr = str(meta.get("psr") or "unknown pulsar")
+    fig.text(0.105, 0.955, f"PSR {psr} — P–Ṗ optimisation", ha="left", va="center",
+             fontsize=14, color=INK, fontweight="semibold")
+    best_p = float(p[ox][ib])
+    best_pd = float(pd[oy][jb]) + 0.0                       # (+ 0.0: never print "-0")
+    fig.text(0.105, 0.915, f"{meta.get('job_id') or ''}    best: P {best_p * 1e3:.9f} ms, "
+             f"Ṗ {best_pd:+.3e}, S/N {peak:.1f}", ha="left", va="center", fontsize=9,
+             color=INK)
+    fig.text(0.105, 0.89, f"ephemeris (topocentric, apparent): P {p_eph * 1e3:.9f} ms, "
+             f"Ṗ {pd_eph + 0.0:+.3e}", ha="left", va="center", fontsize=8.5, color=INK2)
+    fig.text(0.105, 0.865, "grid: ±1 turn of linear and of quadratic phase drift over the "
+             "observation; contours at 50 / 75 / 90 % of the peak S/N",
+             ha="left", va="center", fontsize=8, color=INK3)
+    fig.text(0.93, 0.012, "dsart.x2.psr.plot · rendered "
+             + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+             ha="right", va="bottom", fontsize=7, color=INK3)
+    return _save(fig, out_png, dpi)
+
+
+def render_ppdot_file(npz_path: str, out_png: str, *, dpi: int = 100) -> Optional[str]:
+    """fold.npz -> P-Pdot PNG, or None when the fold has no P-Pdot grid."""
+    arrays, meta = load_fold(npz_path)
+    return render_ppdot(arrays, meta, out_png, dpi=dpi)
+
+
 # ---------------------------------------------------------------------------
 # Synthetic folds (dev / tests only)
 # ---------------------------------------------------------------------------
@@ -603,6 +746,13 @@ def synthetic_fold(*, psr: str = "B1933+16", job_id: Optional[str] = None,
         best_dm, best_p, s = math.nan, math.nan, math.nan
     dm_snr = dm_snr + rng.normal(0.0, 0.6, dm_trials.size) + (0 if detect else 3)
     p_snr = p_snr + rng.normal(0.0, 0.6, p_trials.size) + (0 if detect else 3)
+    pd_trials = np.linspace(-2.0e-6, 2.0e-6, 41)           # topocentric Pdot grid (s/s)
+    if detect:
+        ppdot = snr / np.sqrt(1.0 + ((p_trials[None, :] - best_p) / 4e-7) ** 2
+                              + ((pd_trials[:, None] - 1.0e-7) / 3e-7) ** 2)
+    else:
+        ppdot = np.zeros((pd_trials.size, p_trials.size))
+    ppdot = ppdot + rng.normal(0.0, 0.6, ppdot.shape) + (0 if detect else 3)
     if job_id is None:
         utc = mjd_to_utc(mjd_transit)
         job_id = f"{psr}_{utc:%Y%m%dT%H%M%S}" if utc else f"{psr}_synthetic"
@@ -614,8 +764,11 @@ def synthetic_fold(*, psr: str = "B1933+16", job_id: Optional[str] = None,
         "nbin": nbin, "nsub": nsub, "nchan": nchan, "tobs_s": tobs_s,
         "valid_frac": 1.0 - len(zapped) / max(nchan, 1), "s1400_mjy": 42.0,
         "w50_ms": 2.1, "dec_pointing": 16.27, "binary": False, "low_dm": False,
+        "p_topo_ephem": p0, "pdot_topo_ephem": 0.0,
+        "best_pdot": 1.0e-7 if detect else math.nan,
     }
     arrays = {
+        "pd_trials": pd_trials.astype(np.float64), "ppdot_snr": ppdot.astype(f32),
         "profile": prof.astype(f32), "phase_time": pt.astype(f32),
         "phase_freq": pf.astype(f32), "sub_mjd": sub_mjd.astype(np.float64),
         "freqs_mhz": freqs.astype(f32), "dm_trials": dm_trials.astype(f32),
@@ -662,6 +815,8 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--synthetic", metavar="DIR",
                     help="write a synthetic fold.npz + plot.png into DIR")
     ap.add_argument("--dpi", type=int, default=100)
+    ap.add_argument("--ppdot", metavar="PNG",
+                    help="also write the P-Pdot optimisation figure here")
     a = ap.parse_args(argv)
     if a.synthetic:
         arrays, meta = synthetic_fold()
@@ -672,6 +827,8 @@ def main(argv: Optional[list] = None) -> int:
     if not (a.npz and a.png):
         ap.error("need fold.npz and out.png (or --synthetic DIR)")
     print(render(a.npz, a.png, dpi=a.dpi))
+    if a.ppdot:
+        print(render_ppdot_file(a.npz, a.ppdot, dpi=a.dpi) or "no P-Pdot grid in this fold")
     return 0
 
 

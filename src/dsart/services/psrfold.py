@@ -793,6 +793,11 @@ class PsrFoldService:
                 plot_path = _plot.render(str(dest / "fold.npz"), str(dest / "plot.png"))
             except Exception as exc:                               # noqa: BLE001
                 LOG.warning("plot %s failed: %s", job_id, exc)
+            try:
+                from dsart.x2.psr import plot as _plot
+                _plot.render_ppdot_file(str(dest / "fold.npz"), str(dest / "ppdot.png"))
+            except Exception as exc:                               # noqa: BLE001
+                LOG.warning("P-Pdot plot %s failed: %s", job_id, exc)
         if self.db is not None:
             if not row:                                    # product folded outside the scheduler
                 self.db.upsert_transit(

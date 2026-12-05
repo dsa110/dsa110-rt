@@ -93,6 +93,47 @@ def test_fold_npz_schema(folded):
     assert rj["state"] == "folded" and rj["snr"] == pytest.approx(res["snr"])
 
 
+def test_fold_ppdot_grid(folded):
+    d, res = folded
+    z = np.load(d / "fold.npz")
+    pp, p_snr, pd = z["ppdot_snr"], z["p_snr"], z["pd_trials"]
+    assert pp.shape == (pd.size, p_snr.size) and pd.size % 2 == 1
+    assert pp.dtype == np.float32 and pd.dtype == np.float64
+    # the Pdot = ephemeris row IS the 1-D period search
+    np.testing.assert_allclose(pp[pd.size // 2], p_snr, rtol=1e-5, atol=1e-4)
+    # (df, dfd) = (0, 0) is on the grid, so the 2-D peak is never below the fold's S/N
+    assert res["snr_ppdot"] >= res["snr"] - 1e-4
+    # a constant-period train: the peak sits on the ephemeris within the grid resolution
+    assert abs(res["best_pdot"] - res["pdot_topo_ephem"]) <= 3 * abs(pd[1] - pd[0])
+    dp = P0 * P0 / (NSAMP * TSAMP) * 2 / 100
+    assert abs(res["best_p_ppdot"] - P0) < 3 * dp
+    # the grid spans +-1 turn of quadratic drift at the ends: |dfd| = 8 / T^2
+    tobs = NSAMP * TSAMP
+    assert np.max(np.abs(pd - res["pdot_topo_ephem"])) == pytest.approx(8.0 / tobs ** 2 * P0 ** 2,
+                                                                         rel=1e-3)
+
+
+def test_ppdot_search_finds_an_injected_pdot():
+    # sub-integrations folded with an ephemeris that is off by (df, dfd): a pulsar spinning
+    # faster than the ephemeris arrives EARLIER in fold phase, phase = -(df tau + dfd tau^2/2)
+    # (the 1-D period search's convention, P = 1 / (f + df)); the grid recovers both
+    nsub, nbin, tobs = 24, 64, 600.0
+    tau = (np.arange(nsub) + 0.5) * (tobs / nsub) - 0.5 * tobs
+    df_true = 0.4 / tobs                                    # on the 21-point df grid
+    dfd_true = 0.5 * 8.0 / tobs ** 2                        # half a turn at the ends
+    phase0 = 0.3 - df_true * tau - 0.5 * dfd_true * tau ** 2   # the pulse's phase per sub-int
+    x = (np.arange(nbin) + 0.5) / nbin
+    dist = np.abs(((x[None, :] - phase0[:, None]) + 0.5) % 1.0 - 0.5)
+    sub = 3.0 * np.exp(-0.5 * (dist / 0.02) ** 2)
+    sub += np.random.default_rng(0).normal(0.0, 0.2, sub.shape)
+    dfs = np.linspace(-1.0, 1.0, 21) / tobs
+    dfds, snr = F.ppdot_search(sub, tobs, dfs, sigma=0.2 * math.sqrt(nsub), n_pd=41)
+    j, i = np.unravel_index(int(np.argmax(snr)), snr.shape)
+    assert dfs[i] == pytest.approx(df_true, abs=1.01 * (dfs[1] - dfs[0]))
+    assert dfds[j] == pytest.approx(dfd_true, abs=1.01 * (dfds[1] - dfds[0]))
+    assert snr[j, i] > 1.5 * snr[snr.shape[0] // 2].max()   # beats the whole Pdot = 0 row
+
+
 def test_dm_sign_and_rotation():
     x = np.zeros(32)
     x[5] = 1.0
