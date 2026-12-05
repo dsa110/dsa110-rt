@@ -29,9 +29,12 @@ K1 runs it unchanged with the box's decode constants and natural weights (``c_v`
 ``w_v``): per cell ``0.5 (-1)^k sum(value or conj)``. The ``(-1)^k`` checkerboard puts beam
 offset ``i`` at irfft output index ``n1/2 + i`` (a contiguous slice).
 
-R2 beams: K1 -> scatter to ``[F n, 2, n1/2 + 1]`` -> ``irfft(n=n1)`` -> offsets -H..H ->
+R2 beams: K1 -> ``irfft(n=n1)`` of the half-line spectra -> offsets -H..H ->
 ``/ sigma_arm`` (expected per-arm beam noise from the value sigmas) -> fp16 beam ring
-``[R_img, F, 2, NB]`` (``NB = 2H + 1``), the box image ring's rows and depth.
+``[R_img, F, 2, NB]`` (``NB = 2H + 1``), the box image ring's rows and depth. Only NB of
+the n1 outputs are kept, so the GPU computes them as one fp16 tensor-core GEMM per arm
+(:func:`beam_gemm_weights`: the irfft rows of the kept offsets, ``1 / sigma_arm`` folded
+in) instead of scatter + FFT; the twin (:func:`beams_from_uv_np`) is the fp64 irfft.
 
 R3 normalisation: Layer-1 per (fine DM, arm) = clipped std of a fixed subsample of the
 cycle's new rows (same_cycle, floored at ``layer1_floor``); Layer-2 per (arm, filter) =
@@ -363,6 +366,84 @@ def beams_from_uv_np(uv: np.ndarray, ann: AnnulusInputs) -> np.ndarray:
     c = ann.n1 // 2
     inv = (1.0 / ann.sigma_arm).astype(np.float32)
     return x[:, :, c - ann.H:c + ann.H + 1] * inv[None, :, None]
+
+
+_GEMM_SX = 1.0 / 16.0        # uv prescale before fp16 (headroom: |uv| up to ~1e6)
+_ROWS_PER_GEMM = 192         # GPU imaging batch (rows; F * rows GEMM rows)
+
+
+def _pad8(n: int) -> int:
+    return -(-int(n) // 8) * 8
+
+
+def beam_gemm_weights(ann: AnnulusInputs, *, sx: float = 1.0, nb_pad: Optional[int] = None) -> dict:
+    """R2 as a GEMM: the real ``[2 A_arm, NB]`` matrices ``W_arm`` with
+    ``beams[:, arm] = uv_arm @ W_arm / sx`` for ``uv_arm`` the arm's K1 cells as
+    interleaved (re, im) columns -- exactly :func:`beams_from_uv_np` (irfft discards the
+    imaginary part at k = 0 and n1/2). Rows are zero-padded to multiples of 8 and columns
+    to ``nb_pad`` (tensor-core shapes). Returns ``W`` (two float64 arrays), ``e2`` (2
+    A_ew: uv columns of the EW arm), ``k0p`` / ``k1p`` (padded row counts), ``nbp``."""
+    N, nh, NB = ann.n1, ann.n1 // 2, ann.NB
+    nbp = int(nb_pad if nb_pad is not None else _pad8(NB))
+    if nbp < NB:
+        raise ValueError(f"nb_pad={nbp} < NB={NB}")
+    arm = ann.cell_arm.astype(np.int64)
+    if np.any(np.diff(arm) < 0):
+        raise ValueError("cells must be sorted by arm")
+    i = np.arange(-ann.H, ann.H + 1, dtype=np.float64)
+    Ws = []
+    for a in (0, 1):
+        k = ann.cell_k[arm == a].astype(np.float64)[:, None]
+        edge = (k == 0) | (k == nh)
+        w = np.where(edge, 1.0, 2.0) / (N * float(ann.sigma_arm[a]) * float(sx))
+        th = 2.0 * np.pi * np.mod(k * (nh + i[None, :]), N) / N
+        W = np.zeros((_pad8(2 * k.shape[0]), nbp))
+        W[0:2 * k.shape[0]:2, :NB] = w * np.cos(th)
+        W[1:2 * k.shape[0]:2, :NB] = np.where(edge, 0.0, -w * np.sin(th))
+        Ws.append(W)
+    return dict(W=Ws, e2=2 * int(np.count_nonzero(arm == 0)), k0p=Ws[0].shape[0],
+                k1p=Ws[1].shape[0], nbp=nbp)
+
+
+_IMG_SRC = r"""
+#include <cuda_fp16.h>
+extern "C" __global__ void ann_pack16(const float* __restrict__ uv, __half* __restrict__ u16,
+                                      int A2, int E2, int K0p, int LDA, float sx)
+{
+    /* row b = blockIdx.y: u16[b, 0:E2] = uv[b, 0:E2]; u16[b, K0p:K0p + A2 - E2] =
+       uv[b, E2:A2]; zero elsewhere; scaled by sx, round-to-nearest fp16 */
+    const long long b = blockIdx.y;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < LDA; j += gridDim.x * blockDim.x) {
+        int s = (j < E2) ? j : ((j >= K0p) ? j - K0p + E2 : -1);
+        if (s >= A2) s = -1;
+        const float v = (s >= 0) ? uv[b * A2 + s] : 0.0f;
+        u16[b * LDA + j] = __float2half_rn(v * sx);
+    }
+}
+
+extern "C" __global__ void ann_ring_write(const __half* __restrict__ g, __half* __restrict__ ring,
+                                          int F, int n, int NB, int NBP, int R, int s0)
+{
+    /* g [2, F * n, NBP] (GEMM rows f * n + t) -> ring[(s0 + t) % R][f][arm][0:NB] */
+    const int t = blockIdx.y, f = blockIdx.z;
+    const int sl = (s0 + t) % R;
+    const long long B = (long long)F * n;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < 2 * NB; e += gridDim.x * blockDim.x) {
+        const int arm = e >= NB, q = e - arm * NB;
+        ring[(((long long)sl * F + f) * 2 + arm) * NB + q] =
+            g[((long long)arm * B + (long long)f * n + t) * NBP + q];
+    }
+}
+"""
+_IMG_MOD: dict = {}
+
+
+def _img_kernels():
+    if "k" not in _IMG_MOD:
+        import cupy as cp
+        mod = cp.RawModule(code=_IMG_SRC, backend="nvrtc", options=("--std=c++14",))
+        _IMG_MOD["k"] = (mod.get_function("ann_pack16"), mod.get_function("ann_ring_write"))
+    return _IMG_MOD["k"]
 
 
 # ---------------------------------------------------------------------------------------
@@ -796,10 +877,13 @@ def annulus_detect_cuda(ring, *, ring_row0: int, c_first: int, n_c: int, sigma_i
 # ---------------------------------------------------------------------------------------
 def decode_annulus(vals, idx, pk, beste, *, shape: tuple, ann: AnnulusInputs, c_first: int,
                    chunk: int, bank, threshold: float, spec, half: int, ext_factor: int,
-                   radius_t: int, radius_f: int, radius_lm: int, flags: int) -> tuple:
+                   radius_t: int, radius_f: int, radius_lm: int, flags: int,
+                   max_entries: Optional[int] = None) -> tuple:
     """Top-k of the per-(chunk, fine DM, EW beam) maxima -> ``(candidates, extra)``
     with the box's rules (``decode_topk``) on the (NS beam, EW beam) pixel; ``extra``
-    maps ``(t_tier, fdm_local, l, m)`` -> (E, N) per-arm S/N components."""
+    maps ``(t_tier, fdm_local, l, m)`` of each candidate -> (E, N) per-arm S/N
+    components. ``max_entries``: decode only the brightest that many above-threshold
+    entries (host-time bound in RFI storms; the merge is quadratic in Python)."""
     n_ch, F, NB = shape
     vals = np.asarray(vals, dtype=np.float32).reshape(-1)
     idx = np.asarray(idx, dtype=np.int64).reshape(-1)
@@ -809,6 +893,9 @@ def decode_annulus(vals, idx, pk, beste, *, shape: tuple, ann: AnnulusInputs, c_
     if not ok.any():
         return [], {}
     vals, idx, pk, beste = vals[ok], idx[ok], pk[ok], beste[ok]
+    if max_entries is not None and vals.size > int(max_entries):
+        sel = np.lexsort((idx, -vals))[:int(max_entries)]        # decode_topk's order
+        vals, idx, pk, beste = vals[sel], idx[sel], pk[sel], beste[sel]
     ci, rem = np.divmod(idx, F * NB)
     f, q = np.divmod(rem, NB)
     qn = pk >> 16
@@ -821,12 +908,14 @@ def decode_annulus(vals, idx, pk, beste, *, shape: tuple, ann: AnnulusInputs, c_
                         radius_lm=radius_lm, flags=int(flags) | ANNULUS_FLAG)
     sh = ann.n_grid // 2 - ann.H
     comp = {}
-    for j in range(vals.size):
-        tin = int((pk[j] >> 8) & 0xFF)
-        t = int(c_first + int(ci[j]) * chunk + tin)
-        e = float(beste[j])
-        n = float((vals[j] - np.float32(ann.aw) * beste[j]) / np.float32(ann.bw))
-        comp[(t, int(f[j]), int(qn[j]) + sh, int(q[j]) + sh)] = (e, n)
+    if cands:
+        tt = c_first + ci * chunk + ((pk >> 8) & 0xFF)
+        nn = (vals - np.float32(ann.aw) * beste) / np.float32(ann.bw)
+        for c in cands:
+            j = np.nonzero((tt == c.t_tier) & (f == c.fdm_local) & (qn == c.l) & (q == c.m))[0]
+            if j.size:
+                comp[(int(c.t_tier), int(c.fdm_local), int(c.l) + sh, int(c.m) + sh)] = (
+                    float(beste[j[0]]), float(nn[j[0]]))
     out = [replace(c, l=int(c.l) + sh, m=int(c.m) + sh) for c in cands]
     return out, comp
 
@@ -899,7 +988,9 @@ class AnnulusEngine:
       :meth:`finish` (phase C: Layer-2 update, decode, log / emit).
     """
 
-    MAX_LOG_PER_CYCLE = 200
+    MAX_LOG_PER_CYCLE = 32           # JSONL records per cycle (all DMs)
+    MAX_NODE_LOG_PER_CYCLE = 3       # node-log lines per cycle (the brightest)
+    MAX_DECODE_PER_DM = 64           # above-threshold entries decoded per DM-cycle
 
     def __init__(self, eng) -> None:
         cfg = eng.cfg
@@ -982,7 +1073,8 @@ class AnnulusEngine:
         self.c_cycle["logged"] += len(keep)
         self.totals["logged"] += len(keep)
         lines = []
-        for c in keep:
+        n_node = self.MAX_NODE_LOG_PER_CYCLE - (self.c_cycle["logged"] - len(keep))
+        for ic, c in enumerate(keep):
             e, n = comp.get((c.t_tier, c.fdm_local, c.l, c.m), (None, None))
             rec = dict(utc=time.time(), mode=self.mode, half=int(c.half), cycle=int(k), d=int(c.d),
                        tier=c.tier, fdm_local=int(c.fdm_local), fine_global=int(c.fine_global),
@@ -991,10 +1083,11 @@ class AnnulusEngine:
                        filt=c.filt, snr=round(float(c.snr), 3), snr_ew=e, snr_ns=n,
                        flags=int(c.flags), valid_fraction=float(res.valid_fraction))
             lines.append(json.dumps(rec, separators=(",", ":")))
-            _LOG.info("annulus cand d=%d f=%d l=%d m=%d t=%d %s snr=%.2f (ew %.2f ns %.2f) flags=%#x",
-                      c.d, c.fdm_local, c.l, c.m, c.t_tier, c.filt, c.snr,
-                      e if e is not None else float("nan"), n if n is not None else float("nan"),
-                      c.flags)
+            if ic < n_node:
+                _LOG.info("annulus cand d=%d f=%d l=%d m=%d t=%d %s snr=%.2f (ew %.2f ns %.2f) "
+                          "flags=%#x", c.d, c.fdm_local, c.l, c.m, c.t_tier, c.filt, c.snr,
+                          e if e is not None else float("nan"),
+                          n if n is not None else float("nan"), c.flags)
         p = self._jsonl_path()
         if p:
             try:
@@ -1015,7 +1108,7 @@ class AnnulusEngine:
             c_first=res.t0 - st.delay, chunk=cfg.chunk, bank=eng.bank, threshold=cfg.threshold,
             spec=spec, half=eng.plan.half, ext_factor=eng.plan.ext_factor(spec),
             radius_t=cfg.radius_t, radius_f=cfg.radius_f, radius_lm=cfg.radius_lm,
-            flags=self._flags(warming, res.valid_fraction))
+            flags=self._flags(warming, res.valid_fraction), max_entries=self.MAX_DECODE_PER_DM)
         self._record(st, k, cands, comp, res)
         if self.mode == "emit" and cands:
             res.candidates.extend(cands)
@@ -1090,6 +1183,7 @@ class AnnulusEngine:
         gpu = self.eng._gpu
         dev = gpu.dev
         self._gpu = gpu
+        wcache: dict = {}
         for d, x in self.dm.items():
             st = self.eng.states[d]
             bx = gpu.dm[d]
@@ -1102,9 +1196,13 @@ class AnnulusEngine:
                 cc["smax"] = c["smax"]
                 x.passes.append((f0, f1, sh, g, cc))
             x.n_act = int(ct["n_act"])
-            x.cell_flat = torch.as_tensor(ann.cell_flat, dtype=torch.long, device=dev)
-            x.inv_sig = torch.as_tensor((1.0 / ann.sigma_arm).astype(np.float32),
-                                        device=dev).view(1, 2, 1)
+            key = id(ann)
+            if key not in wcache:
+                gw = beam_gemm_weights(ann, sx=_GEMM_SX, nb_pad=(512 if ann.NB <= 512 else None))
+                gw["W16"] = [torch.as_tensor(W, dtype=torch.float16, device=dev) for W in gw["W"]]
+                del gw["W"]
+                wcache[key] = gw
+            x.gw = wcache[key]
             x.l1_slot_rel = torch.as_tensor(x.l1_t, dtype=torch.long, device=dev)
             x.l1_f = torch.arange(x.F, device=dev).view(x.F, 1, 1)
             x.l1_a = torch.arange(2, device=dev).view(1, 2, 1)
@@ -1119,12 +1217,16 @@ class AnnulusEngine:
                           n_tap=int(x.tap_beams.size))
             x.out = {}
             x.sig_inv_dev = None
+            x.s_inv_pin = torch.empty((2, x.K), dtype=torch.float32).pin_memory()
+            x.s_inv_dev = torch.empty((2, x.K), dtype=torch.float32, device=dev)
+            x.s_inv_ev = None
         self._warmup()
 
     def _warmup(self) -> None:
         """Compile the detector (NVRTC) and the K1 FMAX variants before cycle 0."""
         from .k1_staged import get_module as k1_module
 
+        _img_kernels()
         for x in self.dm.values():
             _get_kernel(self.eng.bank, x.ann, self.eng.cfg.chunk)
             for f0, f1, *_r in x.passes:
@@ -1154,28 +1256,44 @@ class AnnulusEngine:
         from .k1_staged import k1_staged
         from .kernels_cuda import launch_clipstd_rows
 
+        import cupy as cp
+
+        from ...image.tiled_combine_cuda import _ptr
+
         gpu, cfg, spec, ann = self._gpu, self.eng.cfg, st.spec, x.ann
         bx = gpu.dm[spec.d]
         t0, t1, lo = x.rows(st, k)
         stream = gpu.compute
-        nb = max(cfg.rows_per_batch, 128)
-        c = ann.n1 // 2
+        nb = max(cfg.rows_per_batch, _ROWS_PER_GEMM)
+        gw = x.gw
+        W0, W1 = gw["W16"]
+        k0p, k1p, e2, nbp = gw["k0p"], gw["k1p"], gw["e2"], gw["nbp"]
+        lda = k0p + k1p
+        pack, ring_write = _img_kernels()
+        cst = cp.cuda.ExternalStream(stream.cuda_stream)
         with _OnStream(stream):
             ea = gpu._ev(stream)
             for r0 in range(lo, t1, nb):
                 n = min(nb, t1 - r0)
+                B = x.F * n
                 uv = torch.empty((x.F, n, x.n_act, 2), dtype=torch.float32, device=gpu.dev)
                 for f0, f1, sh, g, cc in x.passes:
                     k1_staged(bx.codes, bx.c_v, cc, sh, t_lo=r0, n_t=n,
                               offset=float(st.inp.offset), w_v=bx.w_v, geom=g, out=uv[f0:f1],
                               stream=stream)
-                B = x.F * n
-                Hh = torch.zeros((B, 2 * ann.n_half), dtype=torch.complex64, device=gpu.dev)
-                Hh[:, x.cell_flat] = torch.view_as_complex(uv.view(B, x.n_act, 2))
-                bm = torch.fft.irfft(Hh.view(B, 2, ann.n_half), n=ann.n1, dim=-1)
-                bm = (bm[:, :, c - ann.H:c + ann.H + 1] * x.inv_sig).reshape(x.F, n, 2, ann.NB)
-                slots = torch.remainder(torch.arange(r0, r0 + n, device=gpu.dev), x.R)
-                x.ring_dev[slots] = bm.transpose(0, 1).to(torch.float16)
+                u16 = torch.empty((B, lda), dtype=torch.float16, device=gpu.dev)
+                gout = torch.empty((2, B, nbp), dtype=torch.float16, device=gpu.dev)
+                with cst:
+                    pack((-(-lda // 256), B), (256,),
+                         (_ptr(uv), _ptr(u16), np.int32(2 * x.n_act), np.int32(e2),
+                          np.int32(k0p), np.int32(lda), np.float32(_GEMM_SX)))
+                torch.mm(u16[:, :k0p], W0, out=gout[0])
+                torch.mm(u16[:, k0p:], W1, out=gout[1])
+                with cst:
+                    ring_write((-(-2 * ann.NB // 256), n, x.F), (256,),
+                               (_ptr(gout), _ptr(x.ring_dev), np.int32(x.F), np.int32(n),
+                                np.int32(ann.NB), np.int32(nbp), np.int32(x.R),
+                                np.int32(r0 % x.R)))
             x.image_hi = t1 if x.image_hi is None else max(x.image_hi, t1)
             slots = torch.remainder(x.l1_slot_rel + int(t0), x.R)
             smp = x.ring_dev[slots, x.l1_f, x.l1_a, x.l1_bt].float().reshape(2 * x.F, -1)
@@ -1211,11 +1329,15 @@ class AnnulusEngine:
         t0 = spec.cycle_rows(k)[0]
         s_k = x.s_k()
         x.s_k_last = s_k
-        s_inv = torch.from_numpy(np.ascontiguousarray((1.0 / np.maximum(s_k, 1e-30)), dtype=np.float32))
+        if x.s_inv_ev is not None:
+            x.s_inv_ev.synchronize()                  # last cycle's H2D (long done)
+        x.s_inv_pin.numpy()[...] = 1.0 / np.maximum(s_k, 1e-30)
         stream = gpu.compute
         with _OnStream(stream):
             ea = gpu._ev(stream)
-            s_inv = s_inv.pin_memory().to(gpu.dev, non_blocking=True)
+            x.s_inv_dev.copy_(x.s_inv_pin, non_blocking=True)
+            x.s_inv_ev = gpu._ev(stream)
+            s_inv = x.s_inv_dev
             best, pk, beste, taps = annulus_detect_cuda(
                 x.ring_dev, ring_row0=0, c_first=t0 - st.delay, n_c=spec.hop,
                 sigma_inv=x.sig_inv_dev, s_inv=s_inv, bank=eng.bank, ann=x.ann, dev_tabs=x.tabs,

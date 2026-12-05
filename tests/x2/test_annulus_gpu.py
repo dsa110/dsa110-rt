@@ -197,22 +197,27 @@ def test_gpu_cost_production_shapes():
         candidates: list = []
 
     per_dm = {d: {"ann_img": [], "ann_det": []} for d in eng.states}
-    host = []
+    host, hooks = [], []
     for k in range(1, 13):
         a = time.perf_counter()
         b_dev = {}
         for d, st in eng.states.items():
             an.gpu_image(st, k)
+        ta = time.perf_counter()
         for d, st in eng.states.items():
             an.gpu_detect(st, k, b_dev)
+        tb = time.perf_counter()
         with _OnStream(gpu.compute):
             hb = {kk: tuple(t.cpu() for t in v) for kk, v in b_dev.items()}
         hb = {kk: tuple(t.numpy() for t in v) for kk, v in hb.items()}
+        tc = time.perf_counter()
         for d, st in eng.states.items():
             r = _Res()
             r.t0 = st.spec.cycle_rows(k)[0]
             an.finish(st, k, hb, r)
-        host.append(1e3 * (time.perf_counter() - a))
+        te = time.perf_counter()
+        host.append(1e3 * (te - a))
+        hooks.append((1e3 * (ta - a), 1e3 * (tb - ta), 1e3 * (tc - tb), 1e3 * (te - tc)))
         torch.cuda.synchronize()
         for d, evs in gpu.gpu_ms.items():
             for name, e0, e1 in evs:
@@ -230,5 +235,8 @@ def test_gpu_cost_production_shapes():
     print(f"\nannulus GPU cost, half {half} ({imgs} images/cycle), {torch.cuda.get_device_name()}:")
     print("\n".join(rows))
     print(f"  total {tot:.2f} ms/cycle = {1e3 * tot / imgs:.3f} us/image; host (all phases) "
-          f"median {np.median(host[2:]):.2f} ms/cycle")
+          f"median {np.median(host[2:]):.2f} ms/cycle (incl. the D2H wait for the GPU)")
+    hk = np.median(np.array(hooks[2:]), axis=0)
+    print(f"  host per phase (median ms): A launches {hk[0]:.2f}  B launches {hk[1]:.2f}  "
+          f"D2H wait {hk[2]:.2f}  C decode {hk[3]:.2f}")
     assert tot < 60.0

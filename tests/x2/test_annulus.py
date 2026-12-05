@@ -155,6 +155,26 @@ def test_annulus_beams_peak_at_source(col, row):
     assert ann.allowed()[i + ann.H, j + ann.H]
 
 
+def test_gemm_weights_equal_irfft_twin():
+    """The GPU's GEMM formulation of R2 (beam_gemm_weights) is the twin's irfft."""
+    from dsart.x2.search.annulus import (beam_gemm_weights, beams_from_uv_np,
+                                         point_source_stream_values)
+    ann = _ann()
+    rng = np.random.default_rng(3)
+    A1 = ann.csr.n_active
+    uv = rng.normal(size=(6, A1)) + 1j * rng.normal(size=(6, A1))
+    uv[0] = _direct_uv(ann.csr, _weighted(point_source_stream_values(_vm(), 330.0, 70.0)))
+    ref = beams_from_uv_np(uv, ann).astype(np.float64)
+    sx = 1.0 / 16
+    gw = beam_gemm_weights(ann, sx=sx, nb_pad=512)
+    assert gw["k0p"] % 8 == 0 and gw["k1p"] % 8 == 0 and gw["nbp"] == 512
+    ri = np.stack([uv.real, uv.imag], axis=-1).reshape(6, 2 * A1) * sx
+    e2 = gw["e2"]
+    got = np.stack([ri[:, :e2] @ gw["W"][0][:e2], ri[:, e2:] @ gw["W"][1][:2 * A1 - e2]], axis=1)
+    assert np.all(gw["W"][0][e2:] == 0) and np.all(got[..., ann.NB:] == 0)
+    np.testing.assert_allclose(got[..., :ann.NB], ref, atol=2e-5 * np.abs(ref).max())
+
+
 @pytest.mark.parametrize("col,row", [(90, 150), (128, 129), (40, 200), (230, 30)])
 def test_full_disc_matches_image_pixel(col, row):
     """Full-disc mode in the box: the co-add peak pixel == the box image's peak pixel."""
