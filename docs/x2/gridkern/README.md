@@ -126,3 +126,44 @@ Not measured here (estimates):
 - K1 linear in entries for weighted multi-cell entries
 - corr-side cost of the baselines pack (CP1 numbers not on h23)
 - GPU memory (code ring −23% with V; K1 scratch +8%)
+
+## Alternative: per-arm fan beams co-added in 2-D (`study7.py`, 2026-12-05)
+
+**Question (user):** form delay beams across the whole primary beam from the EW arm (resolving l)
+and the NS arm (resolving m), detect and dedisperse them, and co-add one EW and one NS beam per
+pixel of a 2-D grid that is a circle out to the 10 % point of the primary beam. The arms add
+incoherently, but there is no gridding taper and the field is bigger. How does the FRB rate
+compare with the KB plan?
+
+The model uses the same Euclidean rate and Gaussian primary beam as above, with matched arm
+weights. Dropping the 1645 EW×NS cross baselines leaves S/N
+`sqrt(47·46 + 35·34) / sqrt(82·81) = 0.710` at a beam peak, which is ×0.599 in rate. The circle
+(r = 2.88°) holds 0.968 of the full-PB rate; the box holds 0.717. The positions are the design
+positions; production imaging uses the same cal-blob E/N, so any real pad scatter hurts both
+schemes alike and does not change the comparison.
+
+**Pixel scalloping, which the gridding numbers above leave out.** Those numbers put the source on a
+pixel centre. With the source anywhere inside a 45" pixel, the natural-weighted T PSF gives
+<s^1.5> = **0.831** (worst corner 0.68). The fan co-add on the same 45" grid gives 0.554 / 0.599 =
+0.925, because the arm terms add (there is no product of two sincs) and the fan beams are wider
+(EW 1.37', NS 2.11').
+
+Rate relative to a perfect image of the full primary beam, with both schemes charged the same 45"
+sampling:
+
+| scheme | rate |
+| --- | --- |
+| today, nearest-cell imaging in the box | 0.806 × 0.831 × 0.717 = **0.480** |
+| KB 1.75 × 1.75 imaging in the box (the plan) | 0.943 × 0.831 × 0.717 = **0.562** |
+| fan beams co-added, circle to the 10 % point | 0.554 × 0.968 = **0.536** (×0.95 of KB) |
+| hybrid: KB in the box + fan co-add in the annulus | 0.562 + 0.554 × 0.251 = **0.701** (×1.25 of KB) |
+
+Fan grid options: 45" spacing needs 461 + 461 beams and 166k co-add pixels (the image searches
+62.5k). The legacy 1' spacing (256 + 256 beams there) gives 0.506, and half-FWHM spacing gives
+0.534.
+
+Takeaways: the fan co-add roughly breaks even with the KB plan. The FoV gain (×1.35) almost
+exactly cancels the incoherent-arm loss (×0.599 vs ×0.943 × 0.831 = ×0.784). It wins only
+outside the box, which is why the hybrid is ×1.25. The 45" pixel scalloping (×0.831) is an
+uncosted term the same size as the gridding taper; finer pixels or peak interpolation would cut it
+for any imaging scheme.
