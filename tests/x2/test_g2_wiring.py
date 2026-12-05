@@ -1,6 +1,7 @@
 """G2 production wiring of the 2x op-point (CPU, no GPU, no etcd, nothing executed).
 
-The repo 2x set rendered for ``2x-gridded-ns4-cint4`` + its v3 plan exactly as
+The repo 2x set rendered for the production op-point ``2x-baselines-ns4-cint4`` and its
+rollback ``2x-gridded-ns4-cint4`` (each test runs on both) + the v3 plan exactly as
 ``push_dsart_to_etcd.py --opoint`` renders it, then expanded per routine by
 ``dsart_rt``'s own token substitution (CN / CHGROUP / CALSB / CUSTOMDEC / SPL_*,
 hostargs) for sample hosts:
@@ -40,7 +41,6 @@ dsart_rt = pytest.importorskip("dsart.services.dsart_rt")       # needs dsautils
 REPO = Path(__file__).resolve().parents[2]
 CONFIGS = REPO / "configs"
 FIX = REPO / "tests" / "fixtures" / "x2" / "dsa110_antpos.npz"
-OPID = "2x-gridded-ns4-cint4"
 PROD_CAL = "/home/ubuntu/proj/dsa110-shell/dsa110-xengine/utils/antennas.out"
 DEC = "71.63"
 CORR_HOSTS = {"lxd110h03": 3, "lxd110h06": 6, "lxd110h22": 22}
@@ -53,15 +53,19 @@ SUBST_TOKENS = ("CUSTOMDEC", "CHGROUP", "CALSB", "SPL_INTEGRATION_S", "SPL_NFREQ
 # ------------------------------------------------------------------ fixtures
 
 
-@pytest.fixture(scope="module")
-def env(tmp_path_factory):
+@pytest.fixture(scope="module", params=(opr.PRODUCTION_OPOINT,) + opr.ROLLBACK_OPOINTS)
+def env(request, tmp_path_factory):
+    """The rendered set of the production op-point (2x-baselines-ns4-cint4 since gridkern
+    K9) and of its rollback (2x-gridded-ns4-cint4, the G2 op-point): every test runs on
+    both."""
+    opid = request.param
     d = tmp_path_factory.mktemp("g2w")
     assert "CN" not in str(d)                       # dsart_rt would substitute it
-    op = opoint_from_id(OPID)
+    op = opoint_from_id(opid)
     plan = build_tiered_plan_for_opoint(op)
     plan_path = d / "plan_ns4.npz"
     plan.to_npz(plan_path)
-    rendered = opr.render_repo_set(OPID, CONFIGS, plan=plan, plan_path=str(plan_path))
+    rendered = opr.render_repo_set(opid, CONFIGS, plan=plan, plan_path=str(plan_path))
     base = {inst: yaml.safe_load((CONFIGS / fname).read_text())
             for inst, fname in opr.CONFIG_FILES.items() if inst in opr.INSTANCES}
     # a cal blob with the fixture's E/N (corr_setup_96 station order; no sibling yaml, so the
@@ -75,7 +79,7 @@ def env(tmp_path_factory):
     cal.parent.mkdir()
     blob.tofile(cal)
     return dict(op=op, plan=plan, plan_path=plan_path, rendered=rendered, base=base, cal=cal,
-                dir=d)
+                dir=d, opid=opid)
 
 
 def _orch(cn: int, host: str):
@@ -158,7 +162,7 @@ def _bad_tokens(tokens):
 
 @pytest.mark.parametrize("inst,hosts", [("pipeline_rt", CORR_HOSTS), ("search_rt", SEARCH_HOSTS)])
 def test_every_routine_expands_cleanly_and_parses(env, inst, hosts):
-    rep = opr.validate_set(env["rendered"], OPID)
+    rep = opr.validate_set(env["rendered"], env["opid"])
     assert rep.ok, rep.summary()                    # what the push / Start control check
     parsed = 0
     for r in _routines(env, inst):
@@ -180,7 +184,7 @@ def test_search_routines_parse_to_the_2x_services(env):
         idx = SEARCH_NODES.index(f"n{cn:02d}")
         argv, envs = _argv(env, "search_rt", "search_rx", host, cn)
         ns = _parse(*_module_argv(argv))
-        assert (ns.ring_version, ns.opoint, ns.node_index, ns.mon_cn) == (4, OPID, idx, cn)
+        assert (ns.ring_version, ns.opoint, ns.node_index, ns.mon_cn) == (4, env["opid"], idx, cn)
         assert ns.bind_host == DATA_IP[cn] and ns.shm_name == f"/dsart-rxring-{cn}"
         assert (ns.port_base, ns.n_ports, ns.rx_threads) == (6625, 16, 4)
         assert ns.plan_id == f"0x{plan.plan_id:016x}" and str(ns.plan) == str(env["plan_path"])
@@ -192,7 +196,7 @@ def test_search_routines_parse_to_the_2x_services(env):
             assert mod == "dsart.services.search_compute"
             ns = _parse(mod, margs)                 # --opoint 2x-* -> dsart.x2.search.service
             assert hasattr(ns, "fft_mode") and not hasattr(ns, "n_corr")   # the 2x parser
-            assert (ns.opoint, ns.search_node_id, ns.gpu_half) == (OPID, cn, g)
+            assert (ns.opoint, ns.search_node_id, ns.gpu_half) == (env["opid"], cn, g)
             assert ns.shm_name == f"/dsart-rxring-{cn}" and ns.ring_access == "pread"
             assert (ns.fft_mode, ns.bank, ns.k1, ns.k3b) == ("fused", "b3x", "staged", "reg")
             assert ns.antpos_path == PROD_CAL and ns.obs_dec_deg == float(DEC)
@@ -203,6 +207,44 @@ def test_search_routines_parse_to_the_2x_services(env):
             assert ns.mjd_epoch == "capture" and ns.mjd_at_native_0 == 0.0
             assert ns.cutout_bind_host == DATA_IP[cn] and ns.device == "cuda:0"
             assert envs["CUDA_VISIBLE_DEVICES"] == str(g)
+
+
+def test_the_two_halves_do_not_diverge(env):
+    """search_compute_0/1 carry the same arguments except --gpu-half (and the GPU pin /
+    spawn stagger): a value set on one half only would split the search."""
+    sr = env["rendered"]["search_rt"]
+    r0, r1 = (next(r for r in sr["routines"] if r["name"] == f"search_compute_{g}")
+              for g in (0, 1))
+    t0, t1 = shlex.split(r0["args"]), shlex.split(r1["args"])
+    for g, t in ((0, t0), (1, t1)):
+        i = t.index("--gpu-half")
+        assert t[i + 1] == str(g)
+        del t[i:i + 2]
+    assert t0 == t1
+    assert r0["hostargs"] == r1["hostargs"] and r0["cmd"] == r1["cmd"]
+    e0, e1 = dict(r0["env"]), dict(r1["env"])
+    assert (e0.pop("CUDA_VISIBLE_DEVICES"), e1.pop("CUDA_VISIBLE_DEVICES")) == ("0", "1")
+    assert e0 == e1
+
+
+def test_gridkern_flags_parse_to_one_engine_config(env):
+    """The owner-kernel / overlap / annulus flags (gridkern PLAN K7) parse on every search
+    host to a valid kernel and EngineConfig, the same for both halves; on the gridded
+    rollback the effective kernel is nearest and the annulus off whatever the set says."""
+    from dsart.x2.search import service as xs
+    for host, cn in SEARCH_HOSTS.items():
+        got = []
+        for g in (0, 1):
+            argv, _ = _argv(env, "search_rt", f"search_compute_{g}", host, cn)
+            ns = _parse(*_module_argv(argv))
+            ok = xs.owner_kernel_from_args(ns)
+            ok, mode, _notes = xs.effective_kbring(env["op"], ok, ns.annulus)
+            cfg = xs.engine_config_from_args(ns, annulus_mode=mode)
+            assert cfg.annulus_mode in xs.ANNULUS_MODES and cfg.dm_order in xs.DM_ORDERS
+            got.append((ok, cfg))
+            if env["op"].value_kind != "baselines":
+                assert ok.is_nearest and mode == "off"
+        assert got[0] == got[1], host
 
 
 def test_corr_fast_routine_runs_the_2x_path(env, monkeypatch):
@@ -216,7 +258,7 @@ def test_corr_fast_routine_runs_the_2x_path(env, monkeypatch):
         margs = [str(env["cal"]) if a == PROD_CAL else a for a in margs]
         assert cfi.main(margs) == 0 and cap
         cfg, kw = cap["cfg"], cap["kw"]
-        assert kw["opoint"] == OPID and kw["plan_id"] == f"0x{env['plan'].plan_id:016x}"
+        assert kw["opoint"] == env["opid"] and kw["plan_id"] == f"0x{env['plan'].plan_id:016x}"
         assert kw["transport_tx_mode"] == "v2" and kw["x2_epoch"] == "capture"
         assert kw["x2_tx_burst_bytes"] == 16384 and kw["x2_block0"] == 0   # 0 = capture epoch
         assert kw["x2_tx_bind_host"].startswith("10.41.0.")
@@ -319,7 +361,7 @@ def test_dsart_rt_mechanics(env):
         for v3 in ("--n-corr", "--n-filled", "--t-buf-samples", "--bytes-per-cell",
                    "--n-coarse-dm", "--ring4-spec", "--config-yaml", "--enable-cube-dump"):
             assert v3 not in toks, (r.name, v3)
-        assert toks[toks.index("--opoint") + 1] == OPID
+        assert toks[toks.index("--opoint") + 1] == env["opid"]
     rx = next(r for r in _routines(env, "search_rt") if r.name == "search_rx")
     assert "--ring-version 4" in rx.args
 
@@ -469,7 +511,7 @@ def test_search_rx_v4_argument_guards(env):
     with pytest.raises(ValueError, match="plan_id"):
         srx._spec_from_args(bad)
     assert srx.main(["--bind-host", "127.0.0.1", "--shm-name", "/dsart-x2-g2w-none",
-                     "--opoint", OPID]) == 2          # a 2x op-point never runs the v3 ring
+                     "--opoint", env["opid"]]) == 2          # a 2x op-point never runs the v3 ring
 
 
 def test_2x_service_checks_time_units_before_anything_else(env):

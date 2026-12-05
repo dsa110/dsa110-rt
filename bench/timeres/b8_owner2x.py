@@ -9,7 +9,7 @@ Subcommands (exit 0 = every gate passed, 1 = a gate failed, 2 = error):
                                 K1/K3b compile for sm_75 (no launch); CPU twins and the
                                 TRITON_INTERPRET runs agree with their references.
   kernels --fft cufft,warp --k3b box,b3x[,v1,fused] --k1 triton,staged --k1-formats all
-          --check-1x-csr
+          --check-1x-csr [--owner-kernel kb --owner-kernel-support 1.75,1.75 --antpos-npz P]
                                 GPU: us/image per kernel (K0, H2D, K1 per variant, FFT per
                                 variant, Layer-1, K3b per bank x implementation, top-k) per
                                 format; every (K1, FFT, K3b) chain total vs the 4.8 us/image
@@ -31,6 +31,15 @@ Subcommands (exit 0 = every gate passed, 1 = a gate failed, 2 = error):
                                 bounded lag, no lag-recovery seek, host <= 30 ms/cycle;
                                 exit 0 if some variant passes on every half. rx-v4 waits for
                                 the ring (attach) and the first data, stops when data stop.
+                                gridkern/PLAN.md variants (service.add_kbring_arguments, the
+                                same flags and wiring as the search half): --owner-kernel
+                                nearest|kb --owner-kernel-support WU,WV --owner-kernel-beta,
+                                --fetch-threads/--fetch-chunks/--[no-]prefetch-next/--dm-order/
+                                --[no-]layer1-device, --annulus off|shadow|emit; --tag B<n>.
+                                Each record adds wall_ms_p50, gpu_mem_peak_mb, the settings
+                                used, overlap/annulus status and plan_gate_ok (p50 <= 171 ms,
+                                p99 <= 181 ms, no seek). bench/timeres/kbring_matrix.sh runs
+                                the PLAN §6 matrix B0-B6.
   teardown                      remove this bench's /dev/shm/dsart-x2-* and temp files.
 
 All JSON goes under --out (a directory). Runs only from the node test copy.
@@ -317,6 +326,18 @@ def _steps(op) -> tuple:
     return s_main, s_heavy
 
 
+def _kbring_inputs(a, op, vm) -> tuple:
+    """``(DmInputs, OwnerKernel, notes)`` for the bench exactly as the service builds them
+    (``service.build_dm_inputs`` with the effective owner kernel: nearest on a gridded
+    op-point). Without the gridkern flags on ``a``: today's inputs."""
+    from dsart.x2.search import service as xs
+    from dsart.x2.search.owner_kernel import NEAREST
+
+    okern = xs.owner_kernel_from_args(a) if hasattr(a, "owner_kernel") else NEAREST
+    okern, _mode, notes = xs.effective_kbring(op, okern, getattr(a, "annulus", "off"))
+    return xs.build_dm_inputs(vm, op, okern), okern, notes
+
+
 def _cuda_ms(fn, reps: int = 5) -> float:
     import torch
     fn()
@@ -402,7 +423,6 @@ def cmd_kernels(a) -> int:
     from dsart.x2.search.k3b_fused import k3b_fused
     from dsart.x2.search.k3b_reg import k3b_reg
     from dsart.x2.search.kernels_triton import csr_tensors, k1_combine, k3b_detect
-    from dsart.x2.search.valuemap import dm_inputs_from_value_map
 
     out = Path(a.out)
     res = []
@@ -474,9 +494,8 @@ def cmd_kernels(a) -> int:
         us = dict(k1={}, fft={}, k3b=dict(common["k3b"]), l1=common.get("l1", 0.0),
                   topk=common.get("topk", 0.0))
         try:
-            op, vm = _value_map(fid)
-            sm, sh = _steps(op)
-            inp = dm_inputs_from_value_map(vm, s_main=sm, s_heavy=sh, bits_main=op.bits_main)
+            op, vm = _value_map(fid, a.antpos_npz, a.dec_deg)
+            inp, okern, _notes = _kbring_inputs(a, op, vm)
             loads = _half_loads(_plan_for(op))
             wh = max(loads, key=lambda h: loads[h]["images_per_cycle"])
             img_per_s = loads[wh]["images_per_cycle"] / CYCLE_S
@@ -558,6 +577,7 @@ def cmd_kernels(a) -> int:
                              and np.array_equal(sub_[..., 1], tw.imag))
                 us["k1"][v] = 1e3 * ms / (F * n_t)
                 res.append(dict(check="k1", format=fid, variant=v, us_per_image=us["k1"][v],
+                                owner_kernel=okern.label(),
                                 bit_exact_vs_twin=exact, n_fdm=F, spread=geom.spread,
                                 win_w=geom.win_w, entry_chunk=geom.ec,
                                 csr=inp.csr.summary(), status="ok" if exact else "fail"))
@@ -600,6 +620,7 @@ def cmd_kernels(a) -> int:
                 best = min(chains, key=lambda c: c["total_us"])
                 summary[fid] = dict(best={k: best[k] for k in ("k1", "fft", "k3b", "total_us",
                                                                 "gpu_duty", "status")},
+                                    owner_kernel=okern.label(),
                                     combos={f"{c['k1']}/{c['fft']}/{c['k3b']}":
                                             dict(total_us=round(c["total_us"], 3),
                                                  gpu_duty=round(c["gpu_duty"], 3))
@@ -1002,23 +1023,52 @@ def _stage_us(stage_ms: dict, images: int) -> dict:
 
 def run_half(a, half: int, k1: str, k3b: str, seconds: float, part: Path) -> dict:
     """One owner half on this process's GPU for ``seconds`` of data."""
-    from dsart.x2.search.engine import EngineConfig, OwnerEngine
+    import dataclasses
+
+    from dsart.x2.search import service as xs
+    from dsart.x2.search.engine import OwnerEngine
     from dsart.x2.search.geometry import owner_plan_from_tiered
     from dsart.x2.search.ring import RingV4Source
     from dsart.x2.search.service import CycleScheduler
-    from dsart.x2.search.valuemap import dm_inputs_from_value_map
 
     op, vm = _value_map(a.opoint, a.antpos_npz, a.dec_deg)
     plan = _plan_for(op, a.plan)
     oplan = owner_plan_from_tiered(plan, half=half)
-    sm, sh = _steps(op)
-    inp = dm_inputs_from_value_map(vm, s_main=sm, s_heavy=sh, bits_main=op.bits_main)
+    # gridkern wiring exactly as the service: owner kernel (nearest on gridded), the
+    # Phase O overlap flags and the annulus mode into EngineConfig, DmInputs.annulus
+    inp, okern, notes = _kbring_inputs(a, op, vm)
+    _ok, ann_mode, _n = xs.effective_kbring(op, okern, a.annulus)
+    cfg = xs.engine_config_from_args(
+        a, backend="gpu" if not a.cpu else "cpu", fft_mode=a.fft_mode,
+        families=("b3x",) if a.bank == "b3x" else ("b",), n_grid=256, wait_timeout_s=5.0,
+        k1_impl=k1, k3b_impl=k3b, annulus_mode=ann_mode)
+    ann_err = "; ".join(n for n in notes if "--annulus" in n)
+    if cfg.annulus_mode != "off":
+        ann_dir = a.annulus_dir if a.annulus_dir != xs.DEFAULT_ANNULUS_DIR else str(
+            Path(a.out) / "annulus" / f"half{half}")
+        ann, why = xs.build_annulus_inputs(vm, inp, op, mode=cfg.annulus_mode,
+                                           n1=cfg.annulus_n1, r_px=cfg.annulus_r_px,
+                                           out_dir=ann_dir)
+        if ann is None:
+            ann_err = why
+            cfg = dataclasses.replace(cfg, annulus_mode="off")
+        else:
+            inp = dataclasses.replace(inp, annulus=ann)
     inputs = {s.d: inp for s in oplan.dms}
     head = dict(half=half, opoint=a.opoint, k1=k1, k3b=k3b, input=a.input,
                 plan_id=str(getattr(plan, "plan_id", "")), n_dm=len(oplan.dms),
                 dms=oplan.summary()["dms"], images_per_cycle=int(
                     sum(s.n_fdm * s.hop for s in oplan.dms)))
     head["images_per_s"] = head["images_per_cycle"] / CYCLE_S
+    head.update(tag=a.tag, owner_kernel=okern.label(),
+                owner_kernel_requested=getattr(a, "owner_kernel", "nearest"),
+                owner_id=str(getattr(inp.csr, "owner_id", None) or inp.csr.pattern_id),
+                csr=inp.csr.summary(), kbring_notes=notes,
+                fetch_threads=cfg.fetch_threads, fetch_chunks=cfg.fetch_chunks,
+                prefetch_next=cfg.prefetch_next, dm_order=cfg.dm_order,
+                layer1_device=cfg.layer1_device, annulus_mode=cfg.annulus_mode,
+                annulus_requested=a.annulus, annulus_error=ann_err,
+                annulus_n1=cfg.annulus_n1, annulus_r_px=cfg.annulus_r_px)
     if a.input == "synthetic-ring":
         drop = []
         for tok in [t for t in str(a.dropout_streams).split(",") if t]:
@@ -1034,9 +1084,6 @@ def run_half(a, half: int, k1: str, k3b: str, seconds: float, part: Path) -> dic
                                  access=a.ring_access, attach_timeout_s=a.attach_timeout_s)
         ring.validate(oplan, inputs, vmap=vm)
         head["ring_access"] = ring.access
-    cfg = EngineConfig(backend="gpu" if not a.cpu else "cpu", fft_mode=a.fft_mode,
-                       families=("b3x",) if a.bank == "b3x" else ("b",), n_grid=256,
-                       wait_timeout_s=5.0, k1_impl=k1, k3b_impl=k3b)
     from dsart.x2.search.service import prime_engine
     head["prime"] = prime_engine(oplan, inputs, cfg, cycles=a.prime_cycles)
     eng = OwnerEngine(oplan, inputs, ring, cfg)
@@ -1083,6 +1130,10 @@ def run_half(a, half: int, k1: str, k3b: str, seconds: float, part: Path) -> dic
             break
     out = dict(head, final=True, stop=stop, **_half_summary(rec, stage_ms, images, sched, ring))
     out["startup_skipped_cycles"] = int(getattr(sched, "n_startup_skipped", 0))
+    # gridkern: Phase O / R engine status (when the engine has them) + GPU memory peak
+    out["overlap_status"] = xs._status_call(eng, "overlap_status")
+    out["annulus_status"] = xs._status_call(eng, "annulus_status")
+    out.update(_gpu_mem(a))
     if hasattr(ring, "valid_mask"):
         # after the run (the dense reference costs ~13 ms per DM-cycle): the
         # engine's valid fraction == the ring's mask, and every candidate of a
@@ -1101,6 +1152,21 @@ def run_half(a, half: int, k1: str, k3b: str, seconds: float, part: Path) -> dic
     if hasattr(ring, "close"):
         ring.close()
     return out
+
+
+def _gpu_mem(a) -> dict:
+    """``gpu_mem_peak_mb`` (torch.cuda.max_memory_allocated over the process: priming and
+    the live engine) and the caching allocator's reserved peak; {} on the CPU path."""
+    if getattr(a, "cpu", False):
+        return {}
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return {}
+        return dict(gpu_mem_peak_mb=float(torch.cuda.max_memory_allocated()) / 2 ** 20,
+                    gpu_mem_reserved_peak_mb=float(torch.cuda.max_memory_reserved()) / 2 ** 20)
+    except Exception as exc:                                     # noqa: BLE001
+        return dict(gpu_mem_error=repr(exc)[:200])
 
 
 def _half_summary(rec, stage_ms, images, sched, ring) -> dict:
@@ -1123,6 +1189,9 @@ def _half_summary(rec, stage_ms, images, sched, ring) -> dict:
         fan = {int(d): ring.fan_in(d) for d in ring.dms()}
     return dict(n_cycles=len(rec), gpu_duty=duty, host_phase_ms=phase,
                 wall_ms_p99=float(np.percentile(wall, 99)) if wall.size else 0.0,
+                wall_ms_p50=float(np.percentile(wall, 50)) if wall.size else 0.0,
+                host_ms_p50=float(np.percentile(np.maximum(wall - gpu, 0), 50))
+                if wall.size else 0.0,
                 gpu_ms_mean=float(gpu.mean()) if gpu.size else 0.0,
                 gpu_duty_p99=float(np.percentile(gpu, 99) / (1e3 * CYCLE_S)) if gpu.size else 0.0,
                 host_ms_p99=host, lag_ms_max=float(lag.max(initial=0)),
@@ -1154,7 +1223,35 @@ def _engine_gate(h: dict) -> dict:
                 lag_ms_max=h["lag_ms_max"], lag_recovery_seeks=h["lag_recovery_seeks"],
                 stage_us_per_image=h["stage_us_per_image"],
                 chain_us_per_image=h["chain_us_per_image"], gate_us=CHAIN_GATE_US,
-                status="ok" if ok else "fail")
+                status="ok" if ok else "fail", **_kbring_record(h))
+
+
+#: gridkern/PLAN.md §0 wall-clock gates (worst half): p99 <= 181 ms, p50 <= 0.85 x cycle.
+PLAN_WALL_P99_MS, PLAN_WALL_P50_MS = 181.0, 171.0
+#: Additive gridkern keys copied from a half's JSON into its b8_engine.json record.
+KBRING_KEYS = ("tag", "wall_ms_p50", "host_ms_p50", "gpu_mem_peak_mb", "gpu_mem_reserved_peak_mb",
+               "owner_kernel", "owner_kernel_requested", "owner_id", "fetch_threads",
+               "fetch_chunks", "prefetch_next", "dm_order", "layer1_device", "annulus_mode",
+               "annulus_requested", "annulus_error", "overlap_status", "annulus_status",
+               "kbring_notes")
+
+
+def _kbring_record(h: dict) -> dict:
+    """Additive keys of a b8_engine.json record (existing keys and the gate unchanged):
+    p50 wall, GPU memory peak, the settings actually used, the Phase O / R status and the
+    PLAN.md wall gate (``plan_gate_ok``: p50 <= 171 ms, p99 <= 181 ms, no seek)."""
+    out = {k: h[k] for k in KBRING_KEYS if k in h}
+    csr = h.get("csr") or {}
+    if "n_entries" in csr:
+        out["csr_entries"] = csr["n_entries"]
+    p50, p99 = h.get("wall_ms_p50"), h.get("wall_ms_p99")
+    if p50 is not None and p99 is not None and h.get("n_cycles", 0) > 0:
+        out["plan_gate"] = dict(wall_p50_ms=p50, wall_p50_max_ms=PLAN_WALL_P50_MS,
+                                wall_p99_ms=p99, wall_p99_max_ms=PLAN_WALL_P99_MS,
+                                seeks=h.get("lag_recovery_seeks"))
+        out["plan_gate_ok"] = bool(p50 <= PLAN_WALL_P50_MS and p99 <= PLAN_WALL_P99_MS
+                                   and h.get("lag_recovery_seeks", 1) == 0)
+    return out
 
 
 def cmd_engine(a) -> int:
@@ -1168,8 +1265,7 @@ def cmd_engine(a) -> int:
         run_half(a, int(a.half), k1, k3b, float(a.seconds),
                  out / "halves" / f"{k1}_{k3b}_half{a.half}.json")
         return EXIT_OK
-    halves = ([int(h) for h in a.halves.split(",") if h != ""] if a.halves else
-              [a.half_base + i for i in range(len([g for g in a.gpus.split(",") if g != ""]))])
+    halves = _resolve_halves(a)
     gpus = [g for g in a.gpus.split(",") if g != ""]
     if len(gpus) < len(halves):
         raise SystemExit(f"{len(halves)} halves need {len(halves)} GPUs (--gpus {a.gpus})")
@@ -1177,7 +1273,9 @@ def cmd_engine(a) -> int:
     seconds = 60.0 * a.minutes / max(1, len(variants))
     summary = dict(opoint=a.opoint, input=a.input, halves=halves, minutes=a.minutes,
                    variants=[f"{k1}:{k3b}" for k1, k3b in variants], gate_us=CHAIN_GATE_US,
-                   duty_aim=DUTY_AIM, duty_gate=DUTY_GATE, results=[], final=False)
+                   duty_aim=DUTY_AIM, duty_gate=DUTY_GATE, results=[], final=False,
+                   tag=a.tag, plan=a.plan, kbring_args=_kbring_child_args(a),
+                   plan_wall_p50_max_ms=PLAN_WALL_P50_MS, plan_wall_p99_max_ms=PLAN_WALL_P99_MS)
     _atomic_json(out / "b8_engine.json", summary)
     no_data = False
     for k1, k3b in variants:
@@ -1216,6 +1314,23 @@ def cmd_engine(a) -> int:
     return EXIT_OK if passing else EXIT_GATE
 
 
+def _resolve_halves(a) -> list:
+    """``--halves``: a list, ``worst`` (the most loaded half), ``worst-node`` (the node pair
+    2j, 2j+1 with the most images per cycle) or empty (``--half-base`` + GPU index)."""
+    n_gpu = len([g for g in a.gpus.split(",") if g != ""])
+    if a.halves in ("worst", "worst-node"):
+        from dsart.x2.opoint import opoint_from_id
+        loads = _half_loads(_plan_for(opoint_from_id(a.opoint), a.plan))
+        if a.halves == "worst":
+            return [max(loads, key=lambda h: loads[h]["images_per_cycle"])]
+        j = max(range(len(loads) // 2), key=lambda j: loads[2 * j]["images_per_cycle"]
+                + loads[2 * j + 1]["images_per_cycle"])
+        return [2 * j, 2 * j + 1]
+    if a.halves:
+        return [int(h) for h in a.halves.split(",") if h != ""]
+    return [a.half_base + i for i in range(n_gpu)]
+
+
 def _child_args(a) -> list:
     args = ["--opoint", a.opoint, "--input", a.input, "--out", a.out, "--fft-mode", a.fft_mode,
             "--bank", a.bank, "--ring-access", a.ring_access,
@@ -1231,7 +1346,23 @@ def _child_args(a) -> list:
                       ("--antpos-npz", a.antpos_npz)):
         if val:
             args += [flag, val]
-    return args + (["--cpu"] if a.cpu else [])
+    return args + (["--cpu"] if a.cpu else []) + _kbring_child_args(a)
+
+
+def _kbring_child_args(a) -> list:
+    """The gridkern flags of the parent, for its per-half children (unset stays unset)."""
+    args = ["--owner-kernel", a.owner_kernel, "--owner-kernel-support", a.owner_kernel_support,
+            "--owner-kernel-beta", a.owner_kernel_beta, "--annulus", a.annulus,
+            "--annulus-dir", a.annulus_dir, "--tag", a.tag]
+    for flag, val in (("--fetch-threads", a.fetch_threads), ("--fetch-chunks", a.fetch_chunks),
+                      ("--dm-order", a.dm_order), ("--annulus-n1", a.annulus_n1),
+                      ("--annulus-r-px", a.annulus_r_px)):
+        if val is not None:
+            args += [flag, str(val)]
+    for flag, val in (("prefetch-next", a.prefetch_next), ("layer1-device", a.layer1_device)):
+        if val is not None:
+            args.append(f"--{flag}" if val else f"--no-{flag}")
+    return args
 
 
 def cmd_teardown(a) -> int:
@@ -1246,6 +1377,13 @@ def cmd_teardown(a) -> int:
             pass
     print(json.dumps(dict(removed=removed)))
     return EXIT_OK
+
+
+def _add_owner_kernel_args(p) -> None:
+    """``--owner-kernel / -support / -beta`` (the service's flags, for ``kernels``)."""
+    p.add_argument("--owner-kernel", default="nearest", choices=("nearest", "kb"))
+    p.add_argument("--owner-kernel-support", default="1.5,1.5", metavar="WU,WV")
+    p.add_argument("--owner-kernel-beta", default="auto", metavar="auto|BU,BV")
 
 
 def main(argv=None) -> int:
@@ -1263,6 +1401,10 @@ def main(argv=None) -> int:
     k.add_argument("--k1-formats", dest="k1_formats", default="all")
     k.add_argument("--check-1x-csr", dest="check_1x_csr", action="store_true")
     k.add_argument("--out", default="b8_out")
+    k.add_argument("--antpos-npz", dest="antpos_npz", default="",
+                   help="antpos npz or production cal blob (default: the test fixture)")
+    k.add_argument("--dec-deg", dest="dec_deg", type=float, default=DEC_DEG)
+    _add_owner_kernel_args(k)
     x = sub.add_parser("compat-1x")
     x.add_argument("--out", default="b8_out")
     x.add_argument("--cycles", type=int, default=4)
@@ -1271,8 +1413,9 @@ def main(argv=None) -> int:
     e = sub.add_parser("engine")
     e.add_argument("--gpus", default="0,1")
     e.add_argument("--halves", default="",
-                   help="owner halves, one per GPU (WS-T fleet-load: 2j,2j+1); default "
-                        "--half-base + GPU index")
+                   help="owner halves, one per GPU (WS-T fleet-load: 2j,2j+1), 'worst' (the "
+                        "plan's most loaded half) or 'worst-node' (its most loaded node pair); "
+                        "default --half-base + GPU index")
     e.add_argument("--input", default=None, choices=("synthetic-ring", "rx-v4"),
                    help="default: rx-v4 when --shm-name is given, else synthetic-ring")
     e.add_argument("--shm-name", "--shm", dest="shm_name", default="", help="ring v4 (WS-T)")
@@ -1306,6 +1449,9 @@ def main(argv=None) -> int:
                    help="synthetic ring: streams of a corr node that stops, e.g. 0-3")
     e.add_argument("--dropout-at-s", dest="dropout_at_s", type=float, default=0.0)
     e.add_argument("--dropout-s", dest="dropout_s", type=float, default=0.0)
+    e.add_argument("--tag", default="", help="variant label recorded in the JSON (e.g. B3)")
+    from dsart.x2.search.service import add_kbring_arguments
+    add_kbring_arguments(e)                  # --owner-kernel*, overlap, --annulus* (service's)
     sub.add_parser("teardown")
     sub.add_parser("_selftest-interp")
     a = ap.parse_args(argv)

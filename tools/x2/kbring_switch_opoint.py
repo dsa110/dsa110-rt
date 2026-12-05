@@ -130,15 +130,15 @@ class DryRunSystemd:
         self._next_pid = 10_000_000
 
     def available(self, timeout: float = 5.0) -> dict[str, Any]:
-        return self.real.available(timeout=timeout)
+        return self.real.available()
 
     def environment(self, unit: str, timeout: float = 5.0) -> str:
-        return self.real.environment(unit, timeout=timeout)
+        return self.real.environment(unit)
 
     def show(self, unit: str, timeout: float = 5.0) -> dict[str, str]:
         if unit in self._sim:
             return dict(self._sim[unit])
-        return self.real.show(unit, timeout=timeout)
+        return self.real.show(unit)
 
     def stop(self, unit: str, timeout: float = 60.0) -> dict[str, Any]:
         self.calls.append(("stop", unit))
@@ -232,7 +232,7 @@ def assume_pushed(overlay: "OverlayStore", target: str, plan_path: str, *,
         "plan_id": sets["search_rt"].get(opr.PLAN_ID_KEY),
         "plan_path": sets["search_rt"].get(opr.PLAN_PATH_KEY), "pushed_utc": "(assumed)",
         "user": getpass.getuser(), "host": socket.gethostname(), "source": "yaml",
-        "git_sha": "(this checkout)"}
+        "git_sha": "(checkout)"}
     out(f"assumed pushed (overlay only): /cnf/opoints/{target}/* rendered from "
         f"{REPO / 'configs'} with plan {sets['search_rt'].get(opr.PLAN_ID_KEY)} "
         f"({', '.join(f'{i} {cdiff.canonical_sha256(sets[i])[:16]}' for i in opr.INSTANCES)})")

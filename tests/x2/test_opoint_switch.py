@@ -617,8 +617,53 @@ def test_control_start_fleet_without_opoint_is_unchanged():
 
 
 def test_start_control_offers_only_the_production_opoint():
-    # user 2026-11-08: 2x is the default and 1x must not look like an option
-    assert osw.OPOINT_CHOICES == (opr.PRODUCTION_OPOINT,)
+    # user 2026-11-08: 2x is the default and 1x must not look like an option; gridkern K9
+    # (2026-12-05): baselines is production, gridded stays selectable as the rollback
+    assert osw.OPOINT_CHOICES == (opr.PRODUCTION_OPOINT,) + opr.ROLLBACK_OPOINTS
+    assert osw.OPOINT_CHOICES == ("2x-baselines-ns4-cint4", "2x-gridded-ns4-cint4")
+    assert not any(c.startswith("1x") for c in osw.OPOINT_CHOICES)
+
+
+@pytest.fixture(scope="module")
+def env_ns4(env2x, tmp_path_factory):
+    """Production (baselines ns4-cint4) and rollback (gridded ns4-cint4) sets rendered with
+    one ns4 plan from the clean h23 configs."""
+    d = tmp_path_factory.mktemp("ns4")
+    plan = build_tiered_plan_for_opoint(opoint_from_id(opr.PRODUCTION_OPOINT))
+    plan_path = d / "plan_ns4.npz"
+    plan.to_npz(plan_path)
+    sets = {sel: opr.render_repo_set(sel, env2x["configs"], plan=plan, plan_path=str(plan_path))
+            for sel in osw.OPOINT_CHOICES}
+    for sel, s in sets.items():
+        rep = opr.validate_set(s, sel)
+        assert rep.ok, (sel, rep.summary())
+    return {"configs": env2x["configs"], "plan": plan, "plan_path": plan_path, "sets": sets}
+
+
+def test_switch_rollback_to_production_and_back_keeps_k(env_ns4):
+    """gridded ns4-cint4 (live) -> baselines ns4-cint4 -> gridded: same K family (no K
+    moves), live configs = the stored set, the record carries the same plan."""
+    prod, rb = opr.PRODUCTION_OPOINT, opr.ROLLBACK_OPOINTS[0]
+    pid = f"0x{env_ns4['plan'].plan_id:016x}"
+    k2x = {opr.K_PREFIX + "dm0500@w0016": {"k": 77.0}}
+    s = _kv_with_sets(env_ns4, live_sel=rb, k=k2x,
+                      active=opr.make_active_record(rb, plan_id=pid,
+                                                    plan_path=str(env_ns4["plan_path"])))
+    sd = FakeSystemd()
+    res = _switch(s, prod, sd, env_ns4)
+    assert res["ok"] and res["switched"], res.get("error")
+    assert (res["from"], res["to"]) == (rb, prod)
+    assert res["k_park"] == {"family": "2x", "parked": 0, "restored": 0}
+    assert s.get_prefix_dicts(opr.K_PREFIX) == k2x
+    for inst in opr.INSTANCES:
+        assert s.kv[opr.LIVE_KEYS[inst]] == env_ns4["sets"][prod][inst]
+        assert s.kv[opr.backup_key(inst)] == env_ns4["sets"][rb][inst]
+    rec = s.kv[opr.ACTIVE_KEY]
+    assert rec["opoint"] == prod and rec["plan_id"] == pid and rec["previous"] == rb
+    res = _switch(s, rb, FakeSystemd(), env_ns4)
+    assert res["ok"] and res["switched"], res.get("error")
+    assert opr.parse_active_record(s.kv[opr.ACTIVE_KEY]) == rb
+    assert s.get_prefix_dicts(opr.K_PREFIX) == k2x
 
 
 def test_banner_and_status(env2x, tmp_path, monkeypatch):

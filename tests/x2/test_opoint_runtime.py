@@ -16,12 +16,16 @@ REPO = Path(__file__).resolve().parents[2]
 CONFIGS = REPO / "configs"
 NS2 = "2x-gridded-ns2-cint4"
 NS4 = "2x-baselines-ns4-cint5"
+PROD = "2x-baselines-ns4-cint4"         # production since 2026-12-05 (gridkern PLAN K9)
+ROLLBACK = "2x-gridded-ns4-cint4"       # the previous production op-point
 NODE_PLAN = "/home/ubuntu/data/dm_plans/dm_plan_2x.npz"
 
 
 @pytest.fixture(scope="module")
 def plans():
-    return {sel: build_tiered_plan_for_opoint(opoint_from_id(sel)) for sel in (NS2, NS4)}
+    out = {sel: build_tiered_plan_for_opoint(opoint_from_id(sel)) for sel in (NS2, NS4)}
+    out[PROD] = out[ROLLBACK] = out[NS4]          # one plan per n_sub (kind / bits: same plan)
+    return out
 
 
 class FakeStore:
@@ -48,10 +52,21 @@ def test_selections():
         assert opr.validate_selection(sel) == sel
     assert opr.config_set_of("1x-legacy") == "1x-legacy"
     assert opr.config_set_of(NS2) == "2x"
-    # the web UI offers the production 2x op-point only; 1x only behind the fallback switch
-    assert opr.PRODUCTION_OPOINT in FORMATS_2X
-    assert opr.ui_selections({}) == (opr.PRODUCTION_OPOINT,)
-    assert opr.ui_selections({opr.FALLBACK_ENV: "1"}) == (opr.PRODUCTION_OPOINT, "1x", "1x-legacy")
+    # the web UI offers the production 2x op-point first, then the 2x rollback; 1x only
+    # behind the fallback switch (gridkern PLAN K9, 2026-12-05: baselines is production)
+    assert opr.PRODUCTION_OPOINT == PROD and opr.PRODUCTION_OPOINT in FORMATS_2X
+    assert opr.ROLLBACK_OPOINTS == (ROLLBACK,) and ROLLBACK in FORMATS_2X
+    assert opr.ui_selections({}) == (PROD, ROLLBACK)
+    assert opr.ui_selections({opr.FALLBACK_ENV: "1"}) == (PROD, ROLLBACK, "1x", "1x-legacy")
+    assert opr.ui_selections({opr.FALLBACK_ENV: "0"}) == (PROD, ROLLBACK)
+    for sel in opr.ui_selections({opr.FALLBACK_ENV: "1"}):
+        assert sel in opr.UI_SELECTIONS
+    # production and rollback: same n_sub / bits / time units / K family, kind differs
+    p, r = opr.op_of(PROD), opr.op_of(ROLLBACK)
+    assert (p.value_kind, r.value_kind) == ("baselines", "gridded")
+    assert (p.n_sub, p.bits_main, p.t_ext_us, p.chan_sum_factor) == \
+        (r.n_sub, r.bits_main, r.t_ext_us, r.chan_sum_factor)
+    assert opr.k_family_of(PROD) == opr.k_family_of(ROLLBACK) == "2x"
     assert opr.op_of("1x-legacy") is OPPOINT_1X
     assert opr.op_of(NS4).n_sub == 4 and opr.op_of(NS4).value_kind == "baselines"
     assert opr.k_family_of("1x-legacy") == "1x" and opr.k_family_of(NS4) == "2x"
@@ -243,6 +258,9 @@ def test_render_context_from_opoint_and_plan(plans):
 
 
 def test_check_plan_for(plans):
+    assert opr.check_plan_for(PROD, plans[PROD]) == []
+    assert opr.check_plan_for(ROLLBACK, plans[PROD]) == []                # one plan for both
+    assert opr.check_plan_for(PROD, plans[NS2])                           # n_sub differs
     assert opr.check_plan_for(NS2, plans[NS2]) == []
     assert opr.check_plan_for("2x-baselines-ns2-cint4", plans[NS2]) == []   # kind/bits: same plan
     assert opr.check_plan_for(NS2, plans[NS4])                             # n_sub differs
@@ -404,7 +422,7 @@ def test_repo_1x_sets_are_the_unstamped_base_files():
         assert "X2TODO" not in text and "${" not in text
 
 
-@pytest.mark.parametrize("sel", [NS2, NS4])
+@pytest.mark.parametrize("sel", [NS2, NS4, PROD, ROLLBACK])
 def test_repo_2x_template_renders_per_format(sel, plans):
     s = opr.render_repo_set(sel, CONFIGS, plan=plans[sel], plan_path=NODE_PLAN)
     rep = opr.validate_set(s, sel)
@@ -426,6 +444,28 @@ def test_repo_2x_template_renders_per_format(sel, plans):
     cf = s["pipeline_rt"]
     assert opr.routine_arg(cf, "corr_fast", "--n-sub") == str(op.n_sub)
     assert opr.routine_arg(cf, "corr_fast", "--opoint") == sel
+    assert opr.routine_arg(sr, "search_rx", "--opoint") == sel
+    assert s["pipeline_rt"]["opoint_selection"] == s["search_rt"]["opoint_selection"] == sel
+
+
+def test_repo_2x_production_and_rollback_differ_only_in_the_opoint_id(plans):
+    """Switching production <-> rollback changes the format token and the stamps, nothing
+    else (same plan, same template): the rollback is the deployed config with the old
+    corner turn."""
+    a = opr.render_repo_set(PROD, CONFIGS, plan=plans[PROD], plan_path=NODE_PLAN)
+    b = opr.render_repo_set(ROLLBACK, CONFIGS, plan=plans[ROLLBACK], plan_path=NODE_PLAN)
+    for inst in opr.INSTANCES:
+        assert cdiff.canonical_sha256(_swap_ids(b[inst], ROLLBACK, PROD)) == \
+            cdiff.canonical_sha256(a[inst]), inst
+        assert cdiff.canonical_sha256(a[inst]) != cdiff.canonical_sha256(b[inst])
+
+
+def _swap_ids(obj, old, new):
+    if isinstance(obj, dict):
+        return {k: _swap_ids(v, old, new) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_swap_ids(v, old, new) for v in obj]
+    return obj.replace(old, new) if isinstance(obj, str) else obj
 
 
 def test_repo_2x_template_is_self_contained():
