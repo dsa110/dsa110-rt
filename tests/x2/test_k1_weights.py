@@ -357,3 +357,81 @@ def test_gpu_k1_on_the_2x_map(support):
     want = k1_fast(codes, c_v=inp.c_v, offset=inp.offset, csr=csr, shifts=sh[:3], t_lo=700,
                    n_t=2, w_v=wv)
     assert _eq(_as_c(stg[:3, :2]), want)
+
+
+@_gpu
+@pytest.mark.parametrize("support", [(1.5, 1.5), (1.75, 1.75)])
+def test_gpu_engine_equals_cpu_engine_with_a_kb_csr(support):
+    """A KB owner CSR end to end: the same synthetic 2x ring through
+    backend='cpu' (K1 twin) and backend='gpu' (k1_staged_kb, two K1 passes)
+    gives the same sigma and candidates, and the burst is found."""
+    import dataclasses
+
+    from dsart.x2.search.codec import RowFormat
+    from dsart.x2.search.engine import EngineConfig, OwnerEngine
+    from dsart.x2.search.geometry import owner_plan_from_tiers
+    from dsart.x2.search.ring import MemoryRing
+    from dsart.x2.search.synth import Burst, SyntheticSky, make_dm_inputs, random_value_cells
+
+    N, V = 256, 60
+    fa = np.array([50.0, 53.0, 56.0])
+    plan = owner_plan_from_tiers([dict(name="A", t_native=16, coarse=np.array([53.0]), fine=fa,
+                                       f2c=np.zeros(3, int))], half=0, n_sub=1, csf=2,
+                                 n_halves=1)
+    spec = plan.dms[0]
+    fmt = RowFormat("frame2", n_values=V, n_heavy=2, bits=4)
+    cells = random_value_cells(16, V, N, radius=40, seed=1, n_unused=2)
+    ring = MemoryRing({0: fmt}, 16, t_buf=4096)
+    SyntheticSky(plan=plan, cells={0: cells}, formats={0: fmt}, n_grid=N,
+                 bursts=[Burst(d=0, f=1, t=384 + 100, l=100, m=150, amp=1.5)]).fill(
+        ring, spec, 0, 3 * 384)
+    inp = make_dm_inputs(cells, n_grid=N, fmt=fmt, step_main=0.3534, step_heavy=0.1)
+    st, va, ce, wt = synthetic_kb_entries(cells, n_grid=N, support=support, seed=3)
+    kb = csr_from_entries(st, va, ce, wt, n_values=[V] * len(cells), n_grid=N,
+                          fold=inp.csr.fold)
+    inp = dataclasses.replace(inp, csr=kb)
+    out = {}
+    for backend, fmode in (("cpu", "pruned"), ("gpu", "fused")):
+        eng = OwnerEngine(plan, {0: inp}, ring, EngineConfig(
+            n_grid=N, backend=backend, fft_mode=fmode, layer2_n_burnin=0, k1_impl="staged",
+            k3b_impl="reg", k1_fdm_per_pass=2))
+        out[backend] = eng.process_cycle(1, keep_maps=True).per_dm[0]
+    a, b = out["cpu"], out["gpu"]
+    assert np.allclose(a.sigma_applied, b.sigma_applied, rtol=1e-3)
+    ca = {(c.t_tier, c.fdm_local, c.l, c.m) for c in a.candidates}
+    cb = {(c.t_tier, c.fdm_local, c.l, c.m) for c in b.candidates}
+    assert ca == cb and (484, 1, 100, 150) in ca
+
+
+@_gpu
+@pytest.mark.parametrize("F", [7, 30, 36])
+def test_gpu_kb_fine_dm_counts(F):
+    """FMAX 8 / 32 / 40 builds of k1_staged_kb (the launch-bound cap relaxes
+    above 32) == the twin."""
+    csr, codes, cv, wv, shifts = _weighted_case(seed=12, N=32, S=4, V=120, R=128, F=F)
+    want = k1_staged_twin(codes, c_v=cv, offset=0.0, csr=csr, shifts=shifts, t_lo=40, n_t=40,
+                          w_v=wv)
+    st, _ = _gpu_run(csr, codes, cv, wv, shifts, t_lo=40, n_t=40, offset=0.0, triton=False)
+    assert _eq(_as_c(st), want)
+
+
+@_gpu
+def test_gpu_kb_meta_cache_follows_the_constants():
+    """The packed records are rebuilt when c_v / w_v storage changes."""
+    from dsart.x2.search.k1_staged import kb_meta
+    from dsart.x2.search.kernels_triton import csr_tensors
+
+    csr, codes, cv, wv, shifts = _weighted_case(seed=13)
+    dev = torch.device("cuda")
+    ct = csr_tensors(csr, dev)
+    c1, w1 = torch.as_tensor(cv, device=dev), torch.as_tensor(wv, device=dev)
+    m1 = kb_meta(ct, c1, w1)
+    assert kb_meta(ct, c1, w1) is m1
+    m2 = kb_meta(ct, c1 * 2, w1)
+    assert m2 is not m1
+    k1 = m1[:, 2].view(torch.float32).cpu().numpy()
+    want = (cv[csr.ent_stream, csr.ent_value] * wv[csr.ent_stream, csr.ent_value]) \
+        * csr.ent_weight
+    assert np.array_equal(k1, want.astype(np.float32))
+    ki = m1[:, 3].view(torch.float32).cpu().numpy()
+    assert np.array_equal(ki, np.where(csr.ent_conj == 1, -want, want).astype(np.float32))
