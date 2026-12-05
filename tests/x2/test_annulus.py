@@ -140,6 +140,40 @@ def test_with_annulus_and_off_is_default():
     assert EngineConfig().annulus_mode == "off"
 
 
+def test_ops_builder_hook():
+    """OPS's service resolves AnnulusInputs.from_value_map first and passes the value map
+    positionally plus the keywords it accepts (dm_inputs, n1, r_px)."""
+    import inspect
+    from dsart.x2.search.annulus import AnnulusInputs
+    sig = inspect.signature(AnnulusInputs.from_value_map)
+    assert {"dm_inputs", "n1", "r_px"} <= set(sig.parameters) and "out_dir" not in sig.parameters
+    a = AnnulusInputs.from_value_map(_vm(), dm_inputs=_inp(), n1=2048, r_px=None)
+    assert a.pattern_id == _ann().pattern_id and a.H == 230
+
+
+def _cand(l_, m_, snr, flags, t=1000, f=0):
+    from dsart.x2.search.candidates import Candidate2x
+    return Candidate2x(half=0, d=0, tier="A", fdm_local=f, fine_global=f, dm=60.0, l=l_, m=m_,
+                       t_tier=t, event_specnum=t * 16, width_ext=16, support_ext=16, filt="b1",
+                       snr=snr, flags=flags)
+
+
+def test_merge_c1_keeps_box_and_annulus_groups_apart():
+    """merge_c1's OR-cross rule (same row OR same column) must not let a box candidate
+    swallow an annulus candidate sharing its column (or vice versa)."""
+    from dsart.x2.search.candidates import ANNULUS_FLAG, merge_c1
+    from dsart.x2.search.engine import merge_c1_split
+    box = _cand(100, 50, 20.0, 0)
+    ann = _cand(330, 50, 12.0, ANNULUS_FLAG)                   # same column m = 50
+    ann2 = _cand(331, 52, 11.0, ANNULUS_FLAG)                  # merges into ann (same group)
+    box2 = _cand(102, 200, 10.0, 0, f=1)                       # merges into box (same row)
+    assert merge_c1([box, ann]) == [box]                       # the bug the split avoids
+    out = merge_c1_split([ann2, box, box2, ann])
+    assert out == [box, ann]
+    # no annulus candidates: exactly merge_c1
+    assert merge_c1_split([box2, box]) == merge_c1([box2, box])
+
+
 # ---------------------------------------------------------------------------------------
 # R7 (1): positions
 # ---------------------------------------------------------------------------------------
@@ -223,6 +257,7 @@ def test_snr_ratio_at_phase_centre_and_beam_model():
     b = _beams(128, 129, ann, amp=amp)
     S = ann.aw * b[0][ann.H] + ann.bw * b[1][ann.H + 1]
     ratio = S / s_img
+    print(f"\nco-add / image S/N at the phase centre: {ratio:.4f} (expected {ann.expected_ratio:.4f})")
     assert abs(ratio - ann.expected_ratio) < 0.003, (ratio, ann.expected_ratio)
     assert abs(s_img - amp * math.sqrt(ann.n_total)) < 1e-3 * s_img
     # annulus beam centres and half-pixel offsets: pipeline == closed-form model
@@ -251,6 +286,8 @@ def test_scalloping_mean_matches_model():
     peak = math.sqrt(ann.a2 + ann.b2)
     assert np.allclose(got, mdl, rtol=2e-4)
     rel = got / peak
+    print(f"\nscalloping (co-add / beam-centre peak) min {rel.min():.3f} mean {rel.mean():.3f} "
+          f"max {rel.max():.3f}")
     # worst case at the pixel corner, mean ~0.9 (study7 <s^1.5> 0.925 over a uniform cell)
     assert 0.80 < rel.min() < rel.mean() < rel.max() <= 1.0 + 1e-6, rel
 
@@ -304,17 +341,20 @@ def test_twin_detector_equals_bruteforce():
     best, pk, beste, taps = annulus_detect_twin(ring, ring_row0=0, c_first=c_first, n_c=n_c,
                                                 sigma_inv=si, s_inv=sk, bank=bank, ann=ann,
                                                 tap_beams=np.array([0, 100, 460]))
+    # the detector's input: fp16(clip(x * sigma_inv)); its scores: fp16(score * s_inv)
     xs = np.clip(ring.astype(np.float32) * si[None, :, :, None], -250, 250)
+    xs = xs.astype(np.float16).astype(np.float32)
     ref = np.full((F, ann.NB), -np.inf)
     for k, flt in enumerate(bank.filters):
         z = _filtered(xs, flt, c_first, n_c)                                # [n_c, F, 2, NB]
         # fp32 running sums (K3b's lag sets): error ~ eps x (state scale) x iterations
         tol = 1e-6 * float(np.abs(z).max()) * (flt.length + n_c)
         assert np.max(np.abs(taps[0, k, :, 1] - z[:, :, 0, 100].T)) < tol, (k, tol)
-        S, _q = pair_bruteforce((z[:, :, 0] * sk[0, k]).astype(np.float32),
-                                (z[:, :, 1] * sk[1, k]).astype(np.float32), ann)
+        S, _q = pair_bruteforce((z[:, :, 0] * sk[0, k]).astype(np.float16).astype(np.float32),
+                                (z[:, :, 1] * sk[1, k]).astype(np.float16).astype(np.float32), ann)
         ref = np.maximum(ref, S.max(axis=0))
-    assert np.max(np.abs(best[0] - ref)) < 2e-3, np.max(np.abs(best[0] - ref))
+    # one fp16 ulp of a score (|z| < 16: 2^-7) can flip in the reference's rounding
+    assert np.max(np.abs(best[0] - ref)) < 1e-2, np.max(np.abs(best[0] - ref))
     q = int(np.argmax(best[0]))
     assert q == ann.H + 190 and (int(pk[0, 0, q]) >> 16) == ann.H - 60
 
@@ -352,6 +392,7 @@ def test_noise_pair_exceedances_match_gaussian():
     n_trials = n_pairs * n_c * F * len(bank)
     exp = n_trials * norm.sf(np.array(thr))
     ratio = cnt / exp
+    print(f"\nnoise exceedances / Gaussian at T={thr}: {np.round(ratio, 3)} (counts {cnt})")
     assert np.all(np.abs(ratio - 1.0) < 0.25), (cnt, exp, ratio)
 
 

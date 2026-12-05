@@ -49,7 +49,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from .candidates import (NOISE_WARMUP_FLAG, PARTIAL_FANIN_FLAG, Candidate2x,
+from .candidates import (ANNULUS_FLAG, NOISE_WARMUP_FLAG, PARTIAL_FANIN_FLAG, Candidate2x,
                          decode_chunkmax, decode_topk, merge_c1)
 from .combine import StreamRing, k0_rows_to_ring, k1_twin
 from .csr import OwnerCsr, expected_image_sigma
@@ -61,6 +61,18 @@ __all__ = ["EngineConfig", "DmInputs", "DmState", "DmCycleResult", "CycleResult"
            "OwnerEngine"]
 
 _LOG = logging.getLogger(__name__)
+
+
+def merge_c1_split(cands: List[Candidate2x], **kw) -> List[Candidate2x]:
+    """``merge_c1`` run separately on the box candidates and the annulus candidates
+    (``ANNULUS_FLAG``), concatenated: its OR-cross rule (same row OR same column) would
+    let an unrelated box candidate swallow an annulus one. No annulus candidates ->
+    exactly ``merge_c1(cands)``."""
+    ann = [c for c in cands if c.flags & ANNULUS_FLAG]
+    if not ann:
+        return merge_c1(cands, **kw)
+    box = [c for c in cands if not c.flags & ANNULUS_FLAG]
+    return (merge_c1(box, **kw) if box else []) + merge_c1(ann, **kw)
 
 
 @dataclass
@@ -339,10 +351,11 @@ class OwnerEngine:
         for spec in self.order_dms():
             cands.extend(per_dm[spec.d].candidates)
         if self.cfg.c1_merge and cands:
-            cands = merge_c1(cands, lm_max_cells=self.cfg.c1_lm_max_cells,
-                             dm_max_trials=self.cfg.c1_dm_max_trials, t_frac=self.cfg.c1_t_frac,
-                             sample_period_specnum=self.cfg.c1_sample_period_specnum,
-                             dm_index_mode=self.cfg.dm_index_mode)
+            cands = merge_c1_split(cands, lm_max_cells=self.cfg.c1_lm_max_cells,
+                                   dm_max_trials=self.cfg.c1_dm_max_trials,
+                                   t_frac=self.cfg.c1_t_frac,
+                                   sample_period_specnum=self.cfg.c1_sample_period_specnum,
+                                   dm_index_mode=self.cfg.dm_index_mode)
             cands = [c for c in cands if c.snr >= self.cfg.threshold]
         out = CycleResult(cycle=int(k), per_dm=per_dm, candidates=cands,
                           wall_ms=1e3 * (time.perf_counter() - t_start), phase_ms=phase_ms)

@@ -42,10 +42,10 @@ cycle's new rows (same_cycle, floored at ``layer1_floor``); Layer-2 per (arm, fi
 production bank, EMA tau 30 s, burn-in -> NOISE_WARMUP_FLAG).
 
 R4 detector (:func:`annulus_detect_twin` / :func:`annulus_detect_cuda`, bit-identical):
-the production filter bank along time on every beam (K3b's lag-set running sums, per
-64-centre chunk), ``E_i = filt(E beam i) / s_k(EW)``, ``N_j`` likewise, and the pair
-statistic ``S_ij = (a E_i + b N_j) / sqrt(a^2 + b^2)`` with ``a^2``, ``b^2`` the arms'
-summed contribution counts (natural weighting). For every (t, k, EW beam i) the best
+the production filter bank along time on every beam (K3b's lag-set running sums over the
+DM-cycle, on ``fp16(clip(beam * sigma_inv))``), ``E_i = fp16(filt(E beam i) / s_k(EW))``,
+``N_j`` likewise, and the pair statistic ``S_ij = (a E_i + b N_j) / sqrt(a^2 + b^2)``
+with ``a^2``, ``b^2`` the arms' summed contribution counts (natural weighting). For every (t, k, EW beam i) the best
 allowed j is a prefix max over ``|j|`` per side (disc limit ``|j| <= r_i``; ``j`` outside
 the box rows when ``i`` is inside the box columns). Output per (64-centre chunk, fine DM,
 EW beam): the max with packed ``(j << 16) | (t << 8) | k``. Decode: the box's top-k /
@@ -53,7 +53,9 @@ threshold / merge-radius rules (:func:`.candidates.decode_topk`).
 
 R5 modes (``EngineConfig.annulus_mode``): ``shadow`` detects, logs (node log + JSONL under
 ``EngineConfig.annulus_dir``) and counts (:meth:`AnnulusEngine.status`), never emitting;
-``emit`` also appends the candidates to the DM's cycle result (C1).
+``emit`` also appends the candidates to the DM's cycle result (C1; the engine merges the
+box and annulus groups separately, ``engine.merge_c1_split``). Host-time caps for RFI
+storms: 64 decoded entries per DM-cycle, 32 JSONL records and 3 node-log lines per cycle.
 
 Peak S/N of the co-add at a beam centre = ``sqrt(a^2 + b^2) / sqrt(sum n)`` = 0.710 of the
 full image (natural weighting); a source lights its EW row at ``a^2/(a^2+b^2)`` = 0.64 and
@@ -67,7 +69,7 @@ import math
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -94,7 +96,6 @@ _LOG = logging.getLogger(__name__)
 #: lambda / D at 1405 MHz (study7: 2.88 deg).
 R10_PX = 230.4
 _CHUNK = 64
-_SUB = 4                     # centres per pair phase in the CUDA kernel (shared memory)
 _ARM_SPLIT_M = 3.0           # |N| < 3 m: EW arm (study7; the junction antenna counts as EW)
 
 
@@ -173,6 +174,13 @@ class AnnulusInputs:
 
     def n_pixels(self) -> int:
         return int(self.allowed().sum())
+
+    @classmethod
+    def from_value_map(cls, vmap, *, dm_inputs, n1: int = 2048,
+                       r_px: Optional[float] = None) -> "AnnulusInputs":
+        """The service's builder hook (OPS ``build_annulus_inputs`` looks this up first):
+        :func:`build_annulus_inputs` with the box's ``DmInputs`` as ``dm_inputs``."""
+        return build_annulus_inputs(vmap, dm_inputs, n1=n1, r_px=r_px)
 
     def summary(self) -> dict:
         return dict(n1=self.n1, r_px=self.r_px, H=self.H, box=(self.box_lo, self.box_hi),
@@ -434,6 +442,19 @@ extern "C" __global__ void ann_ring_write(const __half* __restrict__ g, __half* 
             g[((long long)arm * B + (long long)f * n + t) * NBP + q];
     }
 }
+
+extern "C" __global__ void ann_l1_gather(const __half* __restrict__ ring, const int* __restrict__ l1_t,
+                                         const int* __restrict__ l1_b, float* __restrict__ out,
+                                         int F, int NB, int M, int R, int t0m)
+{
+    /* Layer-1 sample: out[(f * 2 + a) * M + m] = ring[(t0 + l1_t) % R][f][a][l1_b] */
+    const int n = 2 * F * M;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const int fa = i / M;
+        const int sl = (t0m + l1_t[i]) % R;
+        out[i] = __half2float(ring[((long long)sl * 2 * F + fa) * NB + l1_b[i]]);
+    }
+}
 """
 _IMG_MOD: dict = {}
 
@@ -442,7 +463,8 @@ def _img_kernels():
     if "k" not in _IMG_MOD:
         import cupy as cp
         mod = cp.RawModule(code=_IMG_SRC, backend="nvrtc", options=("--std=c++14",))
-        _IMG_MOD["k"] = (mod.get_function("ann_pack16"), mod.get_function("ann_ring_write"))
+        names = ("ann_pack16", "ann_ring_write", "ann_l1_gather")
+        _IMG_MOD["k"] = tuple(mod.get_function(n) for n in names)
     return _IMG_MOD["k"]
 
 
@@ -506,6 +528,51 @@ class _PairTables:
         return M, q
 
 
+_GEO: dict = {}
+
+
+def _bank_geometry(bank) -> dict:
+    """Cached :func:`_bank_geometry_build` (per filter definition)."""
+    key = tuple((f.name, f.stages, f.a, f.d) for f in bank.filters)
+    g = _GEO.get(key)
+    if g is None:
+        g = _GEO[key] = _bank_geometry_build(bank)
+    return g
+
+
+def _bank_geometry_build(bank) -> dict:
+    """Row geometry of the continuous detector: every filter starts from a zero state at
+    ``ts = -(max_length - 1)`` (exact: a filter's reads before its own start ``-(L - 1)``
+    are all below ``-a`` and read zero, so its state stays +0); rows ``g >= g0 = ts +
+    dmax`` (relative to the first centre) are read, row ``tau + dmax`` is the newest at
+    centre ``tau``; ``span = dmax - dmin + 1`` rows are live at once."""
+    deltas = {k: _filter_deltas(f) for k, f in enumerate(bank.filters)}
+    dmax = max(max(v) for v in deltas.values())
+    dmin = min(min(v) for v in deltas.values())
+    ts = -(int(bank.max_length) - 1)
+    g0 = ts + dmax
+    if g0 > -int(bank.max_a):
+        raise ValueError("filter bank geometry: rows below the newest-row start are read")
+    # masked reads: row tau + delta < -a_k reads zero; none once tau >= ta
+    ta = max(0, max(-f.a - dl for k, f in enumerate(bank.filters) for dl in deltas[k]))
+    return dict(deltas=deltas, dmax=int(dmax), dmin=int(dmin), ts=int(ts), g0=int(g0),
+                span=int(dmax - dmin + 1), ta=int(ta))
+
+
+def _filter_deltas(flt) -> list:
+    """Distinct row offsets ``delta`` (row = c + delta, c the centre) read by stage 1."""
+    if not flt.stages:
+        return [int(flt.d)]
+    L1 = flt.stages[0]
+    o1 = flt.lag_sets()[0]
+    return sorted({int(flt.d - o) for o in o1} | {int(flt.d - o - L1) for o in o1})
+
+
+def _f16(x: np.ndarray) -> np.ndarray:
+    """Round to fp16 (round-to-nearest-even) and back; -0 -> +0."""
+    return np.asarray(x, dtype=np.float32).astype(np.float16).astype(np.float32) + np.float32(0.0)
+
+
 def annulus_detect_twin(ring: np.ndarray, *, ring_row0: int, c_first: int, n_c: int,
                         sigma_inv: np.ndarray, s_inv: np.ndarray, bank, ann: AnnulusInputs,
                         clip: float = 250.0, chunk: int = _CHUNK,
@@ -514,11 +581,14 @@ def annulus_detect_twin(ring: np.ndarray, *, ring_row0: int, c_first: int, n_c: 
 
     ``ring [R, F, 2, NB]`` float16 beams (absolute row ``r`` in slot ``(r - ring_row0) %
     R``); centres ``[c_first, c_first + n_c)``; ``sigma_inv [F, 2]`` Layer-1;
-    ``s_inv [2, K]`` Layer-2. Per filter, per 64-centre chunk, K3b's lag-set running sums
-    from a zero state ``L - 1`` centres before the chunk (rows before ``c_lo - a`` read 0:
-    exact, no cross-chunk state). Returns ``(best [n_ch, F, NB] f32, pk [n_ch, F, NB] i32,
-    beste [n_ch, F, NB] f32, taps [2, K, F, n_tap, n_c] f32 | None)``; ``pk = (q_ns << 16)
-    | (t_in_chunk << 8) | k``."""
+    ``s_inv [2, K]`` Layer-2. Input ``x = fp16(clip(x16 * sigma_inv))``; per filter K3b's
+    lag-set running sums (fp32, K3b's order) over the whole DM-cycle from a zero state
+    ``L - 1`` centres before ``c_first`` (rows before ``c_first - a`` read 0); scores
+    ``z = fp16(score * s_inv)``; per centre the pair search of :class:`_PairTables`
+    (``S = aw E + bw N`` in fp32), best per (64-centre chunk, fine DM, EW beam) over (filter,
+    centre) in that order (first wins ties). Returns ``(best [n_ch, F, NB] f32, pk [n_ch,
+    F, NB] i32, beste [n_ch, F, NB] f32, taps [2, K, F, n_tap, n_c] f32 (raw scores) |
+    None)``; ``pk = (q_ns << 16) | (t_in_chunk << 8) | k``."""
     R, F, two, NB = ring.shape
     if two != 2 or NB != ann.NB:
         raise ValueError(f"ring {ring.shape} vs NB {ann.NB}")
@@ -526,6 +596,8 @@ def annulus_detect_twin(ring: np.ndarray, *, ring_row0: int, c_first: int, n_c: 
         raise ValueError(f"n_c={n_c} not a multiple of chunk={chunk}")
     n_ch = n_c // chunk
     K = len(bank)
+    geo = _bank_geometry(bank)
+    g0, dmax = geo["g0"], geo["dmax"]
     si = np.repeat(np.asarray(sigma_inv, dtype=np.float32).reshape(F, 2), NB, axis=1)  # [F, 2NB]
     sk = np.asarray(s_inv, dtype=np.float32).reshape(2, K)
     clip32 = np.float32(clip)
@@ -538,28 +610,27 @@ def annulus_detect_twin(ring: np.ndarray, *, ring_row0: int, c_first: int, n_c: 
     if tap_beams is not None:
         tap_beams = np.asarray(tap_beams, dtype=np.int64)
         taps = np.zeros((2, K, F, tap_beams.size, n_c), dtype=np.float32)
-    c_lo = c_first + chunk * np.arange(n_ch, dtype=np.int64)            # [n_ch]
-    flat = ring.reshape(R, F, 2 * NB)
-    zero = np.zeros((n_ch, F, 2 * NB), dtype=np.float32)
-
-    def xs_at(rows: np.ndarray, rs: np.ndarray) -> np.ndarray:
-        x = flat[np.mod(rows - ring_row0, R)].astype(np.float32)          # [n_ch, F, 2NB]
-        y = np.minimum(np.maximum(x * si[None], -clip32), clip32)
-        return np.where((rows < rs)[:, None, None], zero, y)
+    rows = c_first + np.arange(g0, n_c + dmax)
+    x16 = ring.reshape(R, F, 2 * NB)[np.mod(rows - ring_row0, R)].astype(np.float32)
+    X = _f16(np.minimum(np.maximum(x16 * si[None], -clip32), clip32))    # [n_rows, F, 2NB]
+    zero = np.zeros((F, 2 * NB), dtype=np.float32)
 
     for k, flt in enumerate(bank.filters):
         ls = flt.lag_sets()
-        state = {(jj, o): np.zeros((n_ch, F, 2 * NB), dtype=np.float32)
+        state = {(jj, o): np.zeros((F, 2 * NB), dtype=np.float32)
                  for jj in range(len(ls)) for o in ls[jj]}
-        rs = c_lo - flt.a
-        for tau in range(-(flt.length - 1), chunk):
-            e = c_lo + tau + flt.d
+
+        def xs(g: int) -> np.ndarray:
+            return zero if g < -flt.a else X[g - g0]
+
+        for tau in range(-(flt.length - 1), n_c):
+            e = tau + flt.d
             if not flt.stages:
-                score = xs_at(e, rs)
+                score = xs(e)
             else:
                 L1 = flt.stages[0]
                 for o in ls[0]:
-                    state[(0, o)] = (state[(0, o)] + xs_at(e - o, rs)) - xs_at(e - o - L1, rs)
+                    state[(0, o)] = (state[(0, o)] + xs(e - o)) - xs(e - o - L1)
                 for jj in range(1, flt.order):
                     Lj = flt.stages[jj]
                     for o in ls[jj]:
@@ -569,17 +640,16 @@ def annulus_detect_twin(ring: np.ndarray, *, ring_row0: int, c_first: int, n_c: 
                 continue
             if taps is not None:
                 for arm in (0, 1):
-                    tv = taps[arm, k]                                     # [F, NT, n_c] view
-                    tv[:, :, chunk * np.arange(n_ch) + tau] = \
-                        np.moveaxis(score[:, :, arm * NB + tap_beams], 0, -1)
-            Eh = score[:, :, :NB] * sk[0, k]
-            Nh = score[:, :, NB:] * sk[1, k]
+                    taps[arm, k, :, :, tau] = score[:, arm * NB + tap_beams]
+            Eh = _f16(score[:, :NB] * sk[0, k])
+            Nh = _f16(score[:, NB:] * sk[1, k])
             M, q = tabs.best_j(Nh)
             S = aw * Eh + bw * M
-            better = (S > best) & (q >= 0)
-            best = np.where(better, S, best)
-            pk = np.where(better, ((q << 16) | (tau << 8) | k).astype(np.int32), pk)
-            beste = np.where(better, Eh, beste)
+            ci, tin = divmod(tau, chunk)
+            better = (S > best[ci]) & (q >= 0)
+            best[ci] = np.where(better, S, best[ci])
+            pk[ci] = np.where(better, ((q << 16) | (tin << 8) | k).astype(np.int32), pk[ci])
+            beste[ci] = np.where(better, Eh, beste[ci])
     return best, pk, beste, taps
 
 
@@ -599,241 +669,375 @@ def pair_bruteforce(Eh: np.ndarray, Nh: np.ndarray, ann: AnnulusInputs) -> tuple
 # ---------------------------------------------------------------------------------------
 # R4: detector (CUDA, NVRTC)
 # ---------------------------------------------------------------------------------------
-# Two kernels per DM-cycle:
-#   ann_norm   -- the cycle's input rows, normalised and clipped exactly as the twin's
-#                 ``xs`` (``clip(fl32(x16) * sigma_inv[f, arm])``), into a LINEAR fp32
-#                 buffer (no ring wrap, no per-load scaling in the hot loop);
-#   ann_detect -- one block per (64-centre chunk, fine DM), one thread per beam (both
-#                 arms): per filter the lag-set running sums (each distinct row offset
-#                 loaded once per centre), every SUB centres a pair phase (16 warps scan
-#                 the NS prefix maxima conflict-free, the EW threads update their chunk max).
+# Three kernels per DM-cycle:
+#   ann_filt -- one thread per (fine DM, beam), both arms: streams its beam through the
+#               whole DM-cycle, keeping the live rows in a THREAD-PRIVATE shared-memory
+#               history (written twice, so every read is a constant offset; rows staged
+#               PF at a time so their global loads overlap); all filters' lag-set running
+#               sums per centre; ``z = fp16(score * s_inv)`` -> Z [F, K, n_c, ZS] (row
+#               layout: EW beams | NS j >= 0 | NS j < 0, 8-aligned), raw scores of the tap
+#               beams -> taps. No block synchronisation.
+#   ann_pair -- one block per (64-centre chunk, fine DM, filter group), one WARP per
+#               (filter, centre) problem: the four NS prefix maxima as packed (fp16 order
+#               key, scan position) words (segmented warp scan over 16-byte loads,
+#               conflict-free padded rows), the branch-free EW gather into a per-lane
+#               64-bit running max of (S, -order, q); block max in shared memory, then a
+#               global atomicMax per (chunk, fine DM, EW beam).
+#   ann_fin  -- keys -> (best, pk, beste) (E read back from Z).
+_FW = 1                      # warps per ann_filt block (history is per thread)
+_PF = 4                      # ann_filt rows staged per burst (power of 2; smem: 3 blocks/SM)
+_PW = 8                      # warps per ann_pair block
+_KSPLIT = 4                  # ann_pair blocks per (chunk, fine DM): filter groups
+_ZHS = 256                   # Z row: slots per NS side (32 lanes x 8)
+
 _CUDA_HEAD = r"""
 #include <cuda_fp16.h>
 #define NEG_INF __int_as_float(0xff800000)
+#define KEY_NONE ((long long)0x8000000000000000ull)
+#define ZP (((NB) + 7) / 8 * 8)
+#define ZN (ZP + ZHS)
+#define XR(c) __half2float(hp[-(c) * (FW * 32)])
+"""
 
-extern "C" __global__ void ann_norm(const __half* __restrict__ ring, const float* __restrict__ sigma_inv,
-                                    float* __restrict__ xn, int F, int R, long long row_lo, int n_rows,
-                                    float clip)
+_CUDA_FILT = r"""
+extern "C" __global__ void __launch_bounds__(FW * 32) ann_filt(
+    const __half* __restrict__ ring, const float* __restrict__ sigma_inv,
+    const float* __restrict__ s_inv, const int* __restrict__ tap_slot, __half* __restrict__ Z,
+    float* __restrict__ taps, long long* __restrict__ kres, int F, int R, int s_lo, int n_c,
+    float clip, int NT)
 {
-    /* xn[(r * F + f) * 2NB + b] = clip(ring[slot(row_lo + r)][f][b] * sigma_inv[f][arm(b)]) */
-    const long long n = (long long)n_rows * F * 2 * NB;
-    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
-         i += (long long)gridDim.x * blockDim.x) {
-        const int b = (int)(i % (2 * NB));
-        const long long rf = i / (2 * NB);
-        const int f = (int)(rf % F);
-        const long long r = rf / F;
-        long long sl = (row_lo + r) % R; if (sl < 0) sl += R;
-        const float x = __half2float(ring[(sl * F + f) * 2 * NB + b]);
-        xn[i] = fminf(fmaxf(__fmul_rn(x, sigma_inv[f * 2 + (b >= NB)]), -clip), clip);
+    __shared__ __half hist[2 * SP][FW * 32];
+    const int tid = threadIdx.x;
+    const int b = blockIdx.x * (FW * 32) + tid;
+    const int f = blockIdx.y;
+    if (b >= 2 * NB) return;                     /* no block-level synchronisation below */
+    if (b < NB)                                  /* ann_pair's keys (it runs after us) */
+        for (int ch = 0; ch < n_c / CHUNK; ++ch) kres[((long long)ch * F + f) * NB + b] = KEY_NONE;
+    const int arm = b >= NB;
+    const float sig = sigma_inv[f * 2 + arm];
+    const int tslot = tap_slot[b];
+    const int rstride = F * 2 * NB;              /* R * rstride < 2^31 (host check) */
+    const __half* __restrict__ rp = ring + f * 2 * NB + b;
+    int zc = b;                                  /* Z column of this beam */
+    if (arm) { const int j = b - NB - H; zc = (j >= 0) ? ZP + j : ZN - 1 - j; }
+    __half* __restrict__ zp = Z + (long long)f * KF * n_c * ZS + zc;
+    float* __restrict__ tp = taps + ((long long)(arm * KF) * F + f) * NT * n_c
+                             + (long long)(tslot >= 0 ? tslot : 0) * n_c;
+    const long long tks = (long long)F * NT * n_c;   /* taps stride between filters */
+SINV
+STATE
+    int sl = s_lo, hcur = 0;                     /* ring slot of the next row to stage;
+                                                    history slot of row tau + DMAX */
+    /* every PF centres: stage rows tau + DMAX .. + PF - 1 (independent loads) */
+#define STAGE() do { \
+        float v[PF]; \
+        _Pragma("unroll") for (int u = 0; u < PF; ++u) { \
+            int s = sl + u; if (s >= R) s -= R; \
+            v[u] = (tau + u < n_c) ? __half2float(rp[s * rstride]) : 0.0f; } \
+        _Pragma("unroll") for (int u = 0; u < PF; ++u) { \
+            int h = hcur + u; if (h >= SP) h -= SP; \
+            const __half hv = __float2half_rn(fminf(fmaxf(__fmul_rn(v[u], sig), -clip), clip)); \
+            hist[h][tid] = hv; hist[h + SP][tid] = hv; } \
+        sl += PF; if (sl >= R) sl -= R; } while (0)
+    int tau = TS;
+    for (; tau < TA; ++tau) {
+        if (((tau - TS) & (PF - 1)) == 0) STAGE();
+        const __half* hp = &hist[hcur + SP][tid];
+BODY_MASKED
+        hcur = (hcur + 1 == SP) ? 0 : hcur + 1;
+    }
+    for (; tau < n_c; ++tau) {
+        if (((tau - TS) & (PF - 1)) == 0) STAGE();
+        const __half* hp = &hist[hcur + SP][tid];
+BODY_PLAIN
+        hcur = (hcur + 1 == SP) ? 0 : hcur + 1;
     }
 }
 """
 
-_CUDA_PAIR = r"""
-__device__ __forceinline__ void ann_comb(float& m, int& j, float pm, int pj)
+_CUDA_PAIR3 = r"""
+#define PI(e) ((e) + ((e) >> 3))                 /* padded scan row index (conflict-free) */
+#define PROW (256 + 32)
+
+__device__ __forceinline__ unsigned ann_key(unsigned short h, int e)
 {
-    /* (pm, pj) is EARLIER in scan order: it wins ties; j < 0 = empty */
-    if (pj >= 0 && (j < 0 || !(m > pm))) { m = pm; j = pj; }
+    /* (order key of the fp16 value, -0 == +0) << 16 | (0xFFFF - scan position):
+       max = largest value, FIRST position among equal values; 0 = empty */
+    if (h == 0x8000u) h = 0;
+    const unsigned o = (h & 0x8000u) ? ((~(unsigned)h) & 0xFFFFu) : ((unsigned)h | 0x8000u);
+    return (o << 16) | (0xFFFFu - (unsigned)e);
 }
 
-__device__ __forceinline__ void ann_scan(float (*Zs)[2 * NB], float (*Pv)[4][H + 1],
-                                         short (*Pj)[4][H + 1], int tt, int var, int lane)
+__device__ __forceinline__ float ann_unkey(unsigned key)
 {
-    /* var 0: j = 0..H; 1: j = JP0..H; 2: j = -1..-H; 3: j = -JN0..-H (NS beam q = H + j);
-       rounds of 32 consecutive elements (conflict-free), warp max-scan + carry */
-    int len, base, dir;
-    if (var == 0) { len = H + 1; base = H; dir = 1; }
-    else if (var == 1) { len = H - JP0 + 1; base = H + JP0; dir = 1; }
-    else if (var == 2) { len = H; base = H - 1; dir = -1; }
-    else { len = H - JN0 + 1; base = H - JN0; dir = -1; }
-    float cm = NEG_INF; int cj = -1;
-    for (int r0 = 0; r0 < len; r0 += 32) {
-        const int e = r0 + lane;
-        float m = NEG_INF; int j = -1;
-        if (e < len) { j = base + dir * e; m = Zs[tt][NB + j]; }
+    const unsigned o = key >> 16;
+    const unsigned short h = (o & 0x8000u) ? (unsigned short)(o & 0x7FFFu)
+                                           : (unsigned short)((~o) & 0xFFFFu);
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ unsigned ann_excl_max(unsigned v, int lane)
+{
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const float pm = __shfl_up_sync(0xffffffffu, m, o);
-            const int pj = __shfl_up_sync(0xffffffffu, j, o);
-            if (lane >= o) ann_comb(m, j, pm, pj);
-        }
-        ann_comb(m, j, cm, cj);
-        if (e < len) { Pv[tt][var][e] = m; Pj[tt][var][e] = (short)j; }
-        cm = __shfl_sync(0xffffffffu, m, 31);
-        cj = __shfl_sync(0xffffffffu, j, 31);
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned p = __shfl_up_sync(0xffffffffu, v, o);
+        if (lane >= o) v = max(v, p);
+    }
+    const unsigned e = __shfl_up_sync(0xffffffffu, v, 1);
+    return lane ? e : 0u;
+}
+
+__device__ __forceinline__ int ann_ords(float s)
+{
+    /* float -> int32 with the same order (-0 == +0) */
+    const unsigned u = __float_as_uint(__fadd_rn(s, 0.0f));
+    const unsigned o = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return (int)(o ^ 0x80000000u);
+}
+
+__device__ __forceinline__ float ann_unords(int x)
+{
+    const unsigned o = (unsigned)x ^ 0x80000000u;
+    return __uint_as_float((o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o);
+}
+
+__device__ __forceinline__ void ann_side(const uint4 w, int lane, int lim, int m0,
+                                         unsigned* __restrict__ Pa, unsigned* __restrict__ Pm)
+{
+    /* one NS side: elements e = 8 lane + s (valid e < lim), the masked variant keeps
+       e >= m0; inclusive prefix maxima into Pa / Pm (padded rows) */
+    const unsigned short hs[8] = {
+        (unsigned short)(w.x & 0xFFFFu), (unsigned short)(w.x >> 16),
+        (unsigned short)(w.y & 0xFFFFu), (unsigned short)(w.y >> 16),
+        (unsigned short)(w.z & 0xFFFFu), (unsigned short)(w.z >> 16),
+        (unsigned short)(w.w & 0xFFFFu), (unsigned short)(w.w >> 16)};
+    unsigned la[8], lm[8], ra = 0u, rm = 0u;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int e = lane * 8 + s;
+        const unsigned key = (e < lim) ? ann_key(hs[s], e) : 0u;
+        ra = max(ra, key);
+        rm = max(rm, (e >= m0) ? key : 0u);
+        la[s] = ra; lm[s] = rm;
+    }
+    const unsigned xa = ann_excl_max(ra, lane), xm = ann_excl_max(rm, lane);
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int e = lane * 8 + s;
+        Pa[PI(e)] = max(xa, la[s]); Pm[PI(e)] = max(xm, lm[s]);
     }
 }
 
-__device__ __forceinline__ void ann_pair(float (*Zs)[2 * NB], float (*Pv)[4][H + 1],
-                                         short (*Pj)[4][H + 1], int b, int lane, int warp,
-                                         int rr, int vv, float aw, float bw, int k, int tau0,
-                                         float& bst, int& bpk, float& be)
+extern "C" __global__ void __launch_bounds__(PW * 32) ann_pair(
+    const __half* __restrict__ Z, const int* __restrict__ r_tab, const int* __restrict__ var_tab,
+    long long* __restrict__ kres, int F, int n_c, float aw, float bw)
 {
-    __syncthreads();
-    if (warp >= NWARP - 4 * SUB) { const int w = warp - (NWARP - 4 * SUB);
-                                   ann_scan(Zs, Pv, Pj, w >> 2, w & 3, lane); }
-    __syncthreads();
-    if (b < NB) {
-#pragma unroll
-        for (int tt = 0; tt < SUB; ++tt) {
-            float M = NEG_INF; int q = -1;
-            if (vv == 0) {
-                M = Pv[tt][0][rr]; q = Pj[tt][0][rr];
-                if (rr >= 1) { const float v = Pv[tt][2][rr - 1];
-                               if (v > M) { M = v; q = Pj[tt][2][rr - 1]; } }
-            } else {
-                if (rr >= JP0) { M = Pv[tt][1][rr - JP0]; q = Pj[tt][1][rr - JP0]; }
-                if (rr >= JN0) { const float v = Pv[tt][3][rr - JN0];
-                                 if (q < 0 || v > M) { M = v; q = Pj[tt][3][rr - JN0]; } }
-            }
-            if (q >= 0) {
-                const float E = Zs[tt][b];
-                const float S = __fadd_rn(__fmul_rn(aw, E), __fmul_rn(bw, M));
-                if (S > bst) { bst = S; bpk = (q << 16) | ((tau0 + tt) << 8) | k; be = E; }
-            }
-        }
-    }
-    __syncthreads();
-}
-"""
-
-_CUDA_KERNEL = r"""
-extern "C" __global__ void __launch_bounds__(NWARP * 32) ann_detect(
-    const float* __restrict__ xn, const float* __restrict__ s_inv, const int* __restrict__ r_tab,
-    const int* __restrict__ var_tab, const int* __restrict__ tap_slot, float* __restrict__ best,
-    int* __restrict__ pk, float* __restrict__ beste, float* __restrict__ taps, int F, int n_c,
-    float aw, float bw, int NT)
-{
-    __shared__ float Zs[SUB][2 * NB];
-    __shared__ float Pv[SUB][4][H + 1];
-    __shared__ short Pj[SUB][4][H + 1];
-    const int b = threadIdx.x, lane = b & 31, warp = b >> 5;
+    __shared__ unsigned P[PW][4][PROW];          /* 0: j >= 0, 1: j >= JP0, 2: j < 0, 3: j <= -JN0 */
+    __shared__ long long red[NB];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int ch = blockIdx.x, f = blockIdx.y;
-    const bool live = b < 2 * NB;
-    const int arm = live ? (b >= NB) : 0;
-    const int rstride = F * 2 * NB;                 /* xn row stride (floats) */
-    /* xn row 0 is centre-chunk-0 row LO_OFF (c_first + LO_OFF) */
-    const float* __restrict__ xb = xn + (long long)(ch * CHUNK - LO_OFF) * rstride + f * 2 * NB
-                                   + (live ? b : 0);
-    const int tslot = live ? tap_slot[b] : -1;
-    float bst = NEG_INF, be = 0.0f;
-    int bpk = 0;
-    const int rr = (b < NB) ? r_tab[b] : 0;
-    const int vv = (b < NB) ? var_tab[b] : 0;
-#define XLD(p, tau, thr) (((tau) < (thr)) ? 0.0f : __ldg(p))
-#define STORE(score, K_, tau) do { if (live) { \
-        Zs[(tau) & (SUB - 1)][b] = __fmul_rn((score), s_inv[arm * KF + (K_)]); \
-        if (tslot >= 0) taps[((((long long)(arm * KF + (K_)) * F + f) * NT + tslot) * n_c) \
-                             + (long long)ch * CHUNK + (tau)] = (score); } } while (0)
-#define PAIR(K_, tau0) ann_pair(Zs, Pv, Pj, b, lane, warp, rr, vv, aw, bw, (K_), (tau0), bst, bpk, be)
-FILTERS
-    if (b < NB) {
-        const long long o = ((long long)ch * F + f) * NB + b;
-        best[o] = bst; pk[o] = bpk; beste[o] = be;
+    const int p_lo = blockIdx.z * PPB, p_hi = min(KF * CHUNK, p_lo + PPB);
+    for (int i = threadIdx.x; i < NB; i += PW * 32) red[i] = KEY_NONE;
+    /* EW beams of this lane: i = 64 s + 2 lane + h (s < 8, h < 2) */
+    int rt[16];
+    long long kb[16];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int i = 64 * s + 2 * lane + h;
+            rt[2 * s + h] = (i < NB) ? (r_tab[i] | (var_tab[i] << 16)) : (1 << 17);
+            kb[2 * s + h] = KEY_NONE;
+        }
+    }
+    unsigned* Pw = &P[warp][0][0];
+    const long long rowZ = (long long)ch * CHUNK;
+    uint4 wp, wn;
+    __half2 ew[8];
+    int p = p_lo + warp;
+    if (p < p_hi) {
+        const int k = p / CHUNK, t = p - k * CHUNK;
+        const __half* zr = Z + ((long long)(f * KF + k) * n_c + rowZ + t) * ZS;
+        wp = *reinterpret_cast<const uint4*>(zr + ZP + 8 * lane);
+        wn = *reinterpret_cast<const uint4*>(zr + ZN + 8 * lane);
+#pragma unroll
+        for (int s = 0; s < 8; ++s) ew[s] = reinterpret_cast<const __half2*>(zr)[32 * s + lane];
+    }
+    for (; p < p_hi; p += PW) {
+        const int k = p / CHUNK, t = p - k * CHUNK;
+        /* prefetch the next problem (latency overlaps this one) */
+        uint4 wp2 = wp, wn2 = wn;
+        __half2 ew2[8];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) ew2[s] = ew[s];
+        const int pn = p + PW;
+        if (pn < p_hi) {
+            const int k2 = pn / CHUNK, t2 = pn - k2 * CHUNK;
+            const __half* z2 = Z + ((long long)(f * KF + k2) * n_c + rowZ + t2) * ZS;
+            wp2 = *reinterpret_cast<const uint4*>(z2 + ZP + 8 * lane);
+            wn2 = *reinterpret_cast<const uint4*>(z2 + ZN + 8 * lane);
+#pragma unroll
+            for (int s = 0; s < 8; ++s) ew2[s] = reinterpret_cast<const __half2*>(z2)[32 * s + lane];
+        }
+        ann_side(wp, lane, H + 1, JP0, Pw, Pw + PROW);
+        ann_side(wn, lane, H, JN0 - 1, Pw + 2 * PROW, Pw + 3 * PROW);
+        __syncwarp();
+        const unsigned lowp = (unsigned)(0xFFFF - p) << 16;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const float2 E2 = __half22float2(ew[s]);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int rv = rt[2 * s + h];
+                const int r = rv & 0xFFFF;
+                const int box = (rv >> 16) & 1;
+                const unsigned a = Pw[box * PROW + PI(r)];
+                const int r1 = r >= 1 ? r - 1 : 0;
+                const unsigned c = (r >= 1) ? Pw[(2 + box) * PROW + PI(r1)] : 0u;
+                const bool neg = (c >> 16) > (a >> 16);      /* the positive side wins ties */
+                const unsigned key = neg ? c : a;
+                const int e = 0xFFFF - (int)(key & 0xFFFFu);
+                const int q = neg ? (H - 1 - e) : (H + e);
+                const float E = h ? E2.y : E2.x;
+                const float S = __fadd_rn(__fmul_rn(aw, E), __fmul_rn(bw, ann_unkey(key)));
+                const long long kk = (long long)(((unsigned long long)(unsigned)ann_ords(S) << 32)
+                                                 | (unsigned long long)(lowp | (unsigned)q));
+                const bool ok = (key != 0u) && !(rv >> 17);
+                kb[2 * s + h] = (ok && kk > kb[2 * s + h]) ? kk : kb[2 * s + h];
+            }
+        }
+        __syncwarp();
+        wp = wp2; wn = wn2;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) ew[s] = ew2[s];
+    }
+    __syncthreads();                             /* red[] initialised */
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+        const int i = 64 * (s >> 1) + 2 * lane + (s & 1);
+        if (i < NB && kb[s] != KEY_NONE) atomicMax(&red[i], kb[s]);
+    }
+    __syncthreads();
+    long long* kr = kres + ((long long)ch * F + f) * NB;
+    for (int i = threadIdx.x; i < NB; i += PW * 32)
+        if (red[i] != KEY_NONE) atomicMax(&kr[i], red[i]);
+}
+
+extern "C" __global__ void ann_fin(const long long* __restrict__ kres, const __half* __restrict__ Z,
+                                   float* __restrict__ best, int* __restrict__ pk,
+                                   float* __restrict__ beste, int F, int n_c, int n_ch)
+{
+    const int n = n_ch * F * NB;
+    for (int o = blockIdx.x * blockDim.x + threadIdx.x; o < n; o += gridDim.x * blockDim.x) {
+        const long long key = kres[o];
+        if (key == KEY_NONE) { best[o] = NEG_INF; pk[o] = 0; beste[o] = 0.0f; continue; }
+        const int i = o % NB, cf = o / NB, f = cf % F, ch = cf / F;
+        const unsigned low = (unsigned)(key & 0xFFFFFFFFll);
+        const int p = 0xFFFF - (int)(low >> 16), q = (int)(low & 0xFFFFu);
+        const int k = p / CHUNK, t = p - k * CHUNK;
+        best[o] = ann_unords((int)(key >> 32));
+        pk[o] = (q << 16) | (t << 8) | k;
+        beste[o] = __half2float(Z[((long long)(f * KF + k) * n_c + (long long)ch * CHUNK + t) * ZS + i]);
     }
 }
 """
 
 
-def _filter_deltas(flt) -> list:
-    """Distinct row offsets ``delta`` (row = c + delta, c the centre) read by stage 1."""
-    if not flt.stages:
-        return [flt.d]
-    L1 = flt.stages[0]
-    o1 = flt.lag_sets()[0]
-    return sorted({flt.d - o for o in o1} | {flt.d - o - L1 for o in o1})
+def _filt_body(bank, geo: dict, masked: bool) -> str:
+    """One centre of every filter: stage-1 reads (each distinct row once; masked rows
+    ``< -a_k`` read 0 in the warm-up centres), lag-set running sums in K3b's order, stores."""
+    dmax = geo["dmax"]
+    pad = "        "
+    lines = []
+    alld = sorted({dl for v in geo["deltas"].values() for dl in v})
+    xn = {dl: f"x{'m' if dl < 0 else 'p'}{abs(dl)}" for dl in alld}
+    for dl in alld:
+        lines.append(f"const float {xn[dl]} = XR({dmax - dl});")
+    for k, flt in enumerate(bank.filters):
+        ls = flt.lag_sets()
 
-
-def _row_span(bank, chunk: int = _CHUNK) -> tuple:
-    """``(lo_off, hi_off)``: rows ``[c_lo + lo_off, c_lo + chunk - 1 + hi_off]`` cover every
-    row any filter of the chunk reads (warm-up included)."""
-    lo = min(-(f.length - 1) + min(_filter_deltas(f)) for f in bank.filters)
-    hi = max(max(_filter_deltas(f)) for f in bank.filters)
-    return int(lo), int(hi)
-
-
-def _filter_code(k: int, flt) -> str:
-    """Unrolled lag-set running sums of one filter (k3b_twin's order, fp32 _rn ops)."""
-    L = flt.length
-    lines = [f"    {{  /* filter {k}: {flt.name} stages {flt.stages} */"]
-    ls = flt.lag_sets()
-    names = {}
-    for jj, lags in enumerate(ls):
-        for o in lags:
-            names[(jj, o)] = f"s{jj}_{o}"
-    if names:
-        lines.append("        float " + ", ".join(f"{v} = 0.0f" for v in names.values()) + ";")
-    deltas = _filter_deltas(flt)
-    xv = {dl: f"x{'m' if dl < 0 else 'p'}{abs(dl)}" for dl in deltas}
-    lines.append(f"        const float* p = xb - ({L - 1}) * rstride;")
-    for dl in deltas:
-        lines.append(f"        const int o{xv[dl]} = ({dl}) * rstride;")
-    lines.append(f"        for (int tau = -{L - 1}; tau < CHUNK; ++tau, p += rstride) {{")
-    lines.append("            float score = 0.0f;")
-    lines.append("            if (live) {")
-    for dl in deltas:
-        lines.append(f"                const float {xv[dl]} = XLD(p + o{xv[dl]}, tau, {-flt.a - dl});")
-    if not flt.stages:
-        lines.append(f"                score = {xv[flt.d]};")
+        def xv(dl):
+            if masked:
+                return f"((tau < {-flt.a - dl}) ? 0.0f : {xn[dl]})"
+            return xn[dl]
+        if not flt.stages:
+            lines.append(f"const float sc{k} = {xv(flt.d)};")
+        else:
+            L1 = flt.stages[0]
+            for o in ls[0]:
+                v = f"s{k}_0_{o}"
+                lines.append(f"{v} = __fsub_rn(__fadd_rn({v}, {xv(flt.d - o)}), {xv(flt.d - o - L1)});")
+            for jj in range(1, flt.order):
+                Lj = flt.stages[jj]
+                for o in ls[jj]:
+                    v = f"s{k}_{jj}_{o}"
+                    lines.append(f"{v} = __fsub_rn(__fadd_rn({v}, s{k}_{jj - 1}_{o}), s{k}_{jj - 1}_{o + Lj});")
+            lines.append(f"const float sc{k} = s{k}_{flt.order - 1}_0;")
+    st = []
+    for k in range(len(bank)):
+        st.append(f"zp[({k} * n_c + tau) * ZS] = __float2half_rn(__fmul_rn(sc{k}, sk{k}));")
+        st.append(f"if (tslot >= 0) tp[{k} * tks + tau] = sc{k};")
+    if masked:
+        lines.append("if (tau >= 0) {")
+        lines += ["    " + x for x in st]
+        lines.append("}")
     else:
-        L1 = flt.stages[0]
-        for o in ls[0]:
-            v = names[(0, o)]
-            lines.append(f"                {v} = __fsub_rn(__fadd_rn({v}, {xv[flt.d - o]}), "
-                         f"{xv[flt.d - o - L1]});")
-        for jj in range(1, flt.order):
-            Lj = flt.stages[jj]
-            for o in ls[jj]:
-                v = names[(jj, o)]
-                lines.append(f"                {v} = __fsub_rn(__fadd_rn({v}, {names[(jj - 1, o)]}), "
-                             f"{names[(jj - 1, o + Lj)]});")
-        lines.append(f"                score = {names[(flt.order - 1, 0)]};")
-    lines.append("            }")
-    lines.append("            if (tau >= 0) {")
-    lines.append(f"                STORE(score, {k}, tau);")
-    lines.append(f"                if ((tau & (SUB - 1)) == SUB - 1) PAIR({k}, tau - (SUB - 1));")
-    lines.append("            }")
-    lines.append("        }")
-    lines.append("    }")
-    return "\n".join(lines)
+        lines += st
+    return "\n".join(pad + x for x in lines)
 
 
-def _nwarp(ann: AnnulusInputs) -> int:
-    return max(4 * _SUB, -(-2 * ann.NB // 32))
+def _zs(ann: AnnulusInputs) -> int:
+    """Z row length: EW beams (8-padded) | NS j >= 0 | NS j < 0 (``_ZHS`` slots each)."""
+    return _pad8(ann.NB) + 2 * _ZHS
 
 
 def annulus_cuda_source(bank, ann: AnnulusInputs, chunk: int = _CHUNK) -> str:
-    lo, _hi = _row_span(bank, chunk)
+    geo = _bank_geometry(bank)
+    K = len(bank)
+    if _PF & (_PF - 1):
+        raise ValueError("_PF must be a power of two")
+    if ann.H + 1 > _ZHS or chunk > 256 or K * chunk > 0xFFFF or ann.NB > 64 * 8:
+        raise ValueError("pair kernel limits: H + 1 <= 256, chunk <= 256, K * chunk < 65536, NB <= 512")
+    ppb = -(-K * int(chunk) // _KSPLIT)
     defs = (f"#define NB {ann.NB}\n#define H {ann.H}\n#define JP0 {ann.jp0}\n#define JN0 {ann.jn0}\n"
-            f"#define SUB {_SUB}\n#define CHUNK {int(chunk)}\n#define KF {len(bank)}\n"
-            f"#define LO_OFF ({lo})\n#define NWARP {_nwarp(ann)}\n")
-    filt = "\n".join(_filter_code(k, f) for k, f in enumerate(bank.filters))
-    return defs + _CUDA_HEAD + _CUDA_PAIR + _CUDA_KERNEL.replace("FILTERS", filt)
+            f"#define CHUNK {int(chunk)}\n#define KF {K}\n#define ZS {_zs(ann)}\n#define ZHS {_ZHS}\n"
+            f"#define SP {geo['span'] + _PF}\n#define PF {_PF}\n#define TS ({geo['ts']})\n"
+            f"#define TA ({geo['ta']})\n#define DMAX {geo['dmax']}\n"
+            f"#define FW {_FW}\n#define PW {_PW}\n#define PPB {ppb}\n")
+    sinv = "\n".join(f"    const float sk{k} = s_inv[arm * KF + {k}];" for k in range(K))
+    names = [f"s{k}_{jj}_{o}" for k, f in enumerate(bank.filters) for jj, lags in enumerate(f.lag_sets())
+             for o in lags]
+    state = ("    float " + ", ".join(f"{v} = 0.0f" for v in names) + ";") if names else ""
+    filt = (_CUDA_FILT.replace("SINV", sinv).replace("STATE", state)
+            .replace("BODY_MASKED", _filt_body(bank, geo, True))
+            .replace("BODY_PLAIN", _filt_body(bank, geo, False)))
+    return defs + _CUDA_HEAD + filt + _CUDA_PAIR3
 
 
 _MODS: dict = {}
 
 
 def _get_kernel(bank, ann: AnnulusInputs, chunk: int = _CHUNK):
-    """``(ann_norm, ann_detect)`` compiled for this bank / geometry (NVRTC, cached)."""
+    """``(ann_filt, ann_pair, ann_fin)`` for this bank / geometry (NVRTC, cached)."""
     key = (tuple((f.name, f.stages) for f in bank.filters), ann.NB, ann.H, ann.jp0, ann.jn0, int(chunk))
     if key not in _MODS:
         import cupy as cp
         mod = cp.RawModule(code=annulus_cuda_source(bank, ann, chunk), backend="nvrtc",
                            options=("--std=c++14",))
-        _MODS[key] = (mod.get_function("ann_norm"), mod.get_function("ann_detect"))
+        _MODS[key] = tuple(mod.get_function(n) for n in ("ann_filt", "ann_pair", "ann_fin"))
     return _MODS[key]
 
 
 def annulus_detect_cuda(ring, *, ring_row0: int, c_first: int, n_c: int, sigma_inv, s_inv,
                         bank, ann: AnnulusInputs, dev_tabs: dict, clip: float = 250.0,
-                        chunk: int = _CHUNK, stream=None, out: Optional[dict] = None) -> tuple:
+                        chunk: int = _CHUNK, stream=None, out: Optional[dict] = None,
+                        scratch: Optional[dict] = None) -> tuple:
     """CUDA launch of the annulus detector on ``ring [R, F, 2, NB]`` float16 (device):
     ``sigma_inv [F, 2]`` / ``s_inv [2, K]`` float32 device tensors; ``dev_tabs``:
     ``r_tab``, ``var_tab``, ``tap_slot`` (int32 device) and ``n_tap``. ``out`` caches the
-    output / scratch tensors across calls. Returns ``(best, pk, beste, taps)`` device
-    tensors (shapes as the twin)."""
+    output tensors across calls; ``scratch`` (default ``out``) the fp16 score buffer Z
+    ``[F, K, n_c, ZS]`` (grown as needed; one per engine serves every DM, the stream
+    orders them). Returns ``(best, pk, beste, taps)`` device tensors (shapes as the twin)."""
     import cupy as cp
     import torch
 
@@ -842,33 +1046,43 @@ def annulus_detect_cuda(ring, *, ring_row0: int, c_first: int, n_c: int, sigma_i
     R, F, two, NB = (int(x) for x in ring.shape)
     if n_c % chunk:
         raise ValueError(f"n_c={n_c} not a multiple of chunk={chunk}")
+    if R * F * 2 * NB >= 2 ** 31 or R < _PF:
+        raise ValueError(f"beam ring {tuple(ring.shape)}: need R >= {_PF}, 32-bit indexing")
     n_ch = n_c // chunk
     K = len(bank)
     NT = int(dev_tabs["n_tap"])
     dev = ring.device
-    lo, hi = _row_span(bank, chunk)
-    n_rows = n_c + hi - lo
-    if n_rows * F * 2 * NB >= 2 ** 31:
-        raise ValueError(f"normalised buffer {n_rows}x{F}x{2 * NB} too large for 32-bit indexing")
+    geo = _bank_geometry(bank)
+    ZS = _zs(ann)
     o = out if out is not None else {}
-    if o.get("best") is None or tuple(o["best"].shape) != (n_ch, F, NB):
+    sc = scratch if scratch is not None else o
+    if o.get("best") is None or tuple(o["best"].shape) != (n_ch, F, NB) \
+            or tuple(o["taps"].shape) != (2, K, F, max(NT, 1), n_c):
         o["best"] = torch.empty((n_ch, F, NB), dtype=torch.float32, device=dev)
         o["pk"] = torch.empty((n_ch, F, NB), dtype=torch.int32, device=dev)
         o["beste"] = torch.empty((n_ch, F, NB), dtype=torch.float32, device=dev)
+        o["kres"] = torch.empty((n_ch, F, NB), dtype=torch.int64, device=dev)
         o["taps"] = torch.empty((2, K, F, max(NT, 1), n_c), dtype=torch.float32, device=dev)
-        o["xn"] = torch.empty((n_rows, F, 2 * NB), dtype=torch.float32, device=dev)
-    knorm, kdet = _get_kernel(bank, ann, chunk)
-    st = cp.cuda.ExternalStream((stream or torch.cuda.current_stream()).cuda_stream)
+    nz = F * K * n_c * ZS
+    if sc.get("Z") is None or sc["Z"].numel() < nz or sc["Z"].device != dev:
+        sc["Z"] = torch.empty(nz, dtype=torch.float16, device=dev)
+    Z = sc["Z"]
+    kfilt, kpair, kfin = _get_kernel(bank, ann, chunk)
+    s_lo = (c_first + geo["g0"] - ring_row0) % R
+    stream = stream or torch.cuda.current_stream()
+    st = cp.cuda.ExternalStream(stream.cuda_stream)
     with st:
-        tot = n_rows * F * 2 * NB
-        knorm((min(-(-tot // 256), 65535),), (256,),
-              (_ptr(ring), _ptr(sigma_inv), _ptr(o["xn"]), np.int32(F), np.int32(R),
-               np.int64(c_first + lo - ring_row0), np.int32(n_rows), np.float32(clip)))
-        kdet((n_ch, F), (32 * _nwarp(ann),),
-             (_ptr(o["xn"]), _ptr(s_inv), _ptr(dev_tabs["r_tab"]), _ptr(dev_tabs["var_tab"]),
-              _ptr(dev_tabs["tap_slot"]), _ptr(o["best"]), _ptr(o["pk"]), _ptr(o["beste"]),
-              _ptr(o["taps"]), np.int32(F), np.int32(n_c), np.float32(ann.aw),
-              np.float32(ann.bw), np.int32(NT)))
+        kfilt((-(-2 * NB // (32 * _FW)), F), (32 * _FW,),
+              (_ptr(ring), _ptr(sigma_inv), _ptr(s_inv), _ptr(dev_tabs["tap_slot"]), _ptr(Z),
+               _ptr(o["taps"]), _ptr(o["kres"]), np.int32(F), np.int32(R), np.int32(s_lo),
+               np.int32(n_c), np.float32(clip), np.int32(NT)))
+        kpair((n_ch, F, _KSPLIT), (32 * _PW,),
+              (_ptr(Z), _ptr(dev_tabs["r_tab"]), _ptr(dev_tabs["var_tab"]), _ptr(o["kres"]),
+               np.int32(F), np.int32(n_c), np.float32(ann.aw), np.float32(ann.bw)))
+        n = n_ch * F * NB
+        kfin((min(-(-n // 256), 4096),), (256,),
+             (_ptr(o["kres"]), _ptr(Z), _ptr(o["best"]), _ptr(o["pk"]), _ptr(o["beste"]),
+              np.int32(F), np.int32(n_c), np.int32(n_ch)))
     return o["best"], o["pk"], o["beste"], o["taps"]
 
 
@@ -1184,8 +1398,8 @@ class AnnulusEngine:
         dev = gpu.dev
         self._gpu = gpu
         wcache: dict = {}
+        self._zscratch: dict = {}             # fp16 detector scores, shared by the DMs
         for d, x in self.dm.items():
-            st = self.eng.states[d]
             bx = gpu.dm[d]
             ann = x.ann
             x.ring_dev = torch.zeros((x.R, x.F, 2, ann.NB), dtype=torch.float16, device=dev)
@@ -1203,10 +1417,9 @@ class AnnulusEngine:
                 del gw["W"]
                 wcache[key] = gw
             x.gw = wcache[key]
-            x.l1_slot_rel = torch.as_tensor(x.l1_t, dtype=torch.long, device=dev)
-            x.l1_f = torch.arange(x.F, device=dev).view(x.F, 1, 1)
-            x.l1_a = torch.arange(2, device=dev).view(1, 2, 1)
-            x.l1_bt = torch.as_tensor(x.l1_b, dtype=torch.long, device=dev)
+            x.l1_tt = torch.as_tensor(x.l1_t, dtype=torch.int32, device=dev).contiguous()
+            x.l1_bt = torch.as_tensor(x.l1_b, dtype=torch.int32, device=dev).contiguous()
+            x.l1_smp = torch.empty((2 * x.F, x.l1_t.shape[-1]), dtype=torch.float32, device=dev)
             tap_slot = np.full(2 * ann.NB, -1, dtype=np.int32)
             for i, q in enumerate(x.tap_beams):
                 tap_slot[q] = i
@@ -1220,6 +1433,9 @@ class AnnulusEngine:
             x.s_inv_pin = torch.empty((2, x.K), dtype=torch.float32).pin_memory()
             x.s_inv_dev = torch.empty((2, x.K), dtype=torch.float32, device=dev)
             x.s_inv_ev = None
+        # the detector's fp16 score buffer, sized for the largest DM (not inside a cycle)
+        nz = max(x.F * x.K * x.hop * _zs(x.ann) for x in self.dm.values())
+        self._zscratch["Z"] = torch.empty(nz, dtype=torch.float16, device=dev)
         self._warmup()
 
     def _warmup(self) -> None:
@@ -1269,7 +1485,7 @@ class AnnulusEngine:
         W0, W1 = gw["W16"]
         k0p, k1p, e2, nbp = gw["k0p"], gw["k1p"], gw["e2"], gw["nbp"]
         lda = k0p + k1p
-        pack, ring_write = _img_kernels()
+        pack, ring_write, l1_gather = _img_kernels()
         cst = cp.cuda.ExternalStream(stream.cuda_stream)
         with _OnStream(stream):
             ea = gpu._ev(stream)
@@ -1295,8 +1511,13 @@ class AnnulusEngine:
                                 np.int32(ann.NB), np.int32(nbp), np.int32(x.R),
                                 np.int32(r0 % x.R)))
             x.image_hi = t1 if x.image_hi is None else max(x.image_hi, t1)
-            slots = torch.remainder(x.l1_slot_rel + int(t0), x.R)
-            smp = x.ring_dev[slots, x.l1_f, x.l1_a, x.l1_bt].float().reshape(2 * x.F, -1)
+            M = int(x.l1_smp.shape[1])
+            with cst:
+                l1_gather((min(-(-2 * x.F * M // 256), 4096),), (256,),
+                          (_ptr(x.ring_dev), _ptr(x.l1_tt), _ptr(x.l1_bt), _ptr(x.l1_smp),
+                           np.int32(x.F), np.int32(ann.NB), np.int32(M), np.int32(x.R),
+                           np.int32(int(t0) % x.R)))
+            smp = x.l1_smp
             sig = torch.empty(2 * x.F, dtype=torch.float32, device=gpu.dev)
             launch_clipstd_rows(smp.contiguous(), sig, stream=stream)
             sig = torch.clamp_min(sig, float(cfg.layer1_floor))
@@ -1341,7 +1562,8 @@ class AnnulusEngine:
             best, pk, beste, taps = annulus_detect_cuda(
                 x.ring_dev, ring_row0=0, c_first=t0 - st.delay, n_c=spec.hop,
                 sigma_inv=x.sig_inv_dev, s_inv=s_inv, bank=eng.bank, ann=x.ann, dev_tabs=x.tabs,
-                clip=cfg.clip_sigma, chunk=cfg.chunk, stream=stream, out=x.out)
+                clip=cfg.clip_sigma, chunk=cfg.chunk, stream=stream, out=x.out,
+                scratch=self._zscratch)
             flat = best.view(-1)
             kk = int(min(max(1, eng._n_top(spec)), flat.numel()))
             vals, idx = torch.topk(flat, kk)

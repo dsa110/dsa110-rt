@@ -93,8 +93,17 @@ def test_gpu_engine_matches_cpu_engine(tmp_path):
     assert all(abs(cc[k] - cg[k]) < 0.02 for k in cc)
     top = max(cg, key=cg.get)
     assert top[1:3] == (row, col), top
-    # box path untouched: the GPU engine's box candidates carry no annulus flag
+    # box path untouched: the GPU engine's box candidates carry no annulus flag and equal
+    # those of the same engine with the annulus off
     assert not any(c.flags & ANNULUS_FLAG for r in out["gpu"][1] for c in r.candidates)
+    eng_off, _spec = _engine("off", None, backend="gpu", burst=burst)
+    res_off = [eng_off.process_cycle(k) for k in (1, 2, 3)]
+    assert eng_off.annulus is None
+    for a, b in zip(res_off, out["gpu"][1]):
+        ka = [(c.l, c.m, c.t_tier, c.fdm_local, c.filt) for c in a.candidates]
+        kb = [(c.l, c.m, c.t_tier, c.fdm_local, c.filt) for c in b.candidates]
+        assert ka == kb
+        assert all(abs(x.snr - y.snr) < 1e-4 for x, y in zip(a.candidates, b.candidates))
 
 
 @_gpu
@@ -131,7 +140,7 @@ def _half_specs():
 @_gpu
 @pytest.mark.skipif(not os.path.exists(PLAN), reason="production DM plan not on this host")
 def test_gpu_cost_production_shapes():
-    """ms per cycle per DM of the annulus stages (K1 + FFT + Layer-1; detector + top-k +
+    """ms per cycle per DM of the annulus stages (K1 + GEMM + Layer-1; detector + top-k +
     Layer-2) on the worst half of the production plan; GPU events, warm, median of 10."""
     from dsart.x2.search.annulus import AnnulusEngine
     from dsart.x2.search.engine import EngineConfig
