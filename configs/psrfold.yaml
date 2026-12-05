@@ -27,6 +27,14 @@ psrfold:
     min_window_s: 120.0               # do not post a (clipped) window shorter than this
     replan_cache_s: 600.0
     dm_plan: /home/ubuntu/data/dm_plans/dm_plan_tiered_ns4.npz
+    ring:                             # fan-beam (annulus) tap outside the box (x2/fu-psr)
+      enabled: true                   # still box-only until EVERY search half's mon psrtrack.ring is true
+      gain_min: 0.10                  # absolute floor: the annulus's own reach (R10, 2.88 deg)
+      gain_rel: 0.375                 # ring sample kept if g*s_ring >= this x the transit's best g*s
+                                      # (equal-weight fold: a sample helps only above half the mean
+                                      # signal; Gaussian track optimum = 0.375 of the peak)
+      snr_min: 5.0                    # pure ring transits below this expected S/N are not posted
+      dec_half_width_deg: 2.9         # catalogue |DECJ - dec| while ring jobs are on (R10)
 
   pointing:                           # nothing is planned until pointed and still for stable_min_s
     stable_min_s: 120.0
@@ -77,3 +85,5 @@ psrfold:
     sefd_jy: 110.0                    # ESTIMATE: ~10 kJy per antenna / ~90 antennas
     bandwidth_hz: 1.875e+8
     n_pol: 2
+    width_snr_min: 15.0               # W_eff = measured on-pulse width at fold S/N >= this, else
+                                      # W50 (+) P/nbin (+) tsamp (+) stage-1 smearing (RESULTS 9.11)

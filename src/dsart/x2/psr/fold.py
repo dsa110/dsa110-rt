@@ -26,7 +26,14 @@ Pipeline (numpy only; scipy is not in the h23 service env):
    :func:`ppdot_search`, ``pd_trials`` / ``ppdot_snr`` in fold.npz);
 7. S/N = best circular boxcar on the profile; per-bin noise = sqrt(valid samples per bin)
    (samples are unit-variance after step 2), raised to the off-pulse scatter when that
-   is larger and measured on >= 32 bins (:func:`noise_sigma`).
+   is larger and measured on >= 32 bins (:func:`noise_sigma`);
+8. (x2/fu-psr) box / ring products: beam.json ``segments`` name each row's tap source;
+   the step-2 blocks restart where the source changes (the two taps' units differ),
+   every sub-integration gets a ``sub_source`` label, and each source is folded on its
+   own rows for its S/N at the global on-pulse window (``sources`` in the meta); the
+   expected S/N uses the effective width (measured on-pulse width at S/N >= 15, else
+   W50 broadened in quadrature: :mod:`dsart.x2.psr.expected`). A product without
+   segments (box only) folds exactly as before.
 
 Outputs ``fold.npz`` / ``result.json`` exactly per CONTRACT.md, and ``fold.ar``
 (PSRFITS, built by psrchive python in ``chr-preview`` from the folded, ALREADY
@@ -340,14 +347,28 @@ def _normalise_rows(a: np.ndarray, off: np.ndarray, sig_theory: Optional[np.ndar
 
 
 # ============================================================================ cleaning
+def block_starts(ns: int, bl: int, edges: Optional[Sequence[int]] = None) -> np.ndarray:
+    """Normalisation block boundaries ``[b_0 = 0, ..., ns]``: every ``bl`` samples, restarted
+    at each of ``edges`` (sample indices where the tap source changes: a block never
+    mixes box and ring rows, whose scales differ). ``edges`` None: ``0, bl, 2 bl, ..``
+    exactly as before x2/fu-psr."""
+    cuts = sorted({int(e) for e in (edges or ()) if 0 < int(e) < ns})
+    bounds = [0] + cuts + [int(ns)]
+    st = np.concatenate([np.arange(a, b, bl) for a, b in zip(bounds[:-1], bounds[1:]) if b > a])
+    return np.append(st, int(ns)).astype(np.int64)
+
+
 def clean_channels(data_cn: np.ndarray, tsamp: float, *, block_s: float = 10.0,
-                   clip_sigma: float = 8.0, min_block_valid: float = 0.5
+                   clip_sigma: float = 8.0, min_block_valid: float = 0.5,
+                   edges: Optional[Sequence[int]] = None
                    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
     """In place per channel: block median/MAD normalisation, invalid -> 0, clip.
-    Returns ``(data_cn, valid_cn[bool], stats)`` with per-channel metrics."""
+    Returns ``(data_cn, valid_cn[bool], stats)`` with per-channel metrics. ``edges``:
+    see :func:`block_starts` (``stats["block_starts"]``)."""
     nch, ns = data_cn.shape
     bl = max(16, int(round(block_s / tsamp)))
-    nb = int(math.ceil(ns / bl))
+    bst = block_starts(ns, bl, edges)
+    nb = int(bst.size - 1)
     valid = data_cn != 0.0
     stats = {k: np.zeros(nch) for k in ("valid_frac", "kurt", "outfrac", "sigvar", "sigma")}
     blk_valid = np.zeros((nch, nb), np.float32)
@@ -356,7 +377,7 @@ def clean_channels(data_cn: np.ndarray, tsamp: float, *, block_s: float = 10.0,
         v = valid[c]
         sig_b = np.full(nb, np.nan)
         for b in range(nb):
-            sl = slice(b * bl, min(ns, (b + 1) * bl))
+            sl = slice(int(bst[b]), int(bst[b + 1]))
             xv = x[sl][v[sl]]
             if xv.size < min_block_valid * (sl.stop - sl.start) or xv.size < 8:
                 x[sl] = 0.0
@@ -385,6 +406,7 @@ def clean_channels(data_cn: np.ndarray, tsamp: float, *, block_s: float = 10.0,
         stats["sigma"][c] = float(np.exp(np.median(lg))) if lg.size else 0.0
     stats["blk_valid"] = blk_valid
     stats["block_len"] = np.asarray(bl)
+    stats["block_starts"] = bst
     return data_cn, valid, stats
 
 
@@ -467,6 +489,75 @@ def dm_shift_bins(freqs: np.ndarray, d_dm: float, f_spin: float, nbin: int) -> n
     return f_spin * K_DM_S * d_dm * (1.0 / freqs ** 2 - 1.0 / ftop ** 2) * nbin
 
 
+# ============================================================================ tap sources
+#: per-row tap sources (beam.json ``segments``; dsart.x2.psr.jobs SOURCES + SRC_GAP)
+SRC_NAMES = ("box", "ring", "gap")
+
+
+def sample_sources(segments, ns: int) -> Tuple[np.ndarray, Optional[List[int]], List[list]]:
+    """From beam.json ``segments`` (``[[first_sample, n, "box"|"ring"|"gap"], ...]``):
+    ``(code[ns] int8 into SRC_NAMES, edges, runs)``. ``edges``: sample indices where
+    the NON-gap source changes (a gap stays with the block before it: its rows are
+    invalid anyway), None when there is at most one non-gap source -- so a box-only
+    product normalises exactly as before x2/fu-psr. ``runs``: ``[[first, n, src]]``
+    with neighbours of one source joined (rows no segment names count as gap). No
+    segments (pre-x2/fu-psr products): all "box"."""
+    code = np.zeros(int(ns), np.int8)
+    if not segments:
+        return code, None, [[0, int(ns), "box"]]
+    code[:] = SRC_NAMES.index("gap")
+    for sg in segments:
+        a, n, src = int(sg[0]), int(sg[1]), str(sg[2])
+        if src not in SRC_NAMES or n <= 0 or a >= ns:
+            continue
+        code[max(0, a):min(int(ns), a + n)] = SRC_NAMES.index(src)
+    chg = np.flatnonzero(np.diff(code)) + 1
+    starts = np.concatenate([[0], chg]).astype(np.int64)
+    ends = np.concatenate([chg, [int(ns)]]).astype(np.int64)
+    runs = [[int(a), int(b - a), SRC_NAMES[int(code[a])]] for a, b in zip(starts, ends)]
+    edges: List[int] = []
+    last = None
+    for a, _n, src in runs:
+        if src == "gap":
+            continue
+        if last is not None and src != last:
+            edges.append(int(a))
+        last = src
+    return code, (edges or None), runs
+
+
+def sub_sources(code: np.ndarray, nsub: int, tsamp: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Per sub-integration (fold_cube's sample -> sub mapping): ``(label[nsub] str,
+    frac[nsub, 3] float32 of box / ring / gap rows)``. Label: "gap" without box or ring
+    rows; "mixed" when the minority of box / ring exceeds 10 % of them; else the
+    majority."""
+    ns = int(code.size)
+    t = np.arange(ns, dtype=np.float64) * tsamp
+    tobs = ns * tsamp
+    sidx = np.minimum(nsub - 1, (t * (nsub / tobs)).astype(np.int64))
+    cnt = np.bincount(sidx * 3 + code.astype(np.int64), minlength=nsub * 3).reshape(nsub, 3)
+    frac = (cnt / np.maximum(1, cnt.sum(axis=1, keepdims=True))).astype(np.float32)
+    lab = []
+    for nb, nr, _ng in cnt:
+        tot = nb + nr
+        if tot == 0:
+            lab.append("gap")
+        elif min(nb, nr) > 0.1 * tot:
+            lab.append("mixed")
+        else:
+            lab.append("box" if nb >= nr else "ring")
+    return np.array(lab, dtype="<U5"), frac
+
+
+def _accepts_width(fn) -> bool:
+    import inspect
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "w_eff_ms" in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values())
+
+
 def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dict[str, Any]] = None,
               block_s: float = 10.0, sub_s: float = 30.0, zap_z: float = 5.0,
               clip_sigma: float = 8.0, zerodm_sigma: float = 7.0, n_dm: int = 81,
@@ -475,11 +566,18 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
               ra_deg: Optional[float] = None, dec_deg: Optional[float] = None,
               gain_track: Optional[np.ndarray] = None, snr_expected_fn=None,
               python: str = PULSAR_PYTHON, write_archive: bool = True,
+              segments=None, width_snr_min: Optional[float] = None,
               log=None) -> Dict[str, Any]:
     """Fold ``fil_path``; write ``fold.npz`` + ``result.json`` (+ ``fold.ar``) into
     ``out_dir`` (default: the file's directory). ``gain_track``: optional
     ``[[mjd, gain], ...]`` for the expected S/N; ``snr_expected_fn(gain, dt, valid)``
-    computes it. Returns the meta dict."""
+    computes it -- with a ``w_eff_ms`` keyword (x2/fu-psr) it is called with the
+    effective width (:func:`dsart.x2.psr.expected.effective_width_ms`: the measured
+    on-pulse width when S/N >= ``width_snr_min``, else W50 broadened in quadrature) and
+    again with ``w_eff_ms=None`` for the catalogue-W50 number (``snr_expected_w50``).
+    ``segments``: beam.json's per-row tap sources (:func:`sample_sources`): blocks never
+    straddle a box / ring change, and ``sub_source`` / per-source S/N go into the
+    outputs. Returns the meta dict."""
     t_start = time.time()
     fil_path = Path(fil_path)
     out_dir = Path(out_dir) if out_dir is not None else fil_path.parent
@@ -497,7 +595,9 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
     data_cn = np.ascontiguousarray(data.T, dtype=np.float32)
     del data
     valid_raw_frac = float(np.mean(data_cn != 0.0))
-    data_cn, valid_cn, stats = clean_channels(data_cn, tsamp, block_s=block_s, clip_sigma=clip_sigma)
+    src_code, src_edges, src_runs = sample_sources(segments, ns)
+    data_cn, valid_cn, stats = clean_channels(data_cn, tsamp, block_s=block_s, clip_sigma=clip_sigma,
+                                              edges=src_edges)
     zap = zap_mask(stats, zap_z=zap_z, extra=extra_zap)
 
     # zero-DM clip (only when the pulsar sweeps > 20 samples across the band)
@@ -598,20 +698,79 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
 
     vg = valid_cn[good] if good.any() else valid_cn
     valid_frac = valid_raw_frac
+    # ---- effective width (RESULTS 9.11): the measured on-pulse width of a bright fold,
+    # else W50 broadened by the fold's bin, the tap sample and stage-1 smearing
+    from . import expected as _exp
+    w_meas_ms = 1e3 * float(w) * p_topo / float(nbin)
+    foff = abs(float(hdr.get("foff", 0.0) or 0.0))
+    w_model_ms = _exp.width_model_ms(meta.get("w50_ms"), p_topo, tsamp_s=tsamp, nbin=nbin, dm=dm,
+                                     dm_coarse=meta.get("coarse_dm"),
+                                     stream_bw_mhz=foff or _exp.STREAM_BW_MHZ,
+                                     freq_mhz=float(np.mean(freqs)))
+    w_eff_ms, w_src = _exp.effective_width_ms(
+        w_model_ms, w_meas_ms, snr,
+        snr_min=_exp.WIDTH_SNR_MIN if width_snr_min is None else float(width_snr_min))
+    # ---- tap sources per sub-integration; per-source profile S/N at the global on-pulse
+    # window (mixed jobs: each source folded on its own rows)
+    sub_source, sub_frac = sub_sources(src_code, nsub, tsamp)
+    present = [SRC_NAMES[c] for c in (0, 1) if np.any(src_code == c)]
+    on_idx = (np.arange(i0, i0 + w)) % nbin
+    src_stats: Dict[str, Dict[str, Any]] = {}
+    for c, name in ((0, "box"), (1, "ring")):
+        msk = src_code == c
+        if not msk.any():
+            continue
+        st_: Dict[str, Any] = dict(n_samples=int(msk.sum()), duration_s=float(msk.sum() * tsamp),
+                                   n_sub=int(np.sum(sub_source == name)))
+        if len(present) == 1:
+            st_["snr"] = float(snr)
+        else:
+            cs_, cn_ = fold_cube(data_cn * msk[None, :], valid_cn & msk[None, :], freqs, tsamp,
+                                 model, dm, nbin, nsub, zap)
+            cb_ = rotate(cs_, sh_best[None, :])
+            cb_[:, zap, :] = 0.0
+            p_ = cb_[:, good, :].sum(axis=(0, 1)) if good.any() else np.zeros(nbin)
+            cg_ = cn_[:, good, :] if good.any() else cn_
+            sg_ = noise_sigma(float(np.sqrt(max(1.0, cg_.sum(axis=(0, 1)).mean()))), p_[off])
+            md_ = _robust(p_[off])[0]
+            st_["snr"] = float((p_[on_idx] - md_).sum() / (sg_ * math.sqrt(w)))
+        src_stats[name] = st_
     # expected S/N along the track (valid = non-zapped valid fraction vs time)
     snr_exp = meta.get("snr_expected")
+    snr_exp_w50 = meta.get("snr_expected_w50")
     if gain_track is not None and snr_expected_fn is not None and len(gain_track) >= 1:
         # per normalisation block: gain interpolated from the track, valid fraction of the
         # non-zapped channels (zapped channels count as lost band)
         gt = np.asarray(gain_track, np.float64).reshape(-1, 2)
-        blk = int(stats["block_len"])
-        nb = int(math.ceil(ns / blk))
-        vb = np.array([vg[:, b * blk: (b + 1) * blk].mean() for b in range(nb)]) * good.mean()
-        tb = (np.minimum((np.arange(nb) + 0.5) * blk, ns) * tsamp)
-        dtb = np.diff(np.minimum(np.arange(nb + 1) * blk, ns)) * tsamp
+        bst = np.asarray(stats["block_starts"], np.int64)
+        nb = int(bst.size - 1)
+        vb = np.array([vg[:, bst[b]: bst[b + 1]].mean() for b in range(nb)]) * good.mean()
+        tb = 0.5 * (bst[:-1] + bst[1:]) * tsamp
+        dtb = np.diff(bst) * tsamp
         g_at = np.interp(tstart + tb / 86400.0, gt[:, 0], gt[:, 1])
-        snr_exp = float(snr_expected_fn(g_at, dtb, vb))
+        with_w = _accepts_width(snr_expected_fn)
+
+        def _exp_snr(sel=slice(None), wv=w_eff_ms):
+            if with_w:
+                return float(snr_expected_fn(g_at[sel], dtb[sel], vb[sel], w_eff_ms=wv))
+            return float(snr_expected_fn(g_at[sel], dtb[sel], vb[sel]))
+        snr_exp = _exp_snr()
+        if with_w:
+            snr_exp_w50 = _exp_snr(wv=None)
+        else:                                          # a pre-x2/fu-psr caller: its own W
+            snr_exp_w50, w_src = snr_exp, "caller"
+        # per source: the blocks of that source (blocks never straddle a source change)
+        blk_src = np.array([int(src_code[a]) for a in bst[:-1]], np.int64)
+        for c, name in ((0, "box"), (1, "ring")):
+            if name in src_stats:
+                src_stats[name]["snr_expected"] = (_exp_snr(blk_src == c) if len(present) > 1
+                                                   else snr_exp)
     eff = float(snr / snr_exp) if snr_exp else None
+    for st_ in src_stats.values():
+        e_ = st_.get("snr_expected")
+        st_["efficiency"] = float(st_["snr"] / e_) if e_ else None
+    kind = meta.get("kind") or ("box" if present in ([], ["box"])
+                                else "ring" if present == ["ring"] else "mixed")
 
     meta.update(dict(
         best_dm=best_dm, best_p=best_p, snr=float(snr), snr_expected=snr_exp,
@@ -623,6 +782,11 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
         zapped_chans=[int(c) for c in np.flatnonzero(zap)],
         on_pulse=[int(i0), int(w)], n_zerodm_clipped=n_zerodm, tstart_mjd=tstart,
         tsamp_s=tsamp, fold_seconds=round(time.time() - t_start, 2),
+        w_meas_ms=float(w_meas_ms), w_model_ms=float(w_model_ms), w_eff_ms=float(w_eff_ms),
+        width_source=w_src, snr_expected_w50=snr_exp_w50,
+        efficiency_w50=float(snr / snr_exp_w50) if snr_exp_w50 else None,
+        kind=str(kind), sources=src_stats,
+        segments_s=[[float(a * tsamp), float((a + n) * tsamp), str(sx)] for a, n, sx in src_runs],
     ))
     meta.setdefault("dm_cat", float(dm))
     meta.setdefault("low_dm", False)
@@ -637,7 +801,12 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
              freqs_mhz=freqs.astype(np.float32), dm_trials=dm_trials.astype(np.float32),
              dm_snr=dm_snr.astype(np.float32), p_trials_s=p_trials.astype(np.float64),
              p_snr=p_snr.astype(np.float32), pd_trials=pd_trials.astype(np.float64),
-             ppdot_snr=ppdot_snr.astype(np.float32), meta=np.array(meta_json))
+             ppdot_snr=ppdot_snr.astype(np.float32), sub_source=sub_source,
+             sub_frac=sub_frac.astype(np.float32),
+             seg_t=np.array([[a * tsamp, (a + n) * tsamp] for a, n, _s in src_runs],
+                            np.float64).reshape(-1, 2),
+             seg_src=np.array([sx for _a, _n, sx in src_runs], dtype="<U5"),
+             meta=np.array(meta_json))
     archive = None
     if write_archive:
         try:
