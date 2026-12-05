@@ -22,11 +22,12 @@ and, as a final fallback after the L3 marker + CSV ``inj_id`` checks,
 asks "did any archived candidate in this event coincide (DM + sky +
 time) with a fired injection?". A hit EXEMPTS the event from the veto.
 
-Because the only consequence of a coincidence hit is *keeping* a dump we
-might otherwise have vetoed, the matching here is deliberately **looser**
-than the calibration-grade matcher in :mod:`inject_match` — erring toward
-"injection" is the safe direction (KEEP), in line with the whole C3
-conservativeness mandate.
+A hit is NOT a free KEEP: an event called an injection skips the veto,
+is never posted to Slack, and may skip voltage collection. So a real
+burst wrongly matched here is lost to the vetters, and the tolerances
+are tight (see ``DEFAULT_COINC_*``). They were once loose (0.06 rad,
++120 s) on the theory that erring toward "injection" was safe. It was
+not: real candidates were silently hidden (2026-11-09, and 261204lwra).
 
 The log is written by the dashboard's ``publish_active_inject`` (the
 single chokepoint that arms an injection) and read by C3. Duplicate
@@ -68,19 +69,22 @@ DEFAULT_FIRED_LOG_PATH: str = (
     "/dataz/dsa110/operations/inject/fired_injections.jsonl"
 )
 
-#: Coincidence tolerances — deliberately looser than the inject_match
-#: calibration gate (a hit only EXEMPTS from the veto = KEEP, the safe
-#: direction). DM within 10 %, sky within ~0.06 rad (~3.4°).
+#: Coincidence tolerances. Measured on 130 bot injections C2 recovered
+#: (2026-12-04): the burst row lands 3.95-5.72 s after ``fired_at_unix``,
+#: within 1.6e-4 rad of the injected (l, m), DM median 0.12 % off (one
+#: 2026-11-09 probe was 7 % high, hence 10 %). The gates below sit 5-12x
+#: outside that. The old ones (0.06 rad = 3.4 deg, +120 s) labelled real
+#: events as injections whenever any injection had fired at a similar DM
+#: in the previous two minutes: 2026-11-09 (DM 149-1035) and 261204lwra
+#: (111 s after, 1.4 deg away), which hid them from the veto AND Slack.
 DEFAULT_COINC_DM_TOL_FRAC: float = 0.10
-DEFAULT_COINC_LM_TOL_RAD: float = 0.06
+DEFAULT_COINC_LM_TOL_RAD: float = 0.002          # ~3 image cells
 
-#: Wall-clock coincidence window around the injection's ``fired_at_unix``.
-#: The event's burst time (C1 row MJD) should fall in
-#: ``[fired_at - PRE, fired_at + POST]``. POST is generous (covers the
-#: band-bottom dispersion sweep at high DM + corr→search→C2 pipeline +
-#: C2 clustering/holdoff latency); PRE tolerates specnum→UTC skew.
+#: Wall-clock window around the injection's ``fired_at_unix``: the event's
+#: burst time (C1 row MJD) must fall in ``[fired_at - PRE, fired_at +
+#: POST]``. PRE tolerates specnum->UTC skew.
 DEFAULT_COINC_WALL_PRE_S: float = 10.0
-DEFAULT_COINC_WALL_POST_S: float = 120.0
+DEFAULT_COINC_WALL_POST_S: float = 30.0
 
 #: Unix epoch in MJD (1970-01-01 00:00:00 UTC).
 _MJD_UNIX_EPOCH: float = 40587.0
@@ -148,6 +152,13 @@ class FiredInjection:
         )
 
 
+def _is_production_log(p: Path) -> bool:
+    try:
+        return os.path.realpath(p) == os.path.realpath(DEFAULT_FIRED_LOG_PATH)
+    except (OSError, ValueError):
+        return True
+
+
 def append_fired_injection(
     log_path: os.PathLike | str,
     inj: FiredInjection,
@@ -161,6 +172,15 @@ def append_fired_injection(
     write of < PIPE_BUF is atomic vs concurrent appenders).
     """
     p = Path(log_path)
+    if os.environ.get("PYTEST_CURRENT_TEST") and _is_production_log(p):
+        # Tests that arm an injection through the dashboard used to land
+        # here: "phase6_auto_t1" (DM 500 at the phase centre) was in the
+        # live log 26 times, each one a fresh coincidence target for real
+        # events. tests/conftest.py points DSART_FIRED_INJECTION_LOG at a
+        # temp file; this catches any path that bypasses it.
+        LOG.warning("append_fired_injection: refusing to write the "
+                    "production log %s from a test", p)
+        return False
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(inj.to_dict(), separators=(",", ":"))
@@ -237,10 +257,13 @@ def event_coincident_inj_id(
 
     Coincidence = DM (fractional) AND sky (l/m) AND wall-clock time all
     within tolerance. Time uses the row's MJD vs the injection's
-    ``fired_at_unix``; a row with no usable MJD skips the time gate (DM +
-    sky only) since the whole point is a generous KEEP-side backstop.
+    ``fired_at_unix``. A row with no usable MJD matches nothing: without
+    the time gate, DM + sky alone would match any of the thousands of
+    logged injections at the same position (most sit at the phase centre).
     """
     row_unix = _mjd_to_unix(mjd)
+    if row_unix is None:
+        return None
     best: Optional[str] = None
     best_lm = float("inf")
     for inj in fired:
@@ -260,10 +283,9 @@ def event_coincident_inj_id(
             continue
         if lm_dist > lm_tol_rad:
             continue
-        if row_unix is not None:
-            dt = row_unix - inj.fired_at_unix
-            if not (-wall_pre_s <= dt <= wall_post_s):
-                continue
+        dt = row_unix - inj.fired_at_unix
+        if not (-wall_pre_s <= dt <= wall_post_s):
+            continue
         if lm_dist < best_lm:
             best_lm = lm_dist
             best = inj.inj_id

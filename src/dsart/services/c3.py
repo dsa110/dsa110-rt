@@ -215,8 +215,9 @@ class C3Config:
     # False: a CONFIRMED injection (cube_veto.confirmed_injection_id -- C2's
     # marker, a C1 inj_id, or a tight DM+sky+time match to the fired log)
     # is still KEPT but its voltages are not collected (~108 GB each at
-    # 2x); its staged fragments are released on the corr nodes. Events
-    # only the loose KEEP backstop calls injections are collected as real.
+    # 2x); its staged fragments are released on the corr nodes. (Since
+    # 2026-12-05 event_is_injection uses the same tight fired-log gates,
+    # so every event treated as an injection here is a confirmed one.)
     collect_injection_voltages: bool = True
     flag_only: bool = True               # conservative default
     mon_key: str = "/mon/c3/h23"

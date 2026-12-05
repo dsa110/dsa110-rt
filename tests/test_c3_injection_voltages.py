@@ -1,11 +1,12 @@
 """C3 skips voltage collection only for CONFIRMED injections (2026-11-11).
 
-``event_is_injection``'s fired-log backstop is deliberately loose (any
-sky position, +120 s) because it only ever exempts an event from the
-veto. On 2026-11-09 it labelled real events at DM 149-1035 as injections
-because a probe had fired within two minutes. Skipping collection loses
-data when wrong, so it keys on :func:`cube_veto.confirmed_injection_id`:
-C2's marker, a C1 ``inj_id``, or a tight DM + sky + time match.
+On 2026-11-09 ``event_is_injection``'s loose fired-log backstop (0.06 rad,
++120 s) labelled real events at DM 149-1035 as injections because a probe
+had fired within two minutes. Skipping collection loses data when wrong,
+so it keys on :func:`cube_veto.confirmed_injection_id`: C2's marker, a C1
+``inj_id``, or a tight DM + sky + time match. Since 2026-12-05 the backstop
+uses the same tight gates (an injection also skips the veto and Slack:
+261204lwra was hidden that way), so a merely nearby event is real.
 """
 
 from __future__ import annotations
@@ -80,8 +81,11 @@ def test_confirmed_injection_id_sources_and_the_loose_case(tmp_path: Path) -> No
                                      fired_log_path=log) == "fired:cal_probe_dm500_w8"
     # 261109gmox-like: DM within 10% and 60 s after a probe, but elsewhere in the field
     ev = _event(r, "d", dm=456.6, l=0.0024, m=-0.0085, mjd=MJD_EV + 56 / 86400.0)
-    assert CV.event_is_injection(ev, "d", fired_log_path=log)          # the loose backstop
+    assert not CV.event_is_injection(ev, "d", fired_log_path=log)      # a real event
     assert CV.confirmed_injection_id(ev, "d", fired_log_path=log) is None
+    # ...and the real probe detection is an injection under both
+    ev = _event(r, "f", dm=536.5, l=-0.0089, m=-0.0089)
+    assert CV.event_is_injection(ev, "f", fired_log_path=log)
     # no usable MJD: no time gate, so not confirmed
     assert CV.confirmed_injection_id(_event(r, "e", dm=536.5, l=-0.009, m=-0.009, mjd=0.0), "e",
                                      fired_log_path=log) is None
@@ -115,14 +119,14 @@ def test_confirmed_injection_is_kept_without_collection(tmp_path: Path, monkeypa
     assert svc._broadcaster.sent == ["inj"]                           # staging released
 
 
-def test_loosely_labelled_event_is_still_collected(tmp_path: Path, monkeypatch) -> None:
+def test_nearby_real_event_is_treated_as_real(tmp_path: Path, monkeypatch) -> None:
     planned: list = []
     _patch(monkeypatch, planned)
     svc = _service(tmp_path, collect=False)
     _event(tmp_path / "c", "real", dm=456.6, l=0.0024, m=-0.0085, mjd=MJD_EV + 56 / 86400.0)
     rec = svc.process_event("real")
-    assert rec["is_injection"] is True                                 # exempt from the veto...
-    assert planned == ["real"] and "skipped" not in rec["keep"]       # ...but its voltages collected
+    assert rec["is_injection"] is False                                # vetted + posted as real
+    assert planned == ["real"] and "skipped" not in rec["keep"]       # and its voltages collected
 
 
 def test_default_config_still_collects_injections(tmp_path: Path, monkeypatch) -> None:

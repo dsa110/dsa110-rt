@@ -69,7 +69,7 @@ def test_coincidence_dm_lm_time() -> None:
     fired = [_inj(inj_id="hit", dm=500.0, l=0.01, m=0.0, fired=now)]
     mjd = 40587.0 + now / 86400.0
     assert event_coincident_inj_id(
-        fired, mjd=mjd, dm_pc_cc=505.0, l_rad=0.012, m_rad=0.001,
+        fired, mjd=mjd, dm_pc_cc=505.0, l_rad=0.0101, m_rad=0.0001,
     ) == "hit"
     # DM too far
     assert event_coincident_inj_id(
@@ -79,26 +79,66 @@ def test_coincidence_dm_lm_time() -> None:
     assert event_coincident_inj_id(
         fired, mjd=mjd, dm_pc_cc=500.0, l_rad=0.5, m_rad=0.5,
     ) is None
-    # time too far (well outside +120 s window)
+    # time too far (well outside the +30 s window)
     assert event_coincident_inj_id(
         fired, mjd=40587.0 + (now + 9999) / 86400.0,
         dm_pc_cc=500.0, l_rad=0.01, m_rad=0.0,
     ) is None
 
 
-def test_coincidence_no_mjd_skips_time_gate() -> None:
+def test_coincidence_requires_a_time() -> None:
     fired = [_inj(inj_id="hit", dm=500.0, l=0.0, m=0.0, fired=1.0)]
-    # mjd<=0 → time gate skipped, DM+sky still required.
+    # mjd<=0: no time gate, and DM + sky alone match any logged injection
+    # at that position -- so no match at all.
     assert event_coincident_inj_id(
         fired, mjd=0.0, dm_pc_cc=500.0, l_rad=0.0, m_rad=0.0,
-    ) == "hit"
+    ) is None
+
+
+def test_coincidence_gates_bracket_the_measured_offsets() -> None:
+    """Real injections land 3.95-5.72 s after firing, within 1.6e-4 rad
+    (130 bot injections, 2026-12-04); 261204lwra was a real event 111 s
+    after and 1.4 deg away from a test record, and must not match."""
+    now = 1_700_000_000.0
+    fired = [_inj(inj_id="phase6_auto_t1", dm=500.0, l=0.0, m=0.0, fired=now)]
+
+    def at(dt, dm=500.0, l=0.0, m=0.0):
+        return event_coincident_inj_id(
+            fired, mjd=40587.0 + (now + dt) / 86400.0,
+            dm_pc_cc=dm, l_rad=l, m_rad=m)
+
+    assert at(4.0, l=1.6e-4) == "phase6_auto_t1"         # a real injection
+    assert at(5.7, dm=535.0, m=-1e-4) == "phase6_auto_t1"   # 7 % high in DM
+    assert at(111.0, dm=520.0, l=0.0244) is None         # 261204lwra
+    assert at(56.0, dm=456.6, l=0.0024, m=-0.0085) is None   # 261109gmox
+    assert at(5.0, l=0.003) is None                      # 5 cells off: not it
+    assert at(45.0) is None                              # too late
+
+
+def test_tests_cannot_write_the_production_log(tmp_path: Path, monkeypatch) -> None:
+    from dsart.coinc import inject_log as IL
+
+    prod = tmp_path / "operations" / "fired_injections.jsonl"
+    monkeypatch.setattr(IL, "DEFAULT_FIRED_LOG_PATH", str(prod))
+    assert IL.append_fired_injection(prod, _inj()) is False
+    assert not prod.exists()
+    # any other path is fine
+    assert IL.append_fired_injection(tmp_path / "other.jsonl", _inj())
+
+
+def test_dashboard_arming_in_a_test_writes_the_temp_log(
+        _isolated_fired_injection_log) -> None:
+    import os
+
+    assert os.environ["DSART_FIRED_INJECTION_LOG"] == str(
+        _isolated_fired_injection_log)
 
 
 def test_coincidence_prefers_closest_sky() -> None:
     now = 1_700_000_000.0
     mjd = 40587.0 + now / 86400.0
     fired = [
-        _inj(inj_id="far", dm=500.0, l=0.04, m=0.0, fired=now),
+        _inj(inj_id="far", dm=500.0, l=0.0015, m=0.0, fired=now),
         _inj(inj_id="near", dm=500.0, l=0.001, m=0.0, fired=now),
     ]
     assert event_coincident_inj_id(

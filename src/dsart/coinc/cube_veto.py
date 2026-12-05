@@ -810,8 +810,10 @@ def event_is_injection(
 
     Fails CLOSED toward "is injection" only on a positive signal; a
     missing marker means "treat as a real event" (the veto then applies).
-    The coincidence fallback (3) only ever EXEMPTS (KEEP), so a loose
-    match there is the safe direction.
+    The fallback (3) uses the same tight DM + sky + time gates as
+    :func:`confirmed_injection_id`: an event called an injection is also
+    never posted to Slack, so a loose match hides real bursts (2026-11-09
+    DM 149-1035; 261204lwra, 111 s after and 1.4 deg from a test record).
     """
     import csv
     import json
@@ -867,12 +869,14 @@ def event_is_injection(
 
 
 #: :func:`confirmed_injection_id` sky / time gates for the fired-log match:
-#: ~3 image cells (0.6 mrad each) and the arm-to-detection lag. The
-#: KEEP-side backstop above is far looser (0.06 rad, +120 s) -- safe for an
-#: exemption, not for skipping voltage collection.
-CONFIRM_LM_TOL_RAD = 0.002
-CONFIRM_WALL_PRE_S = 10.0
-CONFIRM_WALL_POST_S = 30.0
+#: ~3 image cells (0.6 mrad each) and the arm-to-detection lag. Since
+#: 2026-12-05 these are the inject_log defaults, so :func:`event_is_injection`
+#: applies the same gates (it used to use 0.06 rad / +120 s).
+from .inject_log import (  # noqa: E402
+    DEFAULT_COINC_LM_TOL_RAD as CONFIRM_LM_TOL_RAD,
+    DEFAULT_COINC_WALL_POST_S as CONFIRM_WALL_POST_S,
+    DEFAULT_COINC_WALL_PRE_S as CONFIRM_WALL_PRE_S,
+)
 
 
 def confirmed_injection_id(
