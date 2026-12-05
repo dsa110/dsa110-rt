@@ -803,6 +803,17 @@ The targeted KB/annulus/reimage/psr files pass on n03.
 
     If timing, a slightly later take (or a per-stream grace) would trade ~ms of latency for
     those rows.
+14. **Restart transients reach Slack.** After every arm, a pair of faint (S/N 11–13), low-DM
+    (117–240), n = 1–2 clusters is dumped at arm + 240–250 s, just after C2's 180 s
+    `startup_grace` ends. C3 has `r12 = n/a (no data at the trigger)` for them, so nothing vetoes
+    them.
+    - 12-05: 8 of the 11 sky KEEPs posted between 11:14 and 14:58 were these (boyy, stbr, cazs,
+      qtjg, emjg, vgvp, syul, mbpa), one pair per restart.
+    - The pre-kbring 04:52 restart did the same (ibyi/qoly, arm + 246 s). C3 rejected that pair
+      only because R1 fired.
+    - So it's a restart artefact, multiplied by today's restarts, not KB.
+    - Fix options: lengthen the grace to ~300 s, or have C3 not KEEP a no-data-at-trigger event
+      within ~5 min of an arm.
 13. **Flood latency** (§6.7). During the daily 15:31 satellite flood, ~10 % of windows exceeded
     181 ms, with ≤ 2.6 s lag and 0 seeks. It is host-side C1 load: metering / clustering of
     thousands of rows per minute.
