@@ -946,6 +946,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         producer = CutoutProducer(eng, search_node_id=a.search_node_id, gpu_half=a.gpu_half,
                                   out_root=Path(a.cutout_root), plan=plan,
                                   plan_id=int(plan.plan_id), geometry=geom, value_map=vm,
+                                  owner_kernel=okern,
                                   clock_mjd=lambda t0e: clock.mjd_of_native(int(t0e) * ext),
                                   batch_pause_s=float(a.cutout_batch_pause_s))
         if a.upload_dest_host:
