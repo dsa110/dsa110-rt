@@ -131,3 +131,34 @@ def test_dm_time_from_cutouts_stacks_halves_by_dm(tmp_path: Path) -> None:
     assert np.isnan(d["plane"][1, :4]).all() and (d["plane"][1, 4:] == 2).all()
     assert d["t_trig"] == 5 and d["width"] == 2
     assert R.dm_time_from_cutouts(tmp_path / "nothing") is None
+
+
+def test_dm_time_from_cutouts_masks_rows_without_data(tmp_path: Path) -> None:
+    """2026-12-05: per-row row_valid -> those rows of that coarse DM's fines are
+    NaN (R12 can only lose evidence); an older cutout's whole-DM 0 with input
+    present is not masked; a DM with no valid row at all is dropped whole."""
+    import json
+
+    from dsart.x2.cutout.products import ROW_VALID_RULE_KEY, ROW_VALID_RULE_PER_ROW
+
+    cut = tmp_path / "ev" / "cutouts"
+    cut.mkdir(parents=True)
+    per_row = json.dumps({ROW_VALID_RULE_KEY: ROW_VALID_RULE_PER_ROW})
+    rv = np.ones((16, 2), np.uint8)
+    rv[3:6, 1] = 0                                             # coarse block 1 = fines 2, 3
+    for name, t0, fdm, rv_, sj in (("cutout_s1_g0.npz", 1000, [100.0, 110.0, 120.0, 130.0], rv, per_row),
+                                   ("cutout_s2_g0.npz", 1000, [200.0, 210.0], np.zeros((16, 1), np.uint8), "{}"),
+                                   ("cutout_s9_g0.npz", 1000, [300.0], np.zeros((16, 1), np.uint8), per_row)):
+        n_f = len(fdm)
+        off = [0, 2, 4] if n_f == 4 else [0, n_f]
+        _cutout(cut / name, t0=t0, fdm=fdm, pix=np.ones((16, n_f)), ivf=0.999)
+        with np.load(cut / name) as z:
+            a = dict(z)
+        a.update(row_valid=rv_, fine_offset=np.asarray(off, np.int32), status_json=np.array(sj))
+        np.savez(cut / name, **a)
+    d = R.dm_time_from_cutouts(tmp_path / "ev", kind="pix")
+    assert d["n_halves"] == 2 and list(d["dms"]) == [100.0, 110.0, 120.0, 130.0, 200.0, 210.0]
+    pl = d["plane"]
+    assert np.isnan(pl[2:4, 3:6]).all()
+    assert np.isfinite(np.delete(pl[2:4], [3, 4, 5], axis=1)).all()
+    assert np.isfinite(pl[[0, 1, 4, 5]]).all()

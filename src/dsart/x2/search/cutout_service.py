@@ -48,7 +48,7 @@ _LOG = logging.getLogger(__name__)
 __all__ = [
     "REQ_STRUCT", "STATUS_STRUCT", "CutoutRequest", "decode_request", "encode_status",
     "CutoutImages", "CutoutProducer", "CutoutListener", "make_uploaders", "fine_axis_for_owner",
-    "owner_meta",
+    "owner_meta", "row_input_frac", "ROW_VALID_MIN_FRAC",
     "ACCEPTED", "DONE", "PARTIAL", "FAILED",
 ]
 
@@ -61,6 +61,18 @@ FLAG_CUTOUT, FLAG_RAW, FLAG_INJECTION, FLAG_MANUAL, FLAG_RESEND = 1, 2, 4, 8, 16
 ACCEPTED, DONE, PARTIAL, FAILED = 1, 2, 3, 4
 R_OK, R_TOO_LATE, R_WINDOW_TIMEOUT, R_QUEUE_FULL, R_PLAN_MISMATCH, R_BAD_REQUEST = 0, 1, 2, 3, 4, 5
 R_GPU, R_IO, R_UPLOAD, R_SHUTDOWN = 6, 7, 8, 9
+
+#: A cutout row of a coarse DM is valid when EVERY fine DM's image of that row
+#: had at least this fraction of its stream inputs (``row_input_frac``).
+#: Missing inputs are zero-filled (SPEC §6), so an image missing a few streams
+#: is the same image at slightly lower S/N; only a row that lost a large part
+#: of its band is blanked. 0.75 keeps a row through four dead chgroups
+#: (4 streams each of 64). Until 2026-12-05 a whole DM was marked invalid when
+#: ANY input of its window was missing: n01's ~0.05 % datagram loss (one
+#: stream, 4-row runs) blanked every n01 cutout. On 261205qtjg the strict
+#: per-row rule (every stream of every fine) would still blank 16-91 % of
+#: n01's rows; this one blanks none (worst row 62/64 streams).
+ROW_VALID_MIN_FRAC = 0.75
 
 
 @dataclass(frozen=True)
@@ -219,6 +231,43 @@ def fine_axis_for_owner(oplan, plan=None, *, t_ext_native: int) -> Dict[str, np.
     }
 
 
+def row_input_frac(valid: np.ndarray, row0: int, shifts: np.ndarray, t_lo: int,
+                   t_hi: int) -> np.ndarray:
+    """``[t_hi - t_lo, F]`` float32: for tier row ``t`` and fine ``f`` the
+    fraction of the ``S`` streams whose input row ``t - shifts[f, s]`` is valid
+    (what the image of ``(t, f)`` was summed from; ``valid [S, n]`` covers
+    stream rows ``row0 .. row0 + n - 1``, rows outside it count as missing).
+
+    Built from the INVALID ``(stream, row)`` entries only (each spoils the
+    images ``t = row + shifts[f, s]`` of every f), as the engine's
+    ``_valid_fraction``: datagram loss leaves a few per window."""
+    valid = np.asarray(valid, dtype=bool)
+    sh = np.asarray(shifts, dtype=np.int64)
+    F, S = sh.shape
+    T = int(t_hi) - int(t_lo)
+    if T <= 0:
+        return np.ones((0, F), dtype=np.float32)
+    if valid.shape[0] != S:
+        raise ValueError(f"valid has {valid.shape[0]} streams, shifts {S}")
+    lo, hi = int(t_lo) - int(sh.max()), int(t_hi) - int(sh.min())    # rows any (t, f, s) reads
+    win = np.zeros((S, hi - lo), dtype=bool)
+    a, b = max(lo, int(row0)), min(hi, int(row0) + valid.shape[1])
+    if b > a:
+        win[:, a - lo:b - lo] = valid[:, a - int(row0):b - int(row0)]
+    bad_s, bad_w = np.nonzero(~win)
+    if bad_s.size == 0:
+        return np.ones((T, F), dtype=np.float32)
+    if bad_s.size > T * S:                                    # mostly missing: gather densely
+        src = np.arange(int(t_lo), int(t_hi))[:, None, None] - sh[None, :, :] - lo   # [T, F, S]
+        ok = win[np.arange(S)[None, None, :], src]
+        return (ok.sum(axis=2) / float(S)).astype(np.float32)
+    rel = (lo + bad_w)[:, None] + sh[:, bad_s].T - int(t_lo)   # [n_bad, F] tier row - t_lo
+    hit = (rel >= 0) & (rel < T)
+    n_bad = np.zeros((T, F), dtype=np.int64)
+    np.add.at(n_bad, (rel[hit], np.nonzero(hit)[1]), 1)
+    return ((S - n_bad) / float(S)).astype(np.float32)
+
+
 class CutoutImages:
     """Per-fine image source over EXTERNAL rows ``[t0_ext, t0_ext + n_t)``.
 
@@ -229,16 +278,22 @@ class CutoutImages:
     image, so they are bit-identical. (G2 2026-11-09: an LRU of 2 DMs over a
     half's 3 re-imaged each DM ~12 times per request -- cutouts took
     150-190 s against C2's 120 s wait.)
+
+    Row validity is per ROW (:meth:`valid`): ``row_input_frac`` of each DM's
+    input window, ``row_valid[e, k]`` = every fine of DM k had at least
+    ``min_row_frac`` of its streams at ext row e.
     """
 
     def __init__(self, engine, *, t0_ext: int, n_t: int,
                  raw: Optional[Dict[int, tuple]] = None, pix: tuple = (-1, -1),
                  batch_rows: int = 32, batch_pause_s: float = 0.0,
-                 centre_pix: Optional[tuple] = None, value_uv=None) -> None:
+                 centre_pix: Optional[tuple] = None, value_uv=None,
+                 min_row_frac: float = ROW_VALID_MIN_FRAC) -> None:
         self.eng = engine
         self.t0 = int(t0_ext)
         self.n_t = int(n_t)
         self.raw = raw or {}
+        self.min_row_frac = float(min_row_frac)
         # annulus re-centring (gridkern R6): the source is imaged at the centre
         self.centre_pix = None if centre_pix is None else (int(centre_pix[0]),
                                                            int(centre_pix[1]))
@@ -262,7 +317,15 @@ class CutoutImages:
         t_rows = e_rows // r
         tlo, thi = int(t_rows[0]), int(t_rows[-1]) + 1
         snap = self.raw.get(spec.d)
-        kw = {} if snap is None else dict(raw=snap[0], valid=snap[1], raw_row0=int(snap[2]))
+        if snap is None:
+            # no copy (a TOO_LATE DM, or a direct build): read the window here, as
+            # reimage_iter would, so its validity is in hand for the row rule
+            s_lo = tlo - spec.max_pos
+            raw, valid = self.eng.ring.wait_window(spec.d, s_lo, thi + spec.max_neg - s_lo,
+                                                   timeout_s=self.eng.cfg.wait_timeout_s)
+            snap = (raw, valid, s_lo)
+        kw = dict(raw=snap[0], valid=snap[1], raw_row0=int(snap[2]))
+        q = row_input_frac(snap[1], int(snap[2]), spec.shifts, tlo, thi)   # [tier rows, F]
         if self.centre_pix is not None:
             vuv = self.value_uv.get(spec.d) if isinstance(self.value_uv, dict) else self.value_uv
             kw.update(centre_pix=self.centre_pix, value_uv=vuv)
@@ -273,8 +336,8 @@ class CutoutImages:
         ppix = np.empty((thi - tlo, F), dtype=np.int32)
         in_img = 0 <= self.pix[0] < N and 0 <= self.pix[1] < N      # annulus: may be outside
         lc = np.empty((thi - tlo if in_img else 0, F), dtype=np.float32)
-        sig, vf = [], []
-        for rows, img, v, red in self.eng.reimage_iter(
+        sig = []
+        for rows, img, _v, red in self.eng.reimage_iter(
                 spec.d, tlo, thi, batch_rows=self.batch_rows, normalise=True,
                 reduce_pix=self.pix, **kw):
             a, b = int(rows[0]) - tlo, int(rows[-1]) + 1 - tlo
@@ -284,13 +347,14 @@ class CutoutImages:
                 lc[a:b] = red[2]
             s, _found = self.eng.sigma_at(spec.d, rows)
             sig.append(s)
-            vf.append((len(rows), v))
             if self.batch_pause_s > 0:                           # let the live search breathe
                 time.sleep(self.batch_pause_s)
         idx = t_rows - tlo                                       # ext row -> tier row
+        q_ext = q[idx]                                           # [n_t, F]
         ent = dict(img=tier_img, idx=idx, sigma=np.concatenate(sig, axis=0)[idx],
                    peak=peak[idx], pix=ppix[idx], lc=lc[idx] if lc.shape[0] else lc,
-                   valid_frac=float(sum(n * v for n, v in vf) / max(1, sum(n for n, _ in vf))))
+                   row_frac=q_ext.min(axis=1),                   # worst fine per ext row
+                   fine_frac=q_ext.mean(axis=0) if q_ext.size else np.ones(F, np.float32))
         self.cache[spec.d] = ent
         return ent
 
@@ -320,16 +384,32 @@ class CutoutImages:
         return out
 
     def valid(self) -> tuple:
-        """``(row_valid [n_t, D] uint8, input_valid_frac [F] float32)``."""
+        """``(row_valid [n_t, D] uint8, input_valid_frac [F] float32)``.
+
+        ``row_valid[e, k]`` = 1 when every fine of DM k had at least
+        ``min_row_frac`` of its streams at ext row e (and any at all);
+        ``input_valid_frac[f]`` = the fraction of fine f's (row, stream)
+        inputs present over the window (0 = no input at all)."""
         D = len(self.specs)
         rv = np.ones((self.n_t, D), dtype=np.uint8)
         ivf = np.zeros(int(self.offsets[-1]), dtype=np.float32)
         for k in range(D):
             ent = self._dm(k)
-            ivf[self.offsets[k]:self.offsets[k + 1]] = ent["valid_frac"]
-            if ent["valid_frac"] < 1.0:
-                rv[:, k] = 0
+            ivf[self.offsets[k]:self.offsets[k + 1]] = ent["fine_frac"]
+            m = ent["row_frac"]
+            rv[:, k] = ((m >= self.min_row_frac) & (m > 0.0)).astype(np.uint8)
         return rv, ivf
+
+    def valid_detail(self) -> dict:
+        """The row rule and its outcome for the cutout's ``status_json``
+        (``products.ROW_VALID_RULE_KEY`` marks a per-row ``row_valid``)."""
+        from ..cutout.products import ROW_VALID_RULE_KEY, ROW_VALID_RULE_PER_ROW
+
+        rv, ivf = self.valid()
+        return {ROW_VALID_RULE_KEY: ROW_VALID_RULE_PER_ROW,
+                "row_valid_min_frac": round(self.min_row_frac, 4),
+                "rows_invalid": [int(x) for x in (rv == 0).sum(axis=0)],
+                "input_valid_frac_min": round(float(ivf.min()) if ivf.size else 1.0, 6)}
 
 
 class CutoutProducer:
@@ -593,7 +673,10 @@ class CutoutProducer:
         # the engine's own DMs (not the whole half's: an engine may own a subset)
         axis = fine_axis_for_owner(self.eng.plan, self.plan,
                                    t_ext_native=self.eng.plan.ext_native)
+        # per-row validity (a few lost datagrams no longer blank a DM); "partial"
+        # = some row of some DM lost more than 1 - ROW_VALID_MIN_FRAC of its band
         rv, ivf = src.valid()
+        meta = dict(meta, **src.valid_detail())
         status = "complete" if rv.all() else "partial"
         mjd = self.clock_mjd(t0) if self.clock_mjd is not None else 0.0
         arrays = assemble_cutout(
@@ -635,9 +718,17 @@ class CutoutProducer:
         cut_err: Optional[Exception] = None
         path = None
         status = "partial"
+        rows_invalid: list = []
+        n_dm_ok, vfrac = 0, 0.0
         try:
             t = time.monotonic()
             arrays, status = self.build_arrays(req, snaps)
+            rv = np.asarray(arrays["row_valid"])
+            rows_invalid = [int(x) for x in (rv == 0).sum(axis=0)]
+            n_dm_ok = int(sum(1 for d, x in zip(arrays["coarse_owned"], rows_invalid)
+                              if x == 0 and int(d) not in too_late))
+            ivf = np.asarray(arrays["input_valid_frac"], dtype=np.float64)
+            vfrac = float(ivf.mean()) if ivf.size else 0.0
             t1 = time.monotonic()
             path, _manifest = write_cutout(event_dir / "cutouts", arrays)
             ms["build"], ms["write"] = int(1e3 * (t1 - t)), int(1e3 * (time.monotonic() - t1))
@@ -667,13 +758,15 @@ class CutoutProducer:
         with self._lock:
             self._seen[req.key] = state
         _LOG.info("cutout %s s%dg%d %s in %d ms: copy %d build %d write %d raw %d ms "
-                  "(%.2f GB)%s", req.event_name, self.sid, self.g,
+                  "(%.2f GB) input %.5f%s%s", req.event_name, self.sid, self.g,
                   "done" if state == DONE else "partial", self.last_latency_ms, ms["copy"],
-                  ms["build"], ms["write"], ms["raw"], raw_bytes / 1e9,
+                  ms["build"], ms["write"], ms["raw"], raw_bytes / 1e9, vfrac,
+                  f" rows_invalid={rows_invalid}" if any(rows_invalid) else "",
                   f" too_late={too_late}" if too_late else "")
         return state, (R_TOO_LATE if too_late else R_OK), dict(
             path=str(path), raw_bytes=raw_bytes, too_late=too_late,
-            latency_ms=self.last_latency_ms)
+            latency_ms=self.last_latency_ms, rows_invalid=rows_invalid, n_dm_ok=n_dm_ok,
+            valid_frac=vfrac)
 
     def _fail(self, req: CutoutRequest, err: Exception, t_start: float, *,
               raw_bytes: int = 0) -> tuple:
@@ -723,8 +816,9 @@ class CutoutListener:
 
     def _status(self, req, state, reason, **kw) -> None:
         n = len(self.p.eng.plan.dms)
+        n_ok = kw.pop("n_ok", n if state == DONE else 0)
         self._send(encode_status(req, state, reason, sid=self.p.sid, g=self.p.g, n_dm=n,
-                                 n_ok=n if state == DONE else 0, **kw))
+                                 n_ok=n_ok, **kw))
 
     def run(self) -> None:
         """Socket thread: validate, ACK, copy the rows (``capture``); a builder
@@ -758,8 +852,12 @@ class CutoutListener:
                 ready.clear()
                 continue
             state, reason, info = self.p.serve(req, event_dir=self.event_root / req.event_name)
+            extra = {}
+            if state != FAILED:                 # DMs with every row valid, mean input fraction
+                extra = dict(n_ok=int(info.get("n_dm_ok", 0)),
+                             valid_frac=float(info.get("valid_frac", 0.0)))
             self._status(req, state, reason, raw_bytes=info.get("raw_bytes", 0),
-                         latency_ms=info.get("latency_ms", 0))
+                         latency_ms=info.get("latency_ms", 0), **extra)
 
     def stop(self) -> None:
         self._stop.set()

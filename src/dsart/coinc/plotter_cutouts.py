@@ -150,16 +150,17 @@ def assemble_dm_time(
         row = np.full(n_t, np.nan, np.float32)
         off = int(p.t0_ext) - t_lo
         series = np.asarray(p.peak_grid[:, j], np.float32).copy()
-        # row_valid is 0 for a whole coarse DM when ANY input of its window is
-        # missing -- n01/n02 always lose ~1e-3 of their packets (fabric), and
-        # missing inputs are zero-filled, so those images are still good. Blank
-        # only a plane that carried no input at all (its window had rotated
-        # out of the raw ring). (2026-11-09: the n01/n02 halves' coarse DMs --
-        # half the waterfall, often the trigger's band -- were blank.)
-        no_input = (p.input_valid_frac is not None and p.input_valid_frac.size
-                    and float(np.max(p.input_valid_frac)) <= 0.0)
-        if p.row_valid is not None and (p.input_valid_frac is None or no_input):
-            series[~np.asarray(p.row_valid, bool)] = np.nan
+        # Blank the rows that carry no data. ``p.row_valid`` is per row
+        # (products.effective_row_valid): rows that lost a large part of their
+        # band; for cutouts written before the per-row rule, only a plane with
+        # no input at all (window rotated out of the raw ring). Missing inputs
+        # are zero-filled, so n01/n02's light datagram loss leaves good images.
+        # (2026-11-09: the n01/n02 halves -- half the waterfall -- were blank.)
+        if p.row_valid is not None:
+            series[~np.asarray(p.row_valid, bool)[:series.shape[0]]] = np.nan
+        elif (p.input_valid_frac is not None and p.input_valid_frac.size
+              and float(np.max(p.input_valid_frac)) <= 0.0):
+            series[:] = np.nan
         row[off:off + series.shape[0]] = series
         rows_img.append(row)
         row_dm.append(dm)
@@ -177,6 +178,19 @@ def _nan_boxcar(row: np.ndarray, w: int, boxcar) -> np.ndarray:
     ok = np.isfinite(row)
     out = boxcar(np.where(ok, row, 0.0), w)
     out[~ok] = np.nan
+    return out
+
+
+def _valid_z(series: np.ndarray, row_valid: Optional[np.ndarray], robust_z) -> np.ndarray:
+    """``robust_z`` of the valid, finite rows; NaN elsewhere (a gap in the
+    line, and no influence on the median / MAD)."""
+    x = np.asarray(series, np.float32)
+    ok = np.isfinite(x)
+    if row_valid is not None:
+        ok &= np.asarray(row_valid, bool)[:x.shape[0]]
+    out = np.full(x.shape, np.nan, np.float32)
+    if ok.any():
+        out[ok] = robust_z(x[ok])
     return out
 
 
@@ -330,15 +344,18 @@ def render_cutout_plots(job, products: EventProducts) -> List[Path]:
         plane, j = owner
         t_us = float(plane.t_ext_us or 524.288)
         x = (np.arange(plane.peak_grid.shape[0]) + int(plane.t0_ext) - t_peak) * t_us / 1000.0
+        rv = plane.row_valid                      # invalid rows: gaps, not in the median
         fig, ax = plt.subplots(figsize=(8.0, 3.6))
-        ax.plot(x, P._robust_z(plane.peak_grid[:, j]), color="#b2bec3", lw=1.0,
+        ax.plot(x, _valid_z(plane.peak_grid[:, j], rv, P._robust_z), color="#b2bec3", lw=1.0,
                 alpha=0.9, label="image max (context)")
         if plane.pix_lc is not None:
             pix = np.asarray(plane.pix_lc[:, j], np.float32)
-            ax.plot(x, P._robust_z(pix), color="#0984e3", lw=1.2,
+            ax.plot(x, _valid_z(pix, rv, P._robust_z), color="#0984e3", lw=1.2,
                     label=f"pixel ({peak.l_pix},{peak.m_pix}) raw")
             if w > 1:
-                ax.plot(x, P._robust_z(P._boxcar(pix, w)), color="#d63031", lw=1.8,
+                pv = pix if rv is None else np.where(np.asarray(rv, bool)[:pix.size], pix, np.nan)
+                ax.plot(x, _valid_z(_nan_boxcar(pv, w, P._boxcar), None, P._robust_z),
+                        color="#d63031", lw=1.8,
                         label=f"pixel, boxcar {w * t_us / 1000:.2f} ms (detector-matched)")
         ax.axvline(0.0, color=P._RETICLE, lw=1.4, ls="--", label="detection")
         ax.tick_params(axis="both", labelsize=P._TICK_FONTSIZE)
