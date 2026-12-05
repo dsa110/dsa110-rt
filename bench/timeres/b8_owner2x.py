@@ -1036,7 +1036,14 @@ def run_half(a, half: int, k1: str, k3b: str, seconds: float, part: Path) -> dic
     oplan = owner_plan_from_tiered(plan, half=half)
     # gridkern wiring exactly as the service: owner kernel (nearest on gridded), the
     # Phase O overlap flags and the annulus mode into EngineConfig, DmInputs.annulus
-    inp, okern, notes = _kbring_inputs(a, op, vm)
+    try:
+        inp, okern, notes = _kbring_inputs(a, op, vm)
+    except (RuntimeError, ValueError) as exc:               # e.g. kb without K1-MAP: say so
+        err = dict(half=half, opoint=a.opoint, k1=k1, k3b=k3b, tag=a.tag, final=True,
+                   stop="error", error=f"{type(exc).__name__}: {exc}",
+                   owner_kernel_requested=getattr(a, "owner_kernel", "nearest"))
+        _atomic_json(part, err)
+        return err
     _ok, ann_mode, _n = xs.effective_kbring(op, okern, a.annulus)
     cfg = xs.engine_config_from_args(
         a, backend="gpu" if not a.cpu else "cpu", fft_mode=a.fft_mode,
@@ -1300,6 +1307,12 @@ def cmd_engine(a) -> int:
             hj = json.loads(p.read_text())
             if hj.get("stop") == "no_data":
                 no_data = True
+            if hj.get("stop") == "error":
+                summary["results"].append(dict(check="engine", half=h, k1=k1, k3b=k3b,
+                                               status="fail", error=hj.get("error"),
+                                               tag=hj.get("tag"), owner_kernel_requested=hj.get(
+                                                   "owner_kernel_requested")))
+                continue
             summary["results"].append(_engine_gate(hj))
         _atomic_json(out / "b8_engine.json", summary)
     res = summary["results"]

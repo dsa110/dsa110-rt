@@ -165,7 +165,8 @@ for v in sys.argv[2:]:
             "host_ms_p50", "gpu_duty", "chain_us_per_image", "lag_recovery_seeks", "lag_ms_max",
             "gpu_mem_peak_mb", "owner_kernel", "owner_id", "csr_entries", "annulus_mode",
             "annulus_error", "fetch_threads", "fetch_chunks", "prefetch_next", "dm_order",
-            "layer1_device", "n_cycles", "overlap_status", "annulus_status", "reason", "rc")}
+            "layer1_device", "n_cycles", "overlap_status", "annulus_status", "reason", "rc",
+            "error", "plan_gate")}
             | {"stage_us_per_image": {k: round(x, 4) for k, x in st.items()},
                "host_phase_ms": r.get("host_phase_ms")})
     rows[v] = {"opoint": j.get("opoint"), "input": j.get("input"), "minutes": j.get("minutes"),
@@ -177,7 +178,8 @@ for v, r in rows.items():
               f"p50 {h.get('wall_ms_p50') or 0:.1f} p99 {h.get('wall_ms_p99') or 0:.1f} ms "
               f"duty {h.get('gpu_duty') or 0:.3f} chain {h.get('chain_us_per_image') or 0:.3f} us "
               f"seeks {h.get('lag_recovery_seeks')} mem {h.get('gpu_mem_peak_mb') or 0:.0f} MB "
-              f"gate {h.get('status')} plan_gate {h.get('plan_gate_ok')}")
+              f"gate {h.get('status')} plan_gate {h.get('plan_gate_ok')}"
+              + (f" ERROR {h['error']}" if h.get("error") else ""))
     if "error" in r:
         print(f"{v}: {r['error']}")
 print(f"matrix: {out / 'matrix.json'}")
