@@ -100,6 +100,15 @@ def _missing_note(job) -> str:
     return f" · missing {', '.join(sorted(miss))}" if miss else ""
 
 
+def _is_manual(cut) -> bool:
+    """The cutout answers a MANUAL request (``request_flags`` & CUTOUT_FLAG_MANUAL)."""
+    from .wire import CUTOUT_FLAG_MANUAL
+    try:
+        return bool(int(cut.scalar("request_flags")) & CUTOUT_FLAG_MANUAL)
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
 def _status_detail(cut) -> Dict[str, Any]:
     """The cutout's ``status_json`` (re-imaging metadata: owner kernel,
     annulus ``centre_pix`` / ``req_l_pix`` / ``req_m_pix``); {} if absent."""
@@ -301,7 +310,11 @@ def render_cutout_plots(job, products: EventProducts) -> List[Path]:
         if recentred:
             where = (f"annulus candidate pixel (l,m)=({det.get('req_l_pix')},"
                      f"{det.get('req_m_pix')}) re-centred to ({lp},{mp})")
-        elif in_img or (lp, mp) == (-1, -1):
+        elif _is_manual(cut):
+            # the MANUAL flag, not the (-1, -1) value: that is also a legal
+            # annulus pixel (gridkern R6)
+            where = "manual request (no candidate pixel)"
+        elif in_img:
             where = f"detected pixel (l,m)=({lp},{mp})"
         else:
             where = f"detected pixel (l,m)=({lp},{mp}) outside the image"

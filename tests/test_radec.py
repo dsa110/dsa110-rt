@@ -45,13 +45,18 @@ except Exception as exc:  # pragma: no cover - env-dependent
 # ---------------------------------------------------------------------------
 
 # Worked example (validated in the feature spec against a known pulsar).
+# 2026-12-05 (x2/fu-annulus): expected values recomputed for the exact
+# instrument-frame + SIN inverse (event_astrometry._apparent_to_icrs). The old
+# small-angle recipe gave (234.0911, 17.5598): at m = 1.2 deg it ignored the
+# cos(lat - dec0) = 0.934 compression of the raw-baseline image's m axis, i.e.
+# Dec was 4.8' low (RA moves 3").
 WORKED = dict(
     mjd=61236.164976203705,
     l=0.00436332313,
     m=0.02094395102,
     pointing_dec_deg=16.273406015527343,
-    exp_ra=234.0911,
-    exp_dec=17.5598,
+    exp_ra=234.0903,
+    exp_dec=17.6391,
 )
 
 # PSR B1933+16 = J1935+1616 (psrcat), the ground-truth for 260709vmue.

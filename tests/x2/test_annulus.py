@@ -504,11 +504,12 @@ def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, bur
     raw = _raw_rows(vm, inp, y)
     ring = MemoryRing({spec.d: inp.fmt}, S, t_buf=n_rows + 8)
     ring.push(spec.d, 0, raw)
+    kw = dict(layer2_n_burnin=0)
+    kw.update(cfg_kw or {})
     cfg = EngineConfig(backend=backend, cpu_impl="fast", fft_mode="pruned" if backend == "cpu" else "fused",
-                       layer2_n_burnin=0, annulus_mode=mode,
+                       annulus_mode=mode,
                        annulus_dir=str(tmp_path) if tmp_path is not None else None,
-                       k1_impl="staged", k3b_impl="reg" if backend == "gpu" else "v1",
-                       **(cfg_kw or {}))
+                       k1_impl="staged", k3b_impl="reg" if backend == "gpu" else "v1", **kw)
     return OwnerEngine(plan, {spec.d: inp}, ring, cfg), spec
 
 

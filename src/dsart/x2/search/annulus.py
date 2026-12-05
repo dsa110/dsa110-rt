@@ -59,12 +59,30 @@ threshold / merge-radius rules (:func:`.candidates.decode_topk`).
 
 R5 modes (``EngineConfig.annulus_mode``): ``shadow`` detects, logs (node log + JSONL under
 ``EngineConfig.annulus_dir``) and counts (:meth:`AnnulusEngine.status`), never emitting;
-``emit`` also appends the candidates to the DM's cycle result (C1; the engine merges the
-box and annulus groups separately, ``engine.merge_c1_split``). Cross ghosts of bright
-box sources (:func:`annulus_ghosts`: an annulus candidate in the column / row of a much
-brighter box candidate of the same DM-cycle) are logged with ``ghost_of`` and never
-emitted. Host-time caps for RFI
-storms: 32 decoded entries per DM-cycle, 32 JSONL records and 3 node-log lines per cycle.
+``emit`` also appends the candidates that pass the emit gate to the DM's cycle result (C1;
+the engine merges the box and annulus groups separately, ``engine.merge_c1_split``). Cross
+ghosts of bright box sources (:func:`annulus_ghosts`: an annulus candidate in the column /
+row of a much brighter box candidate of the same DM-cycle) are logged with ``ghost_of`` and
+never emitted. Host-time caps for RFI storms: 32 decoded entries per DM-cycle, 32 JSONL
+records and 3 node-log lines per cycle.
+
+Emit gate (:class:`AnnulusEmitRules`, :class:`AnnulusEmitGate`; evaluated in BOTH modes, so
+the shadow JSONL carries ``emit`` / ``veto`` per record and :meth:`AnnulusEngine.status` the
+would-emit counters). The decode / log threshold stays the C1 base (9.55); a candidate is
+emitted only if it is not a ghost, not NOISE_WARMUP, not PARTIAL_FANIN (valid fraction below
+``min_valid_fraction``), S >= 12, not the q64 filter, both arms carry >= 0.5 of their
+point-source share (``E >= 0.5 aw S``, ``N >= 0.5 bw S``), and its DM-cycle / half-cycle /
+column is not RFI-like: > 6 balanced entries within 0.5x of the DM-cycle's brightest
+(``dense``), balanced entries within 0.5x of the brightest in >= 2 of the half's coarse DMs
+(``multi_dm``: a half's DMs are >= 680 pc/cc apart, a real burst lights one), or a column
+(+-1) with balanced entries in >= 4 earlier cycles spanning >= 60 s within 10 min
+(``hot_column``). Numbers from the 2026-12-05 shadow JSONL (gridkern RESULTS / the x2/fu-annulus
+report): 13,500 C1 rows/h fleet-wide without the gate -> ~35/h with it.
+
+Layer-2 burn-in (:class:`AnnLayer2`, annulus only; the box's ``Layer2State`` is unchanged):
+the burn-in divisor is the per-kernel median of the valid cubes' sigma (no ratio clamp) and
+NOISE_WARMUP stays set until that median has converged, so a too-low first cube can no
+longer lock the clamp for the 64-cube escape (the post-arm S/N 40-60 bursts of 2026-12-05).
 
 Peak S/N of the co-add at a beam centre = ``sqrt(a^2 + b^2) / sqrt(sum n)`` = 0.710 of the
 full image (natural weighting); a source lights its EW row at ``a^2/(a^2+b^2)`` = 0.64 and
@@ -72,14 +90,15 @@ its NS column at 0.36 of its peak (the cross response).
 """
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import math
 import os
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -97,6 +116,9 @@ __all__ = [
     "annulus_detect_cuda",
     "pair_bruteforce",
     "decode_annulus",
+    "AnnLayer2",
+    "AnnulusEmitRules",
+    "AnnulusEmitGate",
     "AnnulusEngine",
 ]
 
@@ -1228,6 +1250,248 @@ def annulus_ghosts(cands: List[Candidate2x], box: List[Candidate2x], *, radius_t
 
 
 # ---------------------------------------------------------------------------------------
+# R3b: Layer-2 burn-in (annulus only) and the emit gate
+# ---------------------------------------------------------------------------------------
+class AnnLayer2:
+    """Annulus Layer-2 normaliser: a convergence-gated robust burn-in in front of the
+    production :class:`~dsart.noise_norm.layer2.Layer2State` (unchanged; the box keeps its
+    own).
+
+    Why (2026-12-05 shadow JSONL, e.g. half 0 d16 q32 at the 16:43:40 arm): Layer2State's
+    burn-in is a Welford mean whose FIRST cube replaces the seed, and its ``sigma_max_ratio``
+    clamp is armed from cube 1. A too-low first-cube sigma (cause unconfirmed) therefore
+    drops ``s_k`` to the per-kernel floor, every later (normal) cube is > 4x it and rejected
+    until the 64-cube escape (~13 s), NOISE_WARMUP is cleared after 30 cubes, and the annulus
+    logs S/N 40-60 entries (~16x inflated) for ~7 s after every such arm.
+
+    Here, while burning in: the divisor is the per-kernel MEDIAN of the buffered valid
+    cubes' sigma (the last ``2 n_burnin``; the seed until the first; floored like the EMA),
+    with no ratio clamp; burn-in
+    ends once >= ``n_burnin`` valid cubes are in AND the median of the last ``n_conv`` of
+    them agrees with the median of the buffer (the last ``2 n_burnin``) within ``conv_tol``
+    for every kernel -- or, failing that, after ``max_burnin`` cubes (``forced``). The
+    Layer2State then takes over with ``s_k`` = that median and its burn-in done (EMA + clamp
+    from there). ``n_burnin == 0`` is the Layer2State alone (the twins' tests).
+    """
+
+    N_CONV = 10
+    CONV_TOL = 0.10
+    MAX_BURNIN = 300                  # cubes (~60 s at 0.2 s): then hand over regardless
+
+    def __init__(self, base, *, seeds, floors, n_burnin: int, n_conv: Optional[int] = None,
+                 conv_tol: Optional[float] = None, max_burnin: Optional[int] = None) -> None:
+        self.base = base
+        self.n_burnin = max(0, int(n_burnin))
+        self.n_conv = max(1, min(int(n_conv or self.N_CONV), max(1, self.n_burnin)))
+        self.conv_tol = float(self.CONV_TOL if conv_tol is None else conv_tol)
+        self.max_burnin = max(int(self.MAX_BURNIN if max_burnin is None else max_burnin),
+                              self.n_burnin)
+        self.seeds = np.asarray(seeds, dtype=np.float64).reshape(-1)
+        self.floors = np.broadcast_to(np.asarray(floors, dtype=np.float64),
+                                      self.seeds.shape).copy()
+        self.div = np.maximum(self.seeds, self.floors)
+        self.buf: collections.deque = collections.deque(maxlen=max(2 * self.n_burnin,
+                                                                   self.n_conv))
+        self.cubes = 0
+        self.n_valid = 0
+        self.done = self.n_burnin == 0
+        self.forced = False
+        self.burnin_cubes: Optional[int] = 0 if self.done else None
+
+    @property
+    def warming(self) -> bool:
+        return not self.done
+
+    def s_k_np(self) -> np.ndarray:
+        """The divisor the detector uses now (``[2 K]`` float64)."""
+        if self.done:
+            return self.base._s_k.detach().cpu().numpy().astype(np.float64).reshape(-1)
+        return self.div.copy()
+
+    def _converged(self) -> bool:
+        b = np.asarray(self.buf)
+        if b.shape[0] < max(self.n_burnin, self.n_conv):
+            return False
+        full = np.median(b, axis=0)
+        recent = np.median(b[-self.n_conv:], axis=0)
+        return bool(np.all(np.abs(recent / np.maximum(full, 1e-30) - 1.0) <= self.conv_tol))
+
+    def _handover(self, forced: bool) -> None:
+        import torch
+
+        b = self.base
+        b._s_k = torch.as_tensor(self.div, dtype=b._s_k.dtype, device=b._s_k.device).clone()
+        b._cube_count = max(int(b.n_burnin), 1)             # EMA + clamp from here
+        b._per_kernel_clamp_streak.zero_()
+        self.done, self.forced, self.burnin_cubes = True, bool(forced), int(self.cubes)
+
+    def update_and_query(self, *, per_kernel_sigma, valid: bool = True) -> tuple:
+        """Same contract as ``Layer2State.update_and_query(per_kernel_sigma=...)``:
+        ``(s_k after this cube, warming)``."""
+        import torch
+
+        if self.done:
+            sig = per_kernel_sigma
+            if not torch.is_tensor(sig):
+                sig = torch.as_tensor(np.asarray(sig, dtype=np.float32))
+            s, w = self.base.update_and_query(per_kernel_sigma=sig, valid=valid)
+            return s, bool(w)
+        self.cubes += 1
+        if valid:
+            sig = per_kernel_sigma
+            if hasattr(sig, "detach"):
+                sig = sig.detach().cpu().numpy()
+            sig = np.asarray(sig, dtype=np.float64).reshape(-1)
+            sig = np.where(np.isfinite(sig) & (sig > 0), sig, self.div)   # degenerate kernel
+            self.buf.append(sig)
+            self.n_valid += 1
+            self.div = np.maximum(np.median(np.asarray(self.buf), axis=0), self.floors)
+        conv = self.n_valid >= self.n_burnin and self._converged()
+        if conv or self.cubes >= self.max_burnin:
+            self._handover(forced=not conv)
+        return torch.as_tensor(self.div, dtype=torch.float32), not self.done
+
+
+@dataclass(frozen=True)
+class AnnulusEmitRules:
+    """What an annulus candidate needs to reach C1 (see the module docstring, "Emit gate").
+    Measured on the 2026-12-05 shadow JSONL (3.57 fleet-hours, 11:00-17:03 UTC)."""
+
+    threshold: float = 12.0              # annulus emit S/N (decode / log stay at the C1 base)
+    min_valid_fraction: float = 1.0      # PARTIAL_FANIN below this -> never emitted
+    exclude_filters: tuple = ("q64",)    # 33.5 / 67 ms: wider than any extragalactic C2 class
+    arm_min_share: float = 0.5           # E >= f aw S and N >= f bw S ("balanced")
+    dense_max: int = 6                   # > this many balanced entries in a DM-cycle ...
+    dense_frac: float = 0.5              # ... counting those >= frac x its brightest
+    multi_dm: int = 2                    # balanced entries in >= this many coarse DMs ...
+    multi_frac: float = 0.5              # ... whose brightest is >= frac x the cycle's
+    hot_cycles: int = 4                  # column +-hot_col_pix seen in >= this many cycles
+    hot_span_s: float = 60.0             # ... spanning >= this
+    hot_window_s: float = 600.0          # ... within this
+    hot_col_pix: int = 1
+
+    def as_dict(self) -> dict:
+        d = asdict(self)
+        d["exclude_filters"] = list(self.exclude_filters)
+        return d
+
+
+#: veto reasons, in the order they are tested
+VETO_REASONS = ("ghost", "warmup", "partial", "threshold", "wide", "arm_balance", "dense",
+                "multi_dm", "hot_column")
+
+
+class AnnulusEmitGate:
+    """Per-half emit verdicts for one cycle's decoded annulus candidates (all DMs).
+
+    The RFI rules (``dense``, ``multi_dm``, ``hot_column``) count only BALANCED non-ghost
+    entries: a real source's own cross response (its NS row at high N / noise E, its EW
+    column) is unbalanced, and 1-D fan-beam sidelobes sit below ``dense_frac`` of it, so a
+    bright real annulus burst does not veto itself. ``hot_column`` state is kept per EW
+    beam (candidate ``m``) as the distinct cycles with a balanced entry, newest last."""
+
+    def __init__(self, rules: AnnulusEmitRules, *, aw: float, bw: float, cycle_s: float) -> None:
+        self.rules = rules
+        self.aw = float(aw)
+        self.bw = float(bw)
+        self.cycle_s = float(cycle_s)
+        self._cols: Dict[int, collections.deque] = {}
+        # a full deque holds >= maxlen distinct cycles, i.e. spans >= hot_span_s: still hot
+        self._maxlen = max(64, int(rules.hot_span_s / max(self.cycle_s, 1e-6)) + 2 * rules.hot_cycles)
+        self._last_k: Optional[int] = None
+        self._n_sweep = 0
+
+    def balanced(self, snr: float, e, n) -> bool:
+        if e is None or n is None:
+            return False
+        f = self.rules.arm_min_share
+        return e >= f * self.aw * snr and n >= f * self.bw * snr
+
+    def _hot(self, m: int, t: float) -> bool:
+        r = self.rules
+        dqs = []
+        for mm in range(m - r.hot_col_pix, m + r.hot_col_pix + 1):
+            dq = self._cols.get(mm)
+            if not dq:
+                continue
+            while dq and t - dq[0][0] > r.hot_window_s:
+                dq.popleft()
+            if dq:
+                dqs.append(dq)
+        if not dqs:
+            return False
+        if any(len(dq) >= r.hot_cycles and t - dq[0][0] >= r.hot_span_s for dq in dqs):
+            return True                       # one column alone (deques hold distinct cycles)
+        seen = {kk for dq in dqs for _, kk in dq}
+        t0 = min(dq[0][0] for dq in dqs)
+        return len(seen) >= r.hot_cycles and t - t0 >= r.hot_span_s
+
+    def _add(self, m: int, k: int, t: float) -> None:
+        dq = self._cols.get(m)
+        if dq is None:
+            dq = self._cols[m] = collections.deque(maxlen=self._maxlen)
+        if not dq or dq[-1][1] != k:
+            dq.append((t, k))
+
+    def _sweep(self, t: float) -> None:
+        w = self.rules.hot_window_s
+        for m in [m for m, dq in self._cols.items() if not dq or t - dq[-1][0] > w]:
+            del self._cols[m]
+
+    def verdicts(self, k: int, items: Sequence[tuple]) -> List[Optional[str]]:
+        """``items``: ``(cand, e, n, ghost, valid_fraction)`` per decoded candidate of
+        cycle ``k`` (every DM of the half). Returns the veto reason per item (None = emit)
+        and records the cycle's balanced entries for ``hot_column``."""
+        r = self.rules
+        k = int(k)
+        t = k * self.cycle_s
+        if self._last_k is not None and k < self._last_k:
+            self._cols.clear()                # cycle numbering restarted (re-anchor)
+        self._last_k = k
+        bal = [g is None and self.balanced(float(c.snr), e, n) for c, e, n, g, _v in items]
+        dmax: Dict[int, float] = {}
+        for (c, *_r), b in zip(items, bal):
+            if b:
+                dmax[int(c.d)] = max(dmax.get(int(c.d), 0.0), float(c.snr))
+        cmax = max(dmax.values()) if dmax else 0.0
+        dcount = collections.Counter(
+            int(c.d) for (c, *_r), b in zip(items, bal)
+            if b and float(c.snr) >= r.dense_frac * dmax[int(c.d)])
+        multi = sum(1 for v in dmax.values() if v >= r.multi_frac * cmax) >= r.multi_dm
+        out: List[Optional[str]] = []
+        for (c, e, n, g, vf), b in zip(items, bal):
+            fl = int(c.flags)
+            if g is not None:
+                why = "ghost"
+            elif fl & NOISE_WARMUP_FLAG:
+                why = "warmup"
+            elif (fl & PARTIAL_FANIN_FLAG) and float(vf) < r.min_valid_fraction:
+                why = "partial"
+            elif float(c.snr) < r.threshold:
+                why = "threshold"
+            elif c.filt in r.exclude_filters:
+                why = "wide"
+            elif not b:
+                why = "arm_balance"
+            elif dcount.get(int(c.d), 0) > r.dense_max:
+                why = "dense"
+            elif multi:
+                why = "multi_dm"
+            elif self._hot(int(c.m), t):
+                why = "hot_column"
+            else:
+                why = None
+            out.append(why)
+        for (c, *_r), b in zip(items, bal):
+            if b:
+                self._add(int(c.m), k, t)
+        self._n_sweep += 1
+        if self._n_sweep % 256 == 0:
+            self._sweep(t)
+        return out
+
+
+# ---------------------------------------------------------------------------------------
 # R3 + R5: the engine-side runner
 # ---------------------------------------------------------------------------------------
 class _AnnDm:
@@ -1258,12 +1522,14 @@ class _AnnDm:
         cad = cfg.layer2_cadence_s or (CYCLE_NATIVE * 32.768e-6)
         floors = (np.tile(bank.layer2_floors, 2) if cfg.layer2_floor is None
                   else float(cfg.layer2_floor))
-        self.layer2 = Layer2State(
+        base = Layer2State(
             n_kernels=2 * self.K, cube_cadence_s=float(cad), tau_s=cfg.layer2_tau_s,
             n_burnin=cfg.layer2_n_burnin, n_kernel_max_t=1, sigma_floor=floors,
             sigma_max_ratio=cfg.layer2_max_ratio, clamp_escape_cubes=cfg.layer2_escape)
-        self.layer2._s_k.copy_(torch.as_tensor(np.tile(bank.seeds, 2),
-                                               dtype=self.layer2._s_k.dtype))
+        base._s_k.copy_(torch.as_tensor(np.tile(bank.seeds, 2), dtype=base._s_k.dtype))
+        self.seeds = np.tile(np.asarray(bank.seeds, dtype=np.float64), 2)
+        self.layer2 = AnnLayer2(base, seeds=self.seeds, floors=floors,
+                                n_burnin=cfg.layer2_n_burnin)
         self.image_hi: Optional[int] = None
         self.ring = (np.zeros((self.R, self.F, 2, NB), dtype=np.float16)
                      if cfg.backend == "cpu" else None)
@@ -1281,7 +1547,7 @@ class _AnnDm:
         return t0, t1, lo
 
     def s_k(self) -> np.ndarray:
-        return self.layer2._s_k.detach().cpu().numpy().astype(np.float64).reshape(2, self.K)
+        return self.layer2.s_k_np().reshape(2, self.K)
 
 
 class AnnulusEngine:
@@ -1307,6 +1573,7 @@ class AnnulusEngine:
     MAX_NODE_LOG_PER_CYCLE = 3       # node-log lines per cycle (the brightest)
     MAX_DECODE_PER_DM = 32           # above-threshold entries decoded per DM-cycle
     MAX_JSONL_BYTES = 256 << 20      # JSONL rotated to .1 beyond this (one generation kept)
+    RULES = AnnulusEmitRules()       # the emit gate (shadow: evaluated and logged only)
 
     def __init__(self, eng) -> None:
         cfg = eng.cfg
@@ -1323,10 +1590,22 @@ class AnnulusEngine:
         self.dir = getattr(cfg, "annulus_dir", None) or next(
             (x.ann.out_dir for x in self.dm.values() if x.ann.out_dir), None)
         self.cycle = None
-        self.c_cycle = dict(cands=0, logged=0, ghosts=0, max_snr=0.0, ms=0.0)
-        self.totals = dict(cands=0, logged=0, ghosts=0, errors=0, cycles=0)
+        self.c_cycle = dict(cands=0, logged=0, ghosts=0, max_snr=0.0, ms=0.0, would_emit=0)
+        self.totals = dict(cands=0, logged=0, ghosts=0, errors=0, cycles=0, would_emit=0,
+                           emitted=0)
+        self.vetoes = collections.Counter()
         self.last_error: Optional[str] = None
         self.warming = True
+        from .geometry import CYCLE_NATIVE
+        any_ann = next(iter(self.dm.values())).ann if self.dm else None
+        self.rules = self.RULES
+        self.gate = AnnulusEmitGate(self.rules, aw=(any_ann.aw if any_ann else 0.8),
+                                    bw=(any_ann.bw if any_ann else 0.6),
+                                    cycle_s=CYCLE_NATIVE * 32.768e-6)
+        self._pend: list = []                 # this cycle's decoded DMs, concluded together
+        self._pend_k: Optional[int] = None
+        self._visited: set = set()            # CPU path: annulus DMs done this cycle
+        self._visited_k: Optional[int] = None
         self._gpu = None
         if eng._gpu is not None and self.dm:
             self._gpu_init()
@@ -1351,7 +1630,7 @@ class AnnulusEngine:
     def _new_cycle(self, k: int) -> None:
         if self.cycle != k:
             self.cycle = k
-            self.c_cycle = dict(cands=0, logged=0, ghosts=0, max_snr=0.0, ms=0.0)
+            self.c_cycle = dict(cands=0, logged=0, ghosts=0, max_snr=0.0, ms=0.0, would_emit=0)
             self.totals["cycles"] += 1
 
     def _err(self, where: str, d: int) -> None:
@@ -1384,50 +1663,75 @@ class AnnulusEngine:
             expected_ratio=(any_ann.expected_ratio if any_ann else None),
             n_pixels=(any_ann.n_pixels() if any_ann else None),
             jsonl=self._jsonl_path(),
+            # emit gate: would-emit counts are evaluated in shadow too
+            would_emit_cycle=int(self.c_cycle["would_emit"]),
+            would_emit_total=int(self.totals["would_emit"]),
+            emitted_total=int(self.totals["emitted"]),
+            vetoes_total={k: int(v) for k, v in self.vetoes.items()},
+            rules=self.rules.as_dict(),
+            layer2=self._layer2_status(),
         )
+
+    def _layer2_status(self) -> Optional[dict]:
+        """Burn-in progress and the annulus-own noise level: ``s_rel[arm][filter]`` =
+        median over DMs of the current divisor / the seed (the box bank's ||h||_2) -- the
+        measurement an annulus-own seed table would be built from."""
+        if not self.dm:
+            return None
+        xs = list(self.dm.values())
+        rel = np.median(np.stack([x.layer2.s_k_np() / np.maximum(x.seeds, 1e-30) for x in xs]),
+                        axis=0).reshape(2, -1)
+        cubes = [x.layer2.burnin_cubes for x in xs if x.layer2.burnin_cubes is not None]
+        return dict(burnin_done=sum(x.layer2.done for x in xs), n_dm=len(xs),
+                    burnin_cubes_max=(max(cubes) if cubes else None),
+                    burnin_forced=sum(x.layer2.forced for x in xs),
+                    s_rel=[[round(float(v), 4) for v in row] for row in rel])
 
     def _jsonl_path(self) -> Optional[str]:
         if not self.dir:
             return None
         return str(Path(self.dir) / f"annulus_half{int(self.eng.plan.half)}.jsonl")
 
-    def _record(self, st, k: int, cands: List[Candidate2x], comp: dict, res,
-                ghost: Optional[list] = None) -> None:
-        if not cands:
+    def _record(self, k: int, recs: list) -> None:
+        """Count, JSONL-log and node-log one cycle's decoded candidates (all DMs).
+        ``recs``: ``(st, res, cand, e, n, ghost, veto)``. Logged first: would-emit, then
+        non-ghosts by S/N, then ghosts (``MAX_LOG_PER_CYCLE`` records per cycle)."""
+        if not recs:
             return
-        ghost = ghost if ghost is not None else [None] * len(cands)
-        n_g = sum(g is not None for g in ghost)
-        self.c_cycle["cands"] += len(cands)
-        self.totals["cands"] += len(cands)
+        n_g = sum(r[5] is not None for r in recs)
+        self.c_cycle["cands"] += len(recs)
+        self.totals["cands"] += len(recs)
         self.c_cycle["ghosts"] += n_g
         self.totals["ghosts"] += n_g
-        real = [c.snr for c, g in zip(cands, ghost) if g is None]
+        real = [r[2].snr for r in recs if r[5] is None]
         if real:
             self.c_cycle["max_snr"] = max(self.c_cycle["max_snr"], max(real))
         room = self.MAX_LOG_PER_CYCLE - self.c_cycle["logged"]
-        order = sorted(range(len(cands)), key=lambda i: (ghost[i] is not None, -cands[i].snr))
-        keep = [(cands[i], ghost[i]) for i in order[:max(0, room)]]
+        order = sorted(range(len(recs)), key=lambda i: (recs[i][6] is not None,
+                                                        recs[i][5] is not None, -recs[i][2].snr))
+        keep = [recs[i] for i in order[:max(0, room)]]
         if not keep:
             return
         self.c_cycle["logged"] += len(keep)
         self.totals["logged"] += len(keep)
         lines = []
         n_node = self.MAX_NODE_LOG_PER_CYCLE - (self.c_cycle["logged"] - len(keep))
-        for ic, (c, g) in enumerate(keep):
-            e, n = comp.get((c.t_tier, c.fdm_local, c.l, c.m), (None, None))
+        for ic, (st, res, c, e, n, g, why) in enumerate(keep):
             rec = dict(utc=time.time(), mode=self.mode, half=int(c.half), cycle=int(k), d=int(c.d),
                        tier=c.tier, fdm_local=int(c.fdm_local), fine_global=int(c.fine_global),
                        dm=float(c.dm), l=int(c.l), m=int(c.m), t_tier=int(c.t_tier),
                        event_specnum=int(c.event_specnum), width_ext=int(c.width_ext),
                        filt=c.filt, snr=round(float(c.snr), 3), snr_ew=e, snr_ns=n,
                        flags=int(c.flags), valid_fraction=float(res.valid_fraction),
-                       ghost_of=(list(g) if g is not None else None))
+                       ghost_of=(list(g) if g is not None else None),
+                       emit=why is None, veto=why)
             lines.append(json.dumps(rec, separators=(",", ":")))
             if ic < n_node and g is None:
                 _LOG.info("annulus cand d=%d f=%d l=%d m=%d t=%d %s snr=%.2f (ew %.2f ns %.2f) "
-                          "flags=%#x", c.d, c.fdm_local, c.l, c.m, c.t_tier, c.filt, c.snr,
+                          "flags=%#x %s", c.d, c.fdm_local, c.l, c.m, c.t_tier, c.filt, c.snr,
                           e if e is not None else float("nan"),
-                          n if n is not None else float("nan"), c.flags)
+                          n if n is not None else float("nan"), c.flags,
+                          "EMIT" if why is None else f"veto={why}")
         p = self._jsonl_path()
         if p:
             try:
@@ -1440,12 +1744,14 @@ class AnnulusEngine:
                 with open(p, "a") as fh:
                     fh.write("\n".join(lines) + "\n")
             except OSError:
-                self._err("jsonl", st.spec.d)
+                self._err("jsonl", keep[0][0].spec.d)
 
     def _flags(self, warming: bool, vfrac: float) -> int:
         return (NOISE_WARMUP_FLAG if warming else 0) | (PARTIAL_FANIN_FLAG if vfrac < 1.0 else 0)
 
     def _decode(self, st, k: int, x: _AnnDm, vals, idx, pk, beste, warming: bool, res) -> list:
+        """Decode one DM-cycle; the candidates wait in ``_pend`` for :meth:`_conclude`
+        (the emit gate needs every DM of the half-cycle)."""
         eng, cfg, spec = self.eng, self.eng.cfg, st.spec
         n_ch = spec.hop // cfg.chunk
         cands, comp = decode_annulus(
@@ -1454,27 +1760,70 @@ class AnnulusEngine:
             spec=spec, half=eng.plan.half, ext_factor=eng.plan.ext_factor(spec),
             radius_t=cfg.radius_t, radius_f=cfg.radius_f, radius_lm=cfg.radius_lm,
             flags=self._flags(warming, res.valid_fraction), max_entries=self.MAX_DECODE_PER_DM)
-        ghost = annulus_ghosts(cands, res.candidates, radius_t=cfg.radius_t,
-                               radius_f=cfg.radius_f) if cands else []
-        self._record(st, k, cands, comp, res, ghost)
-        if self.mode == "emit" and cands:
-            res.candidates.extend(c for c, g in zip(cands, ghost) if g is None)
+        if cands:
+            ghost = annulus_ghosts(cands, res.candidates, radius_t=cfg.radius_t,
+                                   radius_f=cfg.radius_f)
+            if self._pend and self._pend_k != k:
+                self._conclude(self._pend_k)      # a stale cycle (an earlier DM failed)
+            self._pend_k = k
+            self._pend.append((st, res, cands, comp, ghost))
         return cands
+
+    def _conclude(self, k: Optional[int]) -> list:
+        """The emit gate over the pending DM-cycles of cycle ``k``; logs everything and
+        (``emit``) appends the passing candidates to their DM's cycle result. Returns the
+        passing candidates (would-emit in shadow)."""
+        pend, self._pend, self._pend_k = self._pend, [], None
+        if not pend or k is None:
+            return []
+        try:
+            items, owners = [], []
+            for st, res, cands, comp, ghost in pend:
+                for c, g in zip(cands, ghost):
+                    e, n = comp.get((c.t_tier, c.fdm_local, c.l, c.m), (None, None))
+                    items.append((c, e, n, g, float(res.valid_fraction)))
+                    owners.append((st, res))
+            why = self.gate.verdicts(int(k), items)
+        except Exception:                                   # noqa: BLE001 -- real time first
+            self._err("emit_gate", int(pend[0][0].spec.d))
+            return []
+        passed = []
+        recs = []
+        for (c, e, n, g, _v), w, (st, res) in zip(items, why, owners):
+            recs.append((st, res, c, e, n, g, w))
+            if w is None:
+                passed.append(c)
+                if self.mode == "emit":
+                    res.candidates.append(c)
+            else:
+                self.vetoes[w] += 1
+        self.c_cycle["would_emit"] += len(passed)
+        self.totals["would_emit"] += len(passed)
+        if self.mode == "emit":
+            self.totals["emitted"] += len(passed)
+        self._record(int(k), recs)
+        return passed
 
     # ------------------------------------------------------------------ CPU path
     def cpu_dm(self, st, k: int, res) -> list:
         """Serial annulus DM-cycle (twins): image the new rows, Layer-1, detect,
-        Layer-2, decode. Returns the candidates (also emitted in ``emit`` mode)."""
+        Layer-2, decode. Returns the decoded candidates; after the cycle's last annulus DM
+        the emit gate runs (:meth:`_conclude`; ``emit`` appends the passing ones)."""
         x = self.dm.get(st.spec.d)
         if x is None:
             return []
         a = time.perf_counter()
         self._new_cycle(k)
+        if self._visited_k != k:
+            self._visited, self._visited_k = set(), k
         try:
             out = self._cpu_dm(st, k, res, x)
         except Exception:                                   # noqa: BLE001 -- real time first
             self._err("cpu_dm", st.spec.d)
             out = []
+        self._visited.add(st.spec.d)
+        if self._visited >= set(self.dm):
+            self._conclude(self._pend_k)
         self.c_cycle["ms"] += 1e3 * (time.perf_counter() - a)
         return out
 
@@ -1723,16 +2072,20 @@ class AnnulusEngine:
 
     def finish_cycle(self, k: int, per_dm: dict) -> list:
         """After the phased cycle (``OwnerEngine.process_cycle``, before the C1 merge):
-        :meth:`finish` for every annulus DM with a result."""
-        out = []
+        :meth:`finish` (decode) for every annulus DM with a result, then the emit gate
+        (:meth:`_conclude`). Returns the passing candidates."""
         for d in self.dm:
             if d in per_dm:
-                out += self.finish(self.eng.states[d], k, per_dm[d])
+                self.finish(self.eng.states[d], k, per_dm[d])
+        a = time.perf_counter()
+        out = self._conclude(self._pend_k)
+        self.c_cycle["ms"] += 1e3 * (time.perf_counter() - a)
         return out
 
     def finish(self, st, k: int, res) -> list:
-        """Phase C: Layer-2 update (decode used the state before it), decode, log /
-        emit. ``res`` is the DM's ``DmCycleResult`` (valid fraction; emit target)."""
+        """Phase C: Layer-2 update (decode used the state before it), decode (log / emit
+        follow in :meth:`finish_cycle`). ``res`` is the DM's ``DmCycleResult`` (valid
+        fraction; emit target)."""
         x = self.dm.get(st.spec.d)
         if x is None or not x.ok or x.h is None:
             return []

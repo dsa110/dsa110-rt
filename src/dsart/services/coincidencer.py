@@ -62,6 +62,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import yaml
 
 from ..coinc import wire
+from ..coinc.annulus_policy import AnnulusPolicy, AnnulusPolicyConfig, annulus_only
 from ..coinc.archive import (
     EventArchiveWriter,
     c1_window_fields,
@@ -435,6 +436,11 @@ class CoincidencerConfig:
     dm_comb_min_clusters: int = 3
     dm_comb_dm_span_min_pc_cc: float = 300.0
 
+    # gridkern Phase R fan-beam annulus (x2/fu-annulus): the C2 cap / hold /
+    # broadband veto for ANNULUS-ONLY rows and clusters (coinc/annulus_policy.py;
+    # YAML block ``coinc.annulus``). Inert until a search half runs --annulus emit.
+    annulus: AnnulusPolicyConfig = field(default_factory=AnnulusPolicyConfig)
+
     # Event-name allocator config.
     etcd_lastname_key: str = "/mon/corr/1/trigger"
     event_pkg_path: Optional[Path] = Path(
@@ -684,6 +690,7 @@ class CoincidencerConfig:
             dm_comb_dm_span_min_pc_cc=float(
                 coinc.get("dm_comb_dm_span_min_pc_cc", 300.0),
             ),
+            annulus=AnnulusPolicyConfig.from_mapping(coinc.get("annulus")),
             etcd_lastname_key=str(coinc.get(
                 "etcd_lastname_key", "/mon/corr/1/trigger",
             )),
@@ -1096,6 +1103,8 @@ class CoincidencerService:
             window_s=config.cluster_rate_window_s,
             max_clusters=config.cluster_rate_max,
         )
+        # Annulus-only rows / clusters (coinc/annulus_policy.py).
+        self._annulus = AnnulusPolicy(config.annulus)
 
         # 2026-06-14 sidereal (l, m) registry veto.
         self._veto = SiderealVetoRegistry(
@@ -1550,6 +1559,9 @@ class CoincidencerService:
     # ----- batch handler ------------------------------------------------
 
     async def _on_batch(self, batch: wire.C1Batch, peer_repr: str) -> None:
+        # Annulus holds expire on heartbeats too (coinc/annulus_policy.py).
+        if batch.header.n_candidates == 0 and self._annulus.enabled:
+            await self._run_annulus_due()
         # M7.4 Phase 6c.A: refresh the active-injection registry on
         # every batch (heartbeat or non-empty); the matcher's
         # refresh_if_due gates on its own cadence so this is a cheap
@@ -1606,6 +1618,8 @@ class CoincidencerService:
             self._counters["rows_warmup_drop"] = (
                 self._counters.get("rows_warmup_drop", 0) + warmup_dropped
             )
+        # Annulus rows: fleet-wide row cap (box rows untouched).
+        candidates_post_warmup = self._annulus.admit_rows(candidates_post_warmup)
         if not candidates_post_warmup:
             # All rows were warmup-flagged; nothing to graph. Still
             # bump rows_in by zero (no-op) and skip the rest of the
@@ -1758,9 +1772,17 @@ class CoincidencerService:
         # can trigger a dump) on the very batch it arrived.
         gal_dm = self._current_gal_dm_max_los()
         touched = self._graph.components_touched(survivors + rescued)
+        # Annulus-only clusters are held (coinc/annulus_policy.py) and decided
+        # here once their hold expires; box and mixed clusters are untouched.
+        if self._annulus.enabled:
+            self._annulus.observe(survivors + rescued)
+            await self._run_annulus_due()
         for comp_id in touched:
             members = self._graph.component_members(comp_id)
             if not members:
+                continue
+            if self._annulus.enabled and annulus_only(members):
+                self._annulus.defer(members)
                 continue
             stats = compute_stats(members, gal_dm_max_los=gal_dm)
             self._counters["components_evaluated"] += 1
@@ -1934,6 +1956,60 @@ class CoincidencerService:
             "VOLTAGE-DUMP name=%s snr_max=%.2f dm_med=%.2f broadcast=%d/%d",
             event_name, stats.snr_max, stats.dm_median, ok, len(result),
         )
+
+    async def _run_annulus_due(self) -> None:
+        """Decide the annulus-only clusters whose hold has expired. Runs on every
+        batch, heartbeats included, so a held cluster is decided within a cycle
+        of its hold even when no other candidate arrives."""
+        if not self._annulus.enabled:
+            return
+        gal_dm = None
+        for held in self._annulus.pop_due(self._graph):
+            if gal_dm is None:
+                gal_dm = self._current_gal_dm_max_los()
+            await self._decide_annulus_cluster(held, gal_dm)
+
+    async def _decide_annulus_cluster(
+        self, members: List[WindowEntry], gal_dm: Optional[float],
+    ) -> None:
+        """An annulus-only cluster after its hold: the broadband veto, the
+        trigger criteria, then the annulus fire cap (own holdoff + rate) -- an
+        annulus-only cluster never consumes a trigger class's holdoff, so it
+        cannot block a box trigger. Never raises."""
+        try:
+            stats = compute_stats(members, gal_dm_max_los=gal_dm)
+            self._counters["components_evaluated"] += 1
+            self._cluster_rate.record()
+            why = self._annulus.veto(stats, members)
+            if why is not None:
+                _LOG.info(
+                    "ANNULUS-VETO %s n=%d snr_max=%.2f dm_med=%.2f l=%.6g m=%.6g",
+                    why, stats.n_events, stats.snr_max, stats.dm_median,
+                    stats.l_median, stats.m_median,
+                )
+                return
+            snap = self._criteria.last_fired_at_snapshot()
+            tc = self._criteria.evaluate(stats)
+            if tc is None:
+                return
+            prev = snap.get(tc.holdoff_key)
+            self._criteria.restore_last_fired_at(tc.holdoff_key, prev)
+            cap = self._annulus.fire_gate()
+            if cap is not None:
+                _LOG.info(
+                    "WOULD-FIRE class=%s n=%d snr_max=%.2f dm_med=%.2f "
+                    "suppressed=annulus_%s",
+                    tc.name, stats.n_events, stats.snr_max, stats.dm_median, cap,
+                )
+                return
+        except Exception:  # noqa: BLE001 -- the box path must not be disturbed
+            self._counters["annulus_decide_errors"] = (
+                self._counters.get("annulus_decide_errors", 0) + 1
+            )
+            _LOG.exception("annulus cluster decision failed (ignored)")
+            return
+        await self._fire(stats, members, tc, prev_holdoff=prev)
+        self._criteria.restore_last_fired_at(tc.holdoff_key, prev)
 
     def _dm_comb_vetoed(self, stats: ClusterStats) -> bool:
         """True if ``stats`` is a fragment of a broadband DM comb.
@@ -3000,6 +3076,8 @@ class CoincidencerService:
         out = dict(self._counters)
         if self._cutout_tracker is not None:
             out.update(self._cutout_tracker.counters)
+        for k, v in self._annulus.counters.items():
+            out[f"annulus_{k}"] = int(v)
         return out
 
     # ----- galactic-DM poller ------------------------------------------

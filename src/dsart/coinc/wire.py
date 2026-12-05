@@ -520,9 +520,12 @@ class CutoutRequest:
 
     @property
     def has_pixel(self) -> bool:
-        """Not the MANUAL ``(-1, -1)`` sentinel. An annulus candidate's pixel
-        (gridkern R6) may be negative or >= n_grid and still IS a pixel."""
-        return not (self.l_pix == -1 and self.m_pix == -1)
+        """The request names a candidate pixel: every non-MANUAL request does. Decided
+        by the MANUAL flag, never by the ``(-1, -1)`` value -- that is a legal annulus
+        pixel (gridkern R6: annulus pixels run from -102 to 358 on either axis;
+        (-1, -1) is beam offsets (-129, -129), inside the 230-px disc), so a value
+        test would drop a real annulus candidate's pixel (until 2026-12-05 it did)."""
+        return not self.is_manual
 
     @property
     def key(self) -> Tuple[str, int]:
@@ -542,7 +545,8 @@ class CutoutRequest:
                 f"[{self.t0_ext}, {self.t0_ext + self.n_t})")
         if self.flags & ~_CUTOUT_FLAGS_ALL:
             raise BadBatch(f"unknown flag bits in 0x{self.flags:04x}")
-        # (-1, -1) = no pixel (MANUAL). Any pixel pair is otherwise valid: an
+        # (-1, -1) is what a MANUAL request carries (no pixel; ``has_pixel`` reads
+        # the flag, not the value). Any pixel pair is otherwise valid: an
         # annulus candidate's (gridkern R6) may be negative or >= n_grid on either
         # axis (out to ~230 px from the centre), so "one negative" is NOT malformed
         # (until 2026-12-05 it raised here: C2 would have sent no cutout request).
