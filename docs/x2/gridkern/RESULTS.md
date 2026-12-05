@@ -1,0 +1,396 @@
+# Results: overlap, KB x² owner gridding (x = 1.5, 1.75) and the fan-beam annulus
+
+Written 2026-12-05 by Claude for the user, as asked in `PLAN.md` §10. Code: branch `x2/main` at
+`1640fe0` (the `x2/kbring` integration of eight agent branches; see §8). **The user picks the
+support.** The fleet runs KB 1.75² + overlap + annulus (shadow) for the on-sky tests, per
+`PLAN.md` §8 step 4 (1.75² first, the other support on a later transit).
+
+## 1. The decision in one table
+
+| | nearest (today's engine) | **KB 1.5²** | **KB 1.75²** | 1.75 vs 1.5 |
+|---|---|---|---|---|
+| box rate (fraction of a perfect image, pixel-centre model) | 0.806 | 0.922 (×1.144) | 0.943 (×1.171) | ×1.023 |
+| full-PB rate with the annulus (study7/8, incl. 45" scalloping) | 0.480 (no annulus) | 0.687 | 0.700 | ×1.019 |
+| measured S/N, box edge (l / m) | 0.715 / 0.764 | 0.783 / 0.822 | 0.789 / 0.824 | +0.8 % / +0.3 % |
+| measured S/N, box corner | 0.538 | 0.646 | 0.657 | +1.6 % |
+| measured S/N, centre | 1.000 | 0.982 | 0.986 | +0.4 % |
+| chain µs/image (b8, no overlap; fp32 pixel table) | 3.68 | 4.06 | 4.33 | +0.27 |
+| bench wall p50 / p99, overlap on, fp16 pixel table (ms) | 119 / 123 | 123–125 / 128–129 | 130–132 / 134–135 | +7 / +6 |
+| bench GPU duty, overlap on | 0.53 | 0.555–0.563 | 0.59–0.60 | +0.035 |
+| + annulus shadow (bench, 1.75 measured) | — | ≈ +13 / +17 ms, +0.05 duty (by analogy) | +12.8 / +17.2 ms, +0.051 duty | — |
+| **live** wall p50 / p99 (64-cyc), with annulus (ms) | 141–153 / 150–165 (pre-change engine, no annulus) | 159–160 / 235–236 | 157–160 / 240–256 | ≈ 0 / −5…−20 |
+| **live** GPU duty, with annulus | 0.52–0.57 | 0.60–0.61 | 0.65–0.68 | +0.05…0.07 |
+| **live** without the annulus (KB 1.75², n13) | — | — | p50 147, p99 184–196, duty 0.55 | — |
+
+Gates (worst half, PLAN §0): wall p99 ≤ 181 ms, wall p50 ≤ 171 ms, 0 seeks in 60 min, cutouts
+complete, psr tap in budget.
+
+**What 1.75 buys over 1.5:** +1.9–2.3 % in FRB rate (+0.4–1.6 % S/N, largest at the corners).
+
+**What it costs:**
+- On the bench, ~7 ms of wall per cycle and +0.035 GPU duty.
+- **Live, it costs GPU duty (+0.05–0.07) but no wall time.** The live halves are bound by host
+  time: copy threads contending for the GIL (§6.3).
+- Neither support passes the live p99 gate *with the annulus* (235–256 ms against 181).
+  Without it, KB 1.75² is at the gate (184–196).
+
+So on today's evidence the kernel choice is a rate decision (1.75 is +2 %, at about 0.06 of
+GPU headroom). The gate is decided by the annulus and the host-side GIL fix (§6.3–6.4), not by
+the support.
+
+## 2. Rate model
+
+From `README.md` and `study6–9.py`. Box rate is the Euclidean FRB rate over the searched box,
+relative to a perfect (direct-DFT) image. The full-PB rate also counts the primary beam
+outside the box, which the annulus partly recovers.
+
+- **Fixed-shape weights (study9, decided 2026-12-05).** Each value's weights are divided by one
+  constant per axis, the kernel integral `K_int = W·sinh(β)/β`. They are *not* normalised to
+  Σw = 1 per value: that costs 1.7 % of rate (1.5: 0.922 → 0.907; 1.75: 0.943 → 0.926). The
+  default betas (1.5: 2.35; 1.75: 2.69, 3.06) are optimal under this normalisation.
+- Centre S/N is 0.982 (1.5) and 0.986 (1.75): the price of taper at the phase centre,
+  repaid ×1.08–1.10 at the edges and ×1.20–1.22 at the corners.
+- Without the annulus, the box-only full-PB fractions would be 0.549 (1.5) and 0.562 (1.75).
+  The annulus adds ≈ 0.138, at S/N 0.711 of the box image at a beam centre.
+
+## 3. S/N vs position: production chain vs model (measured 2026-12-05, n03 CPU)
+
+From `tests/x2/test_owner_kernel_snr.py` (all 6 pass). This is the production CPU chain: the
+exact uv per value, the K1 reference with the owner CSR, the engine irfft2 layout, and the
+per-pixel noise map. ρ is the S/N at the source pixel as a fraction of a perfect image.
+"study" is the per-baseline histogram model (`study3.rho_sb`).
+
+| kernel | centre | half l | half m | edge l | edge m | corner |
+|---|---|---|---|---|---|---|
+| nearest (chain / study) | 1.0000 / 1.0000 | 0.9222 / 0.9223 | 0.9358 / 0.9358 | 0.7148 / 0.7149 | 0.7644 / 0.7644 | 0.5380 / 0.5380 |
+| KB 1.5² | 0.9823 / 0.9823 | 0.9805 / 0.9805 | 0.9813 / 0.9813 | 0.7827 / 0.7827 | 0.8216 / 0.8216 | 0.6463 / 0.6463 |
+| KB 1.75² | 0.9856 / 0.9856 | 0.9917 / 0.9917 | 0.9882 / 0.9882 | 0.7886 / 0.7885 | 0.8241 / 0.8240 | 0.6568 / 0.6567 |
+| (rejected) 1.5² Σw=1 | 1.0000 | 0.9790 | 0.9819 | 0.7771 | 0.8198 | 0.6257 |
+| (rejected) 1.75² Σw=1 | 1.0000 | 0.9886 | 0.9894 | 0.7713 | 0.8204 | 0.6257 |
+
+The chain matches the model to ≤ 1e-4 everywhere, and the exact per-value model to 1e-6. GPU
+twins are bit-tested against the CPU chain:
+
+- K1 KB: `test_search_kernels`;
+- reimage: `test_reimage_kb`;
+- psr tap: `test_psr_tap_kb`.
+
+The on-sky check is the psrfold efficiency on B0940+16 (12:40 UTC) and B1133+16 (14:33 UTC)
+today; §7.
+
+## 4. Phase B: GPU bench matrix (n01/n02/n13, observing stopped)
+
+`bench/timeres/ovl_engine_bench.py`: production plan, `2x-baselines-ns4-cint4` value map,
+DEC 16.27, both halves, real ring preads paced to the cycle. Each cell is two halves.
+
+| variant | overlap off: wall p50 / p99, duty | overlap on: wall p50 / p99, duty |
+|---|---|---|
+| nearest (B1/B2) | 131–137 / 138–146, 0.52–0.53 | 119 / 123, 0.53–0.54 |
+| KB 1.5², fp32 pixel table | 147–148 / 153–158, 0.58 | 129–130 / 133–134, 0.58–0.59 |
+| **KB 1.5², fp16 pixel table (B3)** | 138–143 / 149–150, 0.55 | **123–125 / 128–129, 0.555–0.563** |
+| KB 1.75², fp32 pixel table | 149–150 / 154–157, 0.61 | 137 / 141 |
+| **KB 1.75², fp16 pixel table (B4)** | 144–145 / 150–151, 0.58–0.59 | **130–132 / 134–135, 0.59–0.60** |
+| KB 1.75² + annulus shadow (B6, ANN's A/B) | — | 148.6 / 156.4, 0.653 |
+
+All runs had 0 seeks, prefetch hit 0.998, and bit-identical candidates with overlap on and off.
+
+Per-stage costs, µs/image, b8 engine, no overlap (n01):
+
+| | K1 | FFT (+ pixel multiply) | K3b | chain |
+|---|---|---|---|---|
+| gridded nearest (B0, today's live) | 0.86 | 0.98 | 1.50 | 3.95 |
+| baselines nearest (B1) | 0.70 | 0.97 | 1.50 | 3.68 |
+| KB 1.5² | 0.80 | 1.23 (fp32 pix) → ~1.05 (fp16) | 1.51 | 4.06 → ~3.9 |
+| KB 1.75² | 1.06 | 1.25 (fp32 pix) → ~1.07 (fp16) | 1.51 | 4.33 → ~4.15 |
+
+- **Overlap (Phase O) saves 12–18 ms of wall on the bench.** The settings are fetch_threads 12,
+  chunks 1, streaming prefetch of cycle k+1, and "ready" DM order.
+- **The fp16 per-pixel noise table** (`pixh`, ≤ 2e-3 relative error; `DSART_K23_PIX32=1` falls
+  back to fp32) takes ~0.18 µs/image off the KB FFT stage.
+- **GPU memory** (reserved): KB 1.75 + overlap 8.58 GiB; +annulus 9.18 GiB. Live
+  nvidia-smi, with context and cutouts, reads 9.7–10.6 of 11.0 GiB.
+- **Cutout re-image:** 7.1–7.8 s build for all three kernels on the bench. It is dominated
+  by work outside K1, so the kernel choice doesn't matter for cutouts.
+- **B5** (KB 1.5² + annulus) wasn't run separately; the annulus delta is kernel-independent
+  (separate CSR and GEMM beams), so B5 ≈ B3 + B6 − B4 ≈ 141 / 150 ms.
+- **Phase C** (fleet replay) was replaced by the live deploy (§6).
+
+## 5. Annulus (Phase R), shadow mode
+
+- **Beams:** 461 + 461 fan beams (EW and NS arms), imaged with an fp16 tensor-core GEMM.
+- **Detection:** a pair statistic and a CUDA detector, flagged `ANNULUS_FLAG = 1 << 8`.
+- **Downstream:** a cross-ghost veto against the box, and a cap of 32 decoded entries per DM.
+- **Modes:** `off`, `shadow` (JSONL in `--annulus-dir` + node log + mon, never sent to C2) and
+  `emit` (needs the h23 pull: C2 wire/plotter/inject support).
+- **S/N:** 0.711 of the box image at a beam centre.
+
+Live shadow output (KB 1.75 fleet):
+
+| window | entries/min (fleet) | distinct (half, cycle) events/min | event-max S/N p50 / p90 | notes |
+|---|---|---|---|---|
+| 10:57–11:11 (n10 missing, §6.1) | 761 | 70.8 | 12.6 / 16.8 | every entry flagged partial (valid_fraction 0) |
+| 11:13–11:14 (first minute after arm) | 1,912 | 264 | 89.7 / 101.4 | post-arm transient: S/N to 120, 95 % on halves 5–7; stopped within ~1 min |
+| 11:15–11:27 (steady, 8 halves) | 1,057 | 86 | 12.9 / 18.5 | ≥ 20σ: 2.2 events/min; 55 % of entries flagged partial fan-in (0x80) |
+| 11:27–11:34 (8 halves) | 3,883 | 662 | 10.4 / 13.2 | a burst spread evenly over all halves, 90 % on the widest filter (q64); cause not identified |
+| 11:34–11:37 (after the 11:36 arm) | 2,049 | 371 | 10.2 / 128.6 | the post-arm burst again (S/N to 152), mostly half 5 |
+| 11:37–11:48 (steady, 6 halves; n13 off) | 536 | 55 (≈ 9 per half) | 11.7 / 19.6 | ≥ 20σ: 4.9 events/min; 80 % flagged partial fan-in |
+| 11:50 arm | 1,859 | 330 | 94.6 / 104.8 | the post-arm burst a third time, 96 % on half 5 (n09 h1) |
+
+There's no post-arm or partial-fan-in veto on the annulus path yet. **Before `emit`**:
+- drop entries flagged warm-up (0x08) or partial fan-in (0x80), as the box path already does
+  through C1/C2;
+- explain the post-arm burst. It recurs at every arm at S/N ~90–150 and is concentrated on one
+  or three halves, so it may be a real start-up state, not only warm-up;
+- even in steady state, 2–5 events/min reach ≥ 20σ fleet-wide. That is far more than real
+  sources could give, so the annulus detector needs its own threshold and vetoes (or a C2
+  cap) before anything reaches C2.
+
+## 6. Live (on-sky) results
+
+### 6.1 First deploy, 10:57 UTC: a missed arm hid behind the gate
+
+KB 1.75² + overlap + annulus shadow on all eight halves (`update_dsart` x2/main, the
+baselines op-point switched with `tools/x2/kbring_switch_opoint.py`, Start, then Arm).
+
+| | n01–n13 halves (11:00–11:04, 20 samples) |
+|---|---|
+| wall p50 | 158–164 ms (gate 171) |
+| wall p99 (64-cycle window, ≈ 13-s max) | median 181.8, p90 188, max 213.8; 59 % of samples > 181 |
+| host p99 (wall − GPU) | 42–61 ms (bench 25) |
+| GPU duty | 0.60–0.68 |
+| seeks / skipped | 0 / 0; ring lag ≤ 312 ms (seek threshold `--max-lag-cycles 25` ≈ 5 s) |
+
+The gate failed on p99. The phase breakdown showed the extra host time in phase C: 23–25 ms
+p50 and 48 ms p99, against 2.4 ms on the bench. Phase C is `_dm_finish`, where decode is only
+0.7 ms.
+
+The cause: **corr node n10 never armed.** Its two `dsart_capture_manythread` processes never
+received the `UTC_START-6493796012` loopback poke. Their syslog has no "received buffer
+string", although `dsart_rt` logged the send and n03's captures got the same poke in the same
+millisecond. So every search DM saw 60/64 streams; chgroup 6 = 1/16 of the band was lost for
+16 min.
+
+With a stream dead for the whole window, `_valid_fraction` takes its sparse path over
+thousands of invalid (stream, row) entries per DM (≈ 20 ms per cycle). It also returns 0
+every cycle, which freezes Layer 2 (`cube_valid` False) and flags every candidate
+PARTIAL_FANIN.
+
+The readiness check I used (corr_fast "ready sentinel" + "engine primed") can't see this. The
+fix is procedural for now: after every Arm, check that both capture ports on all 16 nodes say
+`arm=WRITING` and every search DM has 64/64 streams (`verify_arm`, §9). Why the poke was lost
+is open:
+
+- the control thread closes and re-binds its UDP socket every 500 ms idle timeout, so a
+  datagram landing in that gap is dropped;
+- but both n10 captures missed it, which that race alone makes implausible.
+
+### 6.2 Re-armed 11:13:25 UTC (1640fe0 deployed; all 16 nodes WRITING)
+
+KB 1.75² + overlap + annulus shadow on all eight halves, every DM at 64/64 streams.
+50 mon samples × 8 halves, 11:15:19–11:25:07:
+
+| | per half | fleet |
+|---|---|---|
+| wall p50 | 154.6–161.3 ms | median 157.9 (gate 171 ✓) |
+| wall p99 (64-cycle window ≈ 13-s max) | median 230.7–244.9 | median 236.4, p90 247.1, max 364.2; **100 % of samples > 181 ✗** |
+| host p99 (wall − GPU) | 100–114 ms | median 106 |
+| GPU duty | 0.60–0.68 | median 0.645 |
+| seeks / skipped | 0 / 0 | ring lag ≤ 2.25 s (threshold ≈ 5 s) |
+
+**The live engine fails the p99 gate, and by much more than the bench predicted** (bench p99
+134–135 with no annulus, 156 with it). For reference, the pre-change engine ran live at p50
+141–153 and p99 150–165 ms with host p99 ≈ 50 ms (study8, same mon statistic). So p50 rose only
+~8 ms, but p99 rose ~75 ms, and almost all of that is host time.
+
+The §6.1 window looked better (p99 182) only because the dead chgroup froze Layer 2 and took
+1/16 of the copy away. It isn't a comparison point.
+
+**Cutouts work under KB 1.75² + annulus.** 4 events in the window, 8/8 halves built and
+uploaded, builds 10.1–14.5 s, no OOM, 0 seeks. The worst lag (2.25 s) came during a cutout
+build and stayed under the threshold.
+
+n01's two halves report every cutout as `partial`, but that is **pre-existing and
+n01-specific**. In the last pre-KB run in its log, n01 h0 had 25/25 partial while n13 h0 had
+24/25 done. n02 is partial about a third of the time; n09 and n13 almost never. The cause isn't
+known: fan-in partial-window rates are similar on all four nodes (4.5–6.9 %).
+
+**GC is not the cause** (11:27 deploy, `DSART_X2_GC_FREEZE_HALVES=1`: half 1 frozen with
+~205,300 objects, half 0 not). Over 10 samples the collector ran ≈ 0 times per minute on both
+halves, and the 64-cycle p99 was 237.0 (not frozen) vs 241.1 (frozen). The freeze stays on as
+harmless; the mon `gc` block remains for future checks.
+
+> **Incident, fixed (0c564a5, deployed 11:56).** My first `gcmon` (f3f650e, live
+> 11:27–11:55) could self-deadlock. `status()` held a plain lock while building a list. An
+> allocation there ran a collection on the same thread, and the GC callback blocked on that
+> lock forever.
+>
+> It happened on n01 h1 at ~11:51: its mon stopped publishing, and py-spy showed `x2-mon`
+> parked in `_cb`. The cycle thread kept running, but the next collection completing on any
+> thread would have hung that half.
+>
+> The callback now takes no lock. A regression test forces collections everywhere (threshold
+> 1); it deadlocks the old code and passes the new.
+
+### 6.3 Live per-node A/B, round 1 (fe96144, armed 11:36:01; 11:37:30–11:48:06)
+
+Both halves of a node run the same settings, through per-host `hostargs` (argparse
+last-one-wins). 53 mon samples per half:
+
+| node | settings | wall p50 | wall p99 (64-cyc, median) | > 181 | GPU duty | host p99 | max lag |
+|---|---|---|---|---|---|---|---|
+| n01 | KB 1.75² + annulus | 158.0–158.6 | 239.6 / 256.4 | 100 % | 0.668–0.679 | 103–121 | 2.17 s |
+| n02 | KB 1.75² + annulus | 156.6–160.1 | 243.2 / 245.2 | 100 % | 0.647–0.655 | 111–115 | 1.58 s |
+| **n09** | **KB 1.5² + annulus** | 158.9–160.1 | 235.0 / 236.1 | 100 % | **0.603–0.611** | 112–114 | 1.11 s |
+| **n13** | **KB 1.75², annulus off** | **146.6–147.6** | **184.0 / 196.2** | 53–72 % | **0.553–0.559** | 73–86 | 0.64 s |
+
+Per-phase p50 (ms) from one mon snapshot, 11:37:
+- a_sync (phase-A GPU, K1 included): n01/n02 52.7–58.2, n09 45.1–45.7, n13 47.5.
+- b_host: 11–15 with the annulus, 4.7 without.
+- b_sync: 49–54 with the annulus, 44.6 without.
+- c_host: 13–20 everywhere, p99 47–75.
+
+What this measures:
+- **1.5² vs 1.75²: the GPU saving doesn't reach the wall.** KB 1.5² takes 0.05–0.07 duty off
+  (phase A −8 to −12 ms, the K1 cost) but wall p50 doesn't move, and p99 moves by −7 to −20 ms,
+  within the spread between n01 and n02. The live halves are bound by host time, not the GPU,
+  so today the kernel choice is a rate decision, not a time decision.
+- **The annulus costs live:** +0.10 duty, +10–13 ms p50, +45–60 ms p99 and +30 ms host p99.
+  That is 3–4× its bench p99 cost, because its host work (b_host +7–10 ms, the finish) sits on
+  the same contended GIL as everything else (below).
+- **Without the annulus, KB 1.75² is close to the gate:** p99 184–196 against 181, with 28–47 %
+  of the 13-s windows passing, p50 147 and lag ≤ 0.64 s.
+
+**Why the host time is so long: GIL contention from the streaming prefetch.** I ran py-spy
+(`--nonblocking`, 200 Hz, 20 s; it never pauses the process) on n01 h1 at 11:38:
+- The GIL was held 48 % of the wall time: the three streaming fetch threads (one per owned DM)
+  34 %, the cycle thread 13 %.
+- The fetch threads' share is ring bookkeeping in numpy, on the `pread` path:
+  `_classify_tags` (the numpy twin of the C `rx4_classify`), `_count_rows`, `_copy_streams`
+  with per-stream `preadv`, `heads`, `_flows`.
+- They copy cycle k+1 for ~90 ms while the cycle thread runs cycle k's host phases.
+
+Every torch launch, `synchronize` and large numpy call in the cycle thread releases the GIL and
+must take it back. With a fetch thread holding it a third of the time, each contended
+reacquire can wait up to Python's 5 ms switch interval. That fits what we see:
+- host phases inflated by tens of ms;
+- tail cycles slow in every host phase at once (on n01 h1 the phase p99s sum exactly to the
+  wall p99);
+- the bench at 25 ms host p99. Presumably on its pre-landed ring each copy runs as one burst
+  instead of streaming alongside the host phases (not verified);
+- the pre-overlap engine at 50 ms, with no concurrent copies.
+
+Knobs added in 6a0b289, inert unless set:
+- `--gil-switch-ms`: `sys.setswitchinterval`;
+- `--stream-poll-ms` / `--stream-max-sleep-ms`: the lead chunk's poll cadence.
+
+The structural fix is to move the `pread`-path bookkeeping into C. The C helpers already exist
+for the mmap path, and the GIL is released across a ctypes call.
+
+### 6.4 Round 2 (0c564a5, armed 11:56:10): n01 annulus off, n02 GIL/poll knobs
+
+Settings:
+- n01: KB 1.75², annulus off;
+- n02: KB 1.75² + annulus + `--gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8`;
+- n09 and n13: unchanged from round 1.
+
+Medians over 11:57:30–12:07 (47 mon samples, 18 phase samples; to be extended):
+
+| node | settings | wall p50 | p99 (64-cyc), h0 / h1 | host p99 | c_host p50 / p99 | Δp99 vs round 1 |
+|---|---|---|---|---|---|---|
+| n01 | KB 1.75², no annulus | 151 | 233 / 201 | 108 / 80 | 12.7 / 54.9 | −7 / −55 |
+| n02 | KB 1.75² + ann + GIL/poll | 150 | 237 / 218 | 107 / 84 | **6.4 / 24.8** | −9 / −25 |
+| n09 | KB 1.5² + ann (control) | 150 | 220 / 221 | 98 / 99 | 9.5 / 29.9 | −16 / −14 |
+| n13 | KB 1.75², no annulus (control) | 142 | **162 / 168** | 49 / 58 | 15.3 / 35.2 | −34 / −16 |
+
+**Most of the node-to-node spread is DM ownership, not hardware.** The halves owning the lowest
+DMs carry the most (RFI) candidates:
+- C1 rows since the arm: n01 h0 577, n02 270/212, n09 184/153, n13 139/144;
+- metered drops: 2,777 down to 360.
+
+The p99 ordering follows that load: decode, C1 emission and metering are all host work. All four
+nodes have the same CPU (Xeon Silver 4210, `ondemand` governor) and GPU (RTX 2080 Ti). So
+compare within a node across rounds, using the unchanged nodes for drift (−15 to −25 ms
+between these two windows).
+
+On that basis:
+- **The GIL/poll knobs halve phase C's host time.** n02's c_host is the lowest of all eight
+  halves. That is the phase spent mostly in numpy, where a 5 ms GIL handoff hurts most. The
+  effect on the 13-s p99 is within the noise so far.
+- **The annulus costs ~0–40 ms of p99 on n01** (drift-corrected) — less than round 1's
+  n13-vs-n01/n02 comparison suggested, because that comparison mixed in DM load.
+- **n13 without the annulus passes the gate in 74–83 % of 13-s windows** (p99 162–168, host p99
+  49–58, lag ≤ 0.52 s). That is the best live result so far, on the lightest-loaded DMs.
+
+## 7. Transits
+
+Both jobs land on n01 h0, which owns coarse DM 0. Both pulsars are below the 50 pc/cc fine
+floor, so they're folded at the lowest searched DM (psrfold's `low_dm`). The plan from a
+`psrfold --dry-run` at 12:04:
+
+| pulsar | transit | recording | DM | n01 kernel | expected S/N |
+|---|---|---|---|---|---|
+| B0940+16 (J0943+1631) | 12:40:48 | 12:34:28–12:46:58 (posted 12:04:47) | 20.34 | KB 1.75² | 21.2 |
+| B1133+16 (J1136+1551) | 14:32:57 | 14:26:37–14:39:07 | 4.84 | KB 1.5² (round 3) | 914 |
+
+Each track crosses the whole field in l (+0.0263 → −0.0263 rad) at m ≈ 0.002, so it samples the
+edge region where KB gains most.
+
+The psrfold expected-S/N map on h23 is still the nearest/gridded one until the h23 pull. So
+"efficiency" here is fold S/N over the old expectation. For comparison, psrfold's only history
+is the 12-04 evening folds under the old engine: efficiencies 0.86, 1.24, 0.72 and 0.34, with 4
+of 8 transits lost to the old v2 tap drop rules.
+
+Results: PENDING (filled after each collection).
+
+## 8. What was built (x2/kbring → x2/main)
+
+| branch | content |
+|---|---|
+| x2/kbring-ovl (4203416) | Phase O: `FetchJob` pool, streaming prefetch of k+1, ready order, `eng.close()`, O5 telemetry |
+| x2/kbring-k1 (9270e5c) | `k1_staged_kb` (16-byte per-entry records, `kb_meta`), K1 twins |
+| x2/kbring-map (a10f3d7) | `owner_kernel.py` (KB weights, footprints, betas), per-pixel noise map, `pixh` table |
+| x2/kbring-pix (0daff87) | fp16 pixel table in the k23 epilogue |
+| x2/kbring-down (2a848c4) | `recentre.py`, KB re-imaging for cutouts, `cutout_reimage_bench.py` |
+| x2/kbring-tap (9c22a0a) | psr tap with KB footprints (`psr/footprint.py`), expected-response maps |
+| x2/kbring-ann (981848f) | `annulus.py` (beams, GEMM, detector, veto, shadow/emit), downstream C2/plotter hooks |
+| x2/kbring-ops (e0414ec) | flags, `kbring_switch_opoint.py`, `kbring_matrix.sh`, mon `owner_kernel`/`overlap`/`annulus` |
+| integration fixes | fixed-shape normalisation (study9, 09068b9), low-stream allocations in `reimage_iter`, `kb_meta` cache isolation, `eng.close()` in the service, annulus status median (1640fe0) |
+| live diagnosis (12-05) | `gcmon` (GC pause telemetry + optional `gc.freeze`, f3f650e; deadlock fixed 0c564a5); per-node A/B through `hostargs` (fe96144, e812872); `--gil-switch-ms`, `--stream-poll-ms`, `--stream-max-sleep-ms` (6a0b289); LUT `_classify_tags` for the pread path (a659c4a, on x2/kbring) |
+
+Tests: the integrated `tests/x2` suite on n09 has two failures:
+
+- `test_inject_2x`: a stale 20σ assertion, pre-existing;
+- `test_kbring_ops`: since fixed.
+
+The targeted KB/annulus/reimage/psr files pass on n03.
+
+## 9. Open items and things the user has to do
+
+1. **Pick the support** (§1). Then set `--owner-kernel-support` in
+   `configs/opoints/2x/dsart_search_rt.yaml`, drop the per-node A/B flags from both halves'
+   `hostargs`, push the op-point, switch, and restart.
+2. **Annulus: keep it in shadow, or off, until the host time is fixed.** It is the only change
+   that puts p99 far over the gate live (§6.3).
+3. **The live host-time fix (§6.3–6.4)** decides whether either support meets the 181 ms p99
+   gate with the annulus. Measured knobs so far: GIL switch interval, poll cadence, LUT
+   classify. The structural fix is C (GIL-free) bookkeeping on the `pread` path.
+4. **Pull the h23 live checkout and restart `dsa_monitor`**:
+   - so the web-UI Start offers the baselines/KB set. Until then a web-UI Start **silently
+     reverts to the stored gridded set**, today's engine; use `/control/start` without
+     `opoint`, as here.
+   - for annulus `emit`;
+   - for the psrfold KB expected-response maps.
+5. Add a post-Arm check to the dashboard: capture `arm=WRITING` × 32, search 64/64 streams.
+   Root-cause the lost poke (§6.1).
+6. Annulus before `emit`:
+   - drop warm-up and partial-fan-in entries;
+   - set the C2 cap from the steady-state rate;
+   - fix localisation accuracy at the annulus (small-angle astrometry);
+   - mixed box/annulus clusters use the median position;
+   - the (−1, −1) MANUAL sentinel collision.
+7. Injections: K was calibrated on gridded/nearest. Recheck it under KB, using (l, m) ladders
+   at the box edges and corners.
+8. Pre-existing:
+   - `test_inject_2x` stale assertion;
+   - `dsart_c2` has no `PYTHONHASHSEED`;
+   - the C3 fired-log 0.002 rad tolerance.
