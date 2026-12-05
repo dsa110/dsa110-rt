@@ -263,6 +263,8 @@ routines:
     #   n13 the drift control;
     #   n01 KB 1.5^2, annulus OFF (h0 owns coarse DM 0 = the psrfold transits: no lag pauses)
     #   n02 KB 1.75^2 + annulus;  n09 KB 1.5^2 + annulus;  n13 KB 1.75^2, annulus OFF
+    #   round 4 (14:42): hostargs as round 3; ring copy C on half 0, numpy on half 1 (env
+    #   DSART_X2_RING_C_HALVES below)
     # Revert = drop the trailing flags in both halves' hostargs.
     hostargs:
       lxd110h01: --cutout-bind-host 10.41.0.205 --annulus off --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
@@ -282,6 +284,11 @@ routines:
       # half 1 frozen, half 0 as before. Collector pauses are in mon compute/<g> "gc".
       # "all" freezes both; "" restores the old behaviour everywhere.
       DSART_X2_GC_FREEZE_HALVES: "1"
+      # 2026-12-05 round 4 (gridkern RESULTS §6.6): GPU halves that copy the ring in one
+      # GIL-free C call (rx4_pread_copy; needs a _recv_ring .so built from 2972a69+, else
+      # the numpy path whatever this says); the others keep the numpy pread path. Both
+      # halves carry the same value: "0" = half 0 C, half 1 numpy. Unset = C everywhere.
+      DSART_X2_RING_C_HALVES: "0"
 
   - name: search_compute_1
     cmd: python
@@ -344,6 +351,8 @@ routines:
     #   n13 the drift control;
     #   n01 KB 1.5^2, annulus OFF (h0 owns coarse DM 0 = the psrfold transits: no lag pauses)
     #   n02 KB 1.75^2 + annulus;  n09 KB 1.5^2 + annulus;  n13 KB 1.75^2, annulus OFF
+    #   round 4 (14:42): hostargs as round 3; ring copy C on half 0, numpy on half 1 (env
+    #   DSART_X2_RING_C_HALVES below)
     # Revert = drop the trailing flags in both halves' hostargs.
     hostargs:
       lxd110h01: --cutout-bind-host 10.41.0.205 --annulus off --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
@@ -359,6 +368,7 @@ routines:
       CUDA_VISIBLE_DEVICES: "1"
       OMP_NUM_THREADS: "1"
       DSART_X2_GC_FREEZE_HALVES: "1"                 # see search_compute_0 (gc A/B)
+      DSART_X2_RING_C_HALVES: "0"                    # see search_compute_0 (ring copy A/B)
 
 # ---------------------------------------------------------------------------
 # M7.4 C1 stage config (locked schema; see docs/c1c2/C1C2_WIRE_SCHEMA.md §3

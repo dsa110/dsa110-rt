@@ -633,6 +633,23 @@ def _positive_float(v: str) -> float:
     return x
 
 
+RING_C_ENV = "DSART_X2_RING_C_HALVES"
+
+
+def ring_copy_c_requested(gpu_half: int, env: Optional[str] = None) -> bool:
+    """Whether this GPU half copies the ring with ``rx4_pread_copy`` (one GIL-free C call;
+    gridkern RESULTS §6.6) rather than the numpy pread path. ``$DSART_X2_RING_C_HALVES``
+    is a comma list of GPU halves (``"0"``, ``"0,1"``, ``"all"``) that both halves
+    carry, so an A/B needs no per-half config (as ``DSART_X2_GC_FREEZE_HALVES``).
+    Unset = every half (C wherever the loaded ``.so`` has it); empty = none. The copy
+    returns the same bytes and validity either way: only its GIL traffic differs."""
+    raw = os.environ.get(RING_C_ENV) if env is None else env
+    if raw is None:
+        return True
+    items = {s.strip().lower() for s in raw.split(",") if s.strip()}
+    return "all" in items or str(int(gpu_half)) in items
+
+
 def _r_px_arg(v: str) -> Optional[float]:
     """``auto`` (None: the 10 % primary-beam point) or a radius > 0 in pixels."""
     s = str(v).strip().lower()
@@ -965,6 +982,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             inp = dataclasses.replace(inp, annulus=ann)
     from .ring import RingV4Source                           # WS-T reader, SPEC §6
+    if not ring_copy_c_requested(a.gpu_half):
+        os.environ["DSART_RX4_PREAD_C"] = "0"                # recv_ring: the numpy pread path
     ring = RingV4Source.open(a.shm_name, owned=[s.d for s in oplan.dms], access=a.ring_access,
                              attach_timeout_s=a.ring_attach_timeout_s)
     inputs = {s.d: inp for s in oplan.dms}

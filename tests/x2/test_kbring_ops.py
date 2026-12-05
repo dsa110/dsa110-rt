@@ -69,6 +69,19 @@ def test_defaults_are_todays_search(monkeypatch):
     assert (EngineConfig().stream_poll_ms, EngineConfig().stream_max_sleep_ms) == (1.0, 4.0)
 
 
+def test_ring_copy_c_halves(monkeypatch):
+    """RESULTS §6.6: one env on both halves selects which GPU halves copy the ring with
+    rx4_pread_copy; unset = all of them, empty = none."""
+    f = xs.ring_copy_c_requested
+    monkeypatch.delenv(xs.RING_C_ENV, raising=False)
+    assert f(0) and f(1)
+    for raw, want in (("0", (True, False)), ("1", (False, True)), ("0,1", (True, True)),
+                      ("all", (True, True)), (" ALL ", (True, True)), ("", (False, False))):
+        assert (f(0, raw), f(1, raw)) == want, raw
+        monkeypatch.setenv(xs.RING_C_ENV, raw)
+        assert (f(0), f(1)) == want, raw
+
+
 def test_gil_and_stream_poll_flags(monkeypatch):
     """RESULTS §6.3: the copy threads' numpy under the GIL stalls the cycle thread; the
     poll cadence and the switch interval are per-host knobs (hostargs)."""
