@@ -652,3 +652,111 @@ def test_tap_phasors_equal_beam_ref_reference_beam(kname):
             ph = B._fp_phasor(fp, r - h, c - h, N)                     # [V]
             np.testing.assert_allclose(q[s, j, :, 0], ph.real, atol=3e-6)
             np.testing.assert_allclose(q[s, j, :, 1], -ph.imag, atol=3e-6)
+
+
+@_gpu
+def test_gpu_psrtap_kb_tables_in_the_engine_cycle(tmp_path):
+    """The production-size GPU engine (staged K1, fused FFT, reg K3b) running cycles with
+    a PsrTap whose tier-A tables are KB 1.75 (jittered production cells): the tap runs in
+    the cycle (``gpu_backend.psr_tap`` -> ``psr_qm``), beam.fil rows == the CPU tap of the
+    device code ring with the same KB tables, the per-cycle tap cost is within the 3 ms
+    budget, and beam.json / status carry n_slots = 4."""
+    import os
+    import time as _time
+    from pathlib import Path
+
+    from dsart.grid.baseline_grid import build_value_map_for_opoint
+    from dsart.grid.sparsity_pattern import core_baseline_mask_from_station_numbers
+    from dsart.x2.opoint import opoint_from_id
+    from dsart.x2.plan import build_tiered_plan_for_opoint
+    from dsart.x2.search.geometry import owner_plan_from_tiered
+    from dsart.x2.search.service import PrimeRing
+    from dsart.x2.search.valuemap import dm_inputs_from_value_map
+
+    fid = os.environ.get("DSART_PSRTAP_OPOINT", "2x-gridded-ns4-cint4")
+    fix = Path(__file__).resolve().parents[1] / "fixtures" / "x2" / "dsa110_antpos.npz"
+    z = np.load(fix)
+    op = opoint_from_id(fid)
+    vm = build_value_map_for_opoint(op, z["antpos_e"], z["antpos_n"],
+                                    is_core_baseline_mask=core_baseline_mask_from_station_numbers(
+                                        z["station"]), dec_deg=16.27)
+    inp = dm_inputs_from_value_map(vm, s_main=0.3534, s_heavy=0.0547, bits_main=op.bits_main)
+    plan = build_tiered_plan_for_opoint(op)
+    oplan = owner_plan_from_tiered(plan, half=0)
+    inputs = {s.d: inp for s in oplan.dms}
+    ring = PrimeRing(oplan, {d: inputs[d].fmt for d in inputs})
+    cfg = EngineConfig(backend="gpu", fft_mode="fused", families=("b3x",), k3b_impl="reg",
+                       k1_impl="staged", wait_timeout_s=10.0)
+    eng = OwnerEngine(oplan, inputs, ring, cfg)
+    Ng = cfg.n_grid
+    dA = oplan.dms[0].d
+    st = eng.states[dA]
+    spec = st.spec
+    x = eng._gpu.dm[dA]
+    S_, Vn = inp.c_v.shape
+    rng = np.random.default_rng(3)
+    pos = []
+    for sv in vm.streams:
+        P = np.stack([np.asarray(sv.cell_row, np.float64), np.asarray(sv.cell_col, np.float64)], 1)
+        P = P + rng.uniform(-0.5, 0.5, size=P.shape)
+        pos.append(np.vstack([P, np.full((Vn - P.shape[0], 2), np.nan)]))
+    csr_kb = kb_csr(pos, Ng, KERNELS["kb1.75"], fold="col")
+    st_kb = SimpleNamespace(inp=SimpleNamespace(csr=csr_kb, c_v=inp.c_v, weights=inp.weights),
+                            image_scale=st.image_scale, mask_scaled=st.mask_scaled)
+    geom_kb = DmTapGeom.build(st_kb)
+    assert geom_kb.n_slots == 4 and geom_kb.ratio is None
+
+    def cycle(k):
+        a = _time.perf_counter()
+        eng.process_cycle(k)
+        eng._gpu.pop_gpu_ms()
+        return 1e3 * (_time.perf_counter() - a)
+
+    k = 1550739 - 4
+    for _ in range(4):
+        cycle(k)
+        k += 1
+    pos_j = [(100, 150), (148.3, 91.7), (60, 200), (200.5, 60.25), (130.4, 120.7),
+             (175.5, 140.1), (110.8, 99.3), (128.0, 128.0)]
+    mjd_c = _clock(k * 6144)
+    jobs = [_job(f"k{i}", r, c, prio=100 - i, d=dA, n_grid=Ng, mjd_start=mjd_c - 1.0,
+                 mjd_stop=mjd_c + 1.0, track_t=mjd_c + np.arange(-10.0, 3600.0, 5.0) / 86400.0)
+            for i, (r, c) in enumerate(pos_j)]
+    tap = PsrTap(eng, cfg=TapConfig(out_dir=str(tmp_path), budget_ms=3.0), sid=1, g=0, host="n01",
+                 cell_rad=CELL, mjd_of_native=_clock, jobs=_Src(jobs), publish=lambda kk, v: None,
+                 owner_kernel="kb1.75x1.75b2.69,3.06")
+    tap.geom[dA] = geom_kb
+    geom_kb.gpu_tables(eng._gpu.dev)
+    tap.n_slots = 4
+    tap.start()
+    eng.psr_tap = tap
+    q_cpu = tap_phasors(*geom_kb.tensors("cpu"), torch.tensor(pos_j, dtype=torch.float64), Ng)
+    k_first = k
+    host_ms, gpu_ms, ref_rows = [], [], {}
+    for i in range(12):
+        cycle(k)
+        host_ms.append(tap.last_host_ms)
+        gpu_ms.append(tap.last_gpu_ms)
+        if i < 3:
+            torch.cuda.synchronize()
+            t0, t1 = spec.cycle_rows(k)
+            ref_rows[k] = tap_rows(x.codes.cpu(), q_cpu, t0, t1 - t0).numpy()
+        k += 1
+    torch.cuda.synchronize()
+    st_pub = tap.status()
+    eng.psr_tap = None
+    tap.stop()
+    print(f"\npsrtap KB1.75 in-cycle, 8 jobs (S={S_}, V={Vn}, hop={spec.hop}): host ms "
+          f"{np.round(host_ms[1:], 3).tolist()} gpu ms {np.round(gpu_ms[1:], 3).tolist()}", flush=True)
+    assert st_pub["n_slots"] == 4 and st_pub["owner_kernel"] == "kb1.75x1.75b2.69,3.06"
+    for j, job in enumerate(jobs):
+        _h, fil, meta = _beam(tmp_path, job.job_id)
+        assert meta["row_first"] == spec.cycle_rows(k_first)[0] and meta["n_slots"] == 4
+        assert meta["owner_kernel"] == "kb1.75x1.75b2.69,3.06"
+        for kk, ref in ref_rows.items():
+            t0, t1 = spec.cycle_rows(kk)
+            got = fil[t0 - meta["row_first"]:t1 - meta["row_first"]]
+            np.testing.assert_allclose(got, ref[:, j, :].T, rtol=1e-4,
+                                       atol=1e-4 * float(np.abs(ref).max()))
+    assert not any(tap.counters[key] for key in ("errors", "dropped_rows", "dropped", "pauses"))
+    assert float(np.median(host_ms[1:])) < 3.0 and float(np.max(gpu_ms[2:])) < 3.0
