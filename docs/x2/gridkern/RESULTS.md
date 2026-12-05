@@ -1,9 +1,18 @@
 # Results: overlap, KB x² owner gridding (x = 1.5, 1.75) and the fan-beam annulus
 
-Written 2026-12-05 by Claude for the user, as asked in `PLAN.md` §10. Code: branch `x2/main` at
-`1640fe0` (the `x2/kbring` integration of eight agent branches; see §8). **The user picks the
-support.** The fleet runs KB 1.75² + overlap + annulus (shadow) for the on-sky tests, per
-`PLAN.md` §8 step 4 (1.75² first, the other support on a later transit).
+Written 2026-12-05 by Claude for the user, as asked in `PLAN.md` §10. Code: branch `x2/main`
+(the `x2/kbring` integration of eight agent branches, plus the live fixes of §6; see §8).
+**The user picks the support.**
+
+At the end of the day (round 5, 15:27 UTC) the fleet runs overlap + KB on every half, in a
+per-node A/B through `hostargs`:
+- n01: KB 1.5², annulus off;
+- n02: KB 1.75² + annulus (shadow);
+- n09: KB 1.5² + annulus (shadow);
+- n13: KB 1.75², annulus off.
+
+Every half also has the C ring copy (§6.6); n01/n02/n09 add the GIL/poll knobs. Both
+supports were folded on-sky through the KB psr tap (§7).
 
 ## 1. The decision in one table
 
@@ -18,25 +27,40 @@ support.** The fleet runs KB 1.75² + overlap + annulus (shadow) for the on-sky 
 | bench wall p50 / p99, overlap on, fp16 pixel table (ms) | 119 / 123 | 123–125 / 128–129 | 130–132 / 134–135 | +7 / +6 |
 | bench GPU duty, overlap on | 0.53 | 0.555–0.563 | 0.59–0.60 | +0.035 |
 | + annulus shadow (bench, 1.75 measured) | — | ≈ +13 / +17 ms, +0.05 duty (by analogy) | +12.8 / +17.2 ms, +0.051 duty | — |
-| **live** wall p50 / p99 (64-cyc), with annulus (ms) | 141–153 / 150–165 (pre-change engine, no annulus) | 159–160 / 235–236 | 157–160 / 240–256 | ≈ 0 / −5…−20 |
-| **live** GPU duty, with annulus | 0.52–0.57 | 0.60–0.61 | 0.65–0.68 | +0.05…0.07 |
-| **live** without the annulus (KB 1.75², n13) | — | — | p50 147, p99 184–196, duty 0.55 | — |
+| **live**, same settings (annulus + knobs, numpy copy; round 3, 86 min): wall p50 / p99 per half (ms) | 141–153 / 150–165 (pre-change engine, no annulus) | 139 / 156, 190 (n09) | 143 / 175, 170 (n02) | +4 / ≈ 0 (half-mean 173 vs 172.5) |
+| **live** GPU duty, with annulus (round 3) | 0.52–0.57 | 0.61 | 0.65 | +0.04 |
+| **live** with the C ring copy (round 4, C half): p99 / host p99 | — | 144 / 23 (n09, annulus); 143 / 27 (n01, no annulus) | 157 / 27 (n02, annulus); 138 / 26 (n13, no annulus) | — (different DMs) |
+| on-sky fold through the KB psr tap | — | B1133+16 S/N 117.3, 98.7 % valid | B0940+16 S/N 49.9, 95.8 % valid | not separable (≤ 1 %) |
 
 Gates (worst half, PLAN §0): wall p99 ≤ 181 ms, wall p50 ≤ 171 ms, 0 seeks in 60 min, cutouts
 complete, psr tap in budget.
 
 **What 1.75 buys over 1.5:** +1.9–2.3 % in FRB rate (+0.4–1.6 % S/N, largest at the corners).
 
-**What it costs:**
-- On the bench, ~7 ms of wall per cycle and +0.035 GPU duty.
-- **Live, it costs GPU duty (+0.05–0.07) but no wall time.** The live halves are bound by host
-  time: copy threads contending for the GIL (§6.3).
-- Neither support passes the live p99 gate *with the annulus* (235–256 ms against 181).
-  Without it, KB 1.75² is at the gate (184–196).
+**What it costs, live:**
+- +0.04 GPU duty;
+- about +4 ms of p50;
+- **no measurable p99:** n02 vs n09 in round 3, identical settings, similar loads.
 
-So on today's evidence the kernel choice is a rate decision (1.75 is +2 %, at about 0.06 of
-GPU headroom). The gate is decided by the annulus and the host-side GIL fix (§6.3–6.4), not by
-the support.
+On the bench it cost +7 ms and +0.035 duty. The live halves are bound by host time, not the GPU.
+
+**The gate.** The p99 gate was decided by host time, not by the support:
+- The first live deploy ran p99 ~240 ms with the annulus.
+- Host time came from copy threads contending for the GIL (§6.3), plus per-half RFI candidate
+  load.
+- The fixes:
+  - the GIL/poll knobs and the flag-byte LUT (round 3);
+  - the ring copy in one GIL-free C call, `rx4_pread_copy` (§6.6).
+- With them, **every half passes in ~98 % of 13-s windows** this afternoon (round 4, C halves,
+  p99 138–157), including KB 1.75² + annulus.
+- Caveats:
+  - afternoon RFI load is lower than the morning's (§6.5);
+  - the psr tap is still over its 3 ms budget while recording (§7);
+  - cutouts on n01 are still all-invalid, a pre-existing bug (§9).
+
+**So:** the choice is a rate decision, +2 % for 1.75² at ~0.04 of GPU headroom. Both supports
+are live and tested. The annulus (+0.138 full-PB rate) is the bigger lever: it is in shadow on
+n02/n09 and needs the emit prerequisites in §9 first.
 
 ## 2. Rate model
 
@@ -460,7 +484,30 @@ the same row, and jitter fragments the runs. **The next lever is fewer, larger c
 - skipping the redundant heads read when the caller already knows the rows are takeable;
 - caching `supports_stream_ranges`.
 
-Results of the latency A/B: PENDING.
+**Latency A/B, 14:45:30–15:25** (197 mon samples, 80 phase samples). At the same time, on the
+same node, the C half beat the numpy half on all four nodes:
+
+| node | p99 (64-cyc), C h0 / numpy h1 | host p99, C / numpy | p50, C / numpy | windows ≤ 181 ms, C / numpy |
+|---|---|---|---|---|
+| n01 (KB 1.5², no annulus, knobs) | **143** / 152 | 27 / 38 | 132 / 134 | 98 % / 98 % |
+| n02 (KB 1.75² + annulus, knobs) | **157** / 192 | 27 / 60 | 141 / 148 | **98 %** / 15 % |
+| n09 (KB 1.5² + annulus, knobs) | **144** / 160 | 23 / 38 | 136 / 141 | 98 % / 94 % |
+| n13 (KB 1.75², no annulus, default GIL) | **138** / 157 | 26 / 46 | 129 / 137 | 98 % / 98 % |
+
+The fleet's 64-cycle p99 had median 154 (round 3: 165), 90th percentile 187 and max 367; 87 %
+of 13-s windows passed. Lag was ≤ 1.4 s and there were 0 seeks.
+
+Against round 3, where both halves used numpy:
+- **On n02 and n13,** whose halves matched in round 3 (gaps −3 and −3 ms), the C half is now 36
+  and 18 ms ahead in p99, and 34 / 20 ms in host p99.
+- **On n01 and n09,** round 3's ~35 ms h1 penalty shrank on its own in round 4 (h1 unchanged
+  and numpy in both). So their difference in differences is negative and says nothing. Each
+  half's absolute p99 still drifts ±30 ms between windows with nothing changed. Only the
+  same-time comparison is robust.
+
+**The verdict:** with the C copy, every half passes the p99 gate in 98 % of windows at this
+afternoon's load. That includes KB 1.75² with the annulus (n02), the worst case of the matrix.
+The numpy copy left n02 at 15 %.
 
 ## 7. Transits
 
@@ -583,18 +630,29 @@ The targeted KB/annulus/reimage/psr files pass on n03.
 1. **Pick the support** (§1). Then set `--owner-kernel-support` in
    `configs/opoints/2x/dsart_search_rt.yaml`, drop the per-node A/B flags from both halves'
    `hostargs`, push the op-point, switch, and restart.
-2. **Annulus: keep it in shadow, or off, until the host time is fixed.** It is the only change
-   that puts p99 far over the gate live (§6.3).
-3. **The live host-time fix (§6.3–6.6)** decides whether either support meets the 181 ms p99
-   gate with the annulus. The parts:
-   - knobs: GIL switch interval, poll cadence;
-   - the LUT classify;
-   - the structural fix, `rx4_pread_copy` (§6.6), deployed by building `_recv_ring` on the
-     search nodes.
+2. **Annulus:** with the C ring copy, KB 1.75² + annulus (n02) passed the p99 gate in 98 % of
+   windows (round 4, §6.6). So host time no longer rules it out. Keep it in **shadow** until
+   item 6 is done, and recheck p99 under a morning RFI load: round 2's load was ~2–5× this
+   afternoon's (§6.5).
+3. **Host time (§6.3–6.6).** Live now:
+   - the GIL/poll knobs (n01/n02/n09);
+   - the flag-byte LUT;
+   - `rx4_pread_copy` on every half.
 
-   **`update_dsart` does not rebuild C.** A search node re-imaged or re-synced without that
-   build silently falls back to the numpy copy. Its start-up log says `ring copy
-   pread-numpy`, and mon has `overlap.ring_copy`.
+   **`update_dsart` does not rebuild C.** `_recv_ring` was built on the four search nodes at
+   14:42 with `build_rr.sh`:
+   - flags: setup.py's plus the interpreter's;
+   - install: atomic rename, while stopped.
+
+   A search node re-imaged or rebuilt from an older tree silently falls back to the numpy
+   copy. Its start-up log says `ring copy pread-numpy`, and mon has `overlap.ring_copy`.
+   Commit the build step to the provisioning / sync tooling.
+
+   Next levers, by the round-4 profile:
+   - fewer, larger copy calls (a ragged per-stream copy per increment);
+   - skip the redundant heads read in `wait_window_into`;
+   - cache `supports_stream_ranges`;
+   - the `ondemand` CPU governor on the search nodes (cores idle at 1.0–1.3 GHz; untested).
 4. **Pull the h23 live checkout and restart `dsa_monitor`**:
    - so the web-UI Start offers the baselines/KB set. Until then a web-UI Start **silently
      reverts to the stored gridded set**, today's engine; use `/control/start` without
@@ -618,3 +676,16 @@ The targeted KB/annulus/reimage/psr files pass on n03.
    - `test_inject_2x` stale assertion;
    - `dsart_c2` has no `PYTHONHASHSEED`;
    - the C3 fired-log 0.002 rad tolerance.
+   - `tests/transport/test_recv_ring_assemble_validity.py::TestParity::test_overrun_counter_bumped_on_lapped_slot`
+     fails on unmodified ca573bf, the same as with the new `.so`.
+10. **psr tap host budget.** While recording, the tap runs 4–14 ms host per cycle against its
+    3 ms budget (§7):
+    - over-budget cycles: 1569 for B0940+16, 993 for B1133+16;
+    - lag pauses cost 4.1 % and 1.3 % of rows.
+
+    Since cab5504 nothing is dropped. The fix is to move the tap's per-row host work onto its
+    GPU path, or onto the C copy.
+11. **psrfold expected S/N.** For narrow pulses folded below the fine-DM floor, the model takes
+    the catalogue W50. B1133+16's on-pulse window was ~28 ms against W50 5.9 ms (§7.2). Use the
+    fold's effective width (bins × bin width), or convolve with the 256-bin resolution, before
+    comparing efficiencies across pulsars.
