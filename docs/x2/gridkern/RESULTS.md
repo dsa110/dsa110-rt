@@ -817,3 +817,108 @@ The targeted KB/annulus/reimage/psr files pass on n03.
 13. **Flood latency** (§6.7). During the daily 15:31 satellite flood, ~10 % of windows exceeded
     181 ms, with ≤ 2.6 s lag and 0 seeks. It is host-side C1 load: metering / clustering of
     thousands of rows per minute.
+
+## 10. Evening follow-ups (2026-12-05, after the 1.75 decision)
+
+### 10.1 Decision and deploy
+
+The user picked **KB 1.75²** (~16:30). fb53a1d (x2/main) runs it on every half with the annulus
+in shadow and the GIL/poll knobs; the per-node A/B in `hostargs` is retired; armed 16:43:37.
+`dsart_c2` now has `PYTHONHASHSEED=0` (systemd drop-in). Seven follow-up work packages ran in
+parallel (§10.6) and were integrated on x2/kbring.
+
+### 10.2 CPU governor: `ondemand` costs 17 ms of p99
+
+Crossover A/B on the live fleet (`mon_sample_gc`, 12 s samples, medians per 11-min window):
+B0 16:49–17:00 all `ondemand`; W1 17:01–17:12 n01 + n09 `performance`; W2 17:13–17:24 n02 + n13
+`performance`.
+
+| metric | effect of `performance` | drift W2 − W1 |
+|---|---|---|
+| p99 (64-cycle) | **−16.9 ms** | +2.5 |
+| host p99 | −15.8 ms | +2.8 |
+| p50 | −1.5 ms | −0.4 |
+| GPU duty | 0.00 | 0.00 |
+
+The worst half, n01 h0, went from 33 % to 95 % of samples within 181 ms. The gain is host time
+(cores idle at 1.0–1.3 GHz under `ondemand` and ramp too slowly for the 134 ms cycle).
+All four search nodes have run `performance` since 17:24. **That is runtime sysfs only:**
+Ubuntu's `ondemand.service` (Type=idle) resets it late in every boot.
+`tools/ops/cpu_governor.sh install` (0507f1f) disables that unit and installs a oneshot; it
+has NOT been installed on the nodes (the user's call).
+
+### 10.3 Injection ladder: the KB position response, measured on-sky
+
+21 fixed-fluence Gaussian injections at DM 500 (`fire_ladder.py`, 17:28–17:54, inject bot paused),
+at **pixel-centred** positions (5/3 px centre, 124 px edges as in `test_owner_kernel_snr`), three
+sign patterns per position, matched to C2 Level3 events (20/21 matched; the 21st was detected at
+S/N 26.4 and logged `log_only` by C2):
+
+| position | w16 S/N (n=3) | w16 rel. centre | w128 rel. centre (n=2) | chain model (§3) |
+|---|---|---|---|---|
+| centre (5, 3 px) | 26.1 | 1.000 | 1.000 | 1.000 |
+| cal probe (0.009, 0.009) | 23.4 | 0.898 | – | – |
+| l edge (124 px) | 21.0 | **0.804** | 0.825 | 0.800 |
+| m edge (124 px) | 21.1 | **0.811** | – | 0.836 |
+| corner (124, 124 px) | 18.1 | **0.693** | 0.648 | 0.666 |
+
+Per-shot scatter is ~±1 σ at S/N ~20, so the on-sky response matches the production-chain
+model to within the noise everywhere in the box.
+
+**Injection K under KB:** at the cal-probe position, where the bot's K is calibrated, w16 read
+23.4 against 22.0 predicted (×1.06), and centre shots ×1.19 at both widths. The bot's hourly
+re-calibration absorbs the ×1.06; nothing else needs changing.
+
+### 10.4 Injection K: the recal guard had locked in a poisoned K
+
+`dm0500@w0064` held K = 178 k (from a ~11-24 probe), ×4.3 below its neighbours (w32 747 k, w128
+766 k). On 12-04 10:50 the bot measured the correct 783 k, but its recal guard rejected any
+change > ×3 and **wrote the bad K back**. Every later recal would have been rejected the same
+way. Its science shots since 11-29 fired **2.7–4.1× brighter than their target** (59–85 σ for
+targets ~20; two more never reached C2).
+- Data fix: re-calibrated by hand (`/control/inject_calibrate`, F = 2.6e-4, 17:55) → K 825 k.
+- Code fix 46ef8e2: the restored entry records `rejected_K`; a later probe within 25 % of it is
+  accepted. `test_inject_bot.py` 55 passed on n13.
+- It was the only guard rejection in the bot journal since 11-20.
+
+### 10.5 Every C2 cutout stalls the whole search fleet for 10–20 s
+
+During the ladder, every injection (and the bot's 17:25 cal probe) was followed by **all 8
+halves** going to p99 240–290 ms for 10–20 s, with ring lag up to 1.85 s, then recovering.
+0 seeks, so latency only, no data loss. The trigger is C2's cutout request: every search half
+re-images the cutout window (about 16 s per half), on the same GPU/host as the live search.
+This is the main flood-latency mechanism of §6.7 / §9.13: the 15:31 flood's four cutouts cover
+~9 % of windows against the ~10 % observed, while C1 itself cost only ~10 ms per cycle (§10.6).
+**Next lever:** run the cutout re-imaging at low CUDA-stream priority and/or rate-limit it, so
+it yields to the live cycle.
+
+### 10.6 Work packages
+
+| branch | result |
+|---|---|
+| x2/fu-arm (ab9a90d) | **Lost arm poke root-caused:** each capture's control thread re-binds its socket every 512 ms and the timer wheels align, so P(both captures deaf) = 0.83 per instant. The fix binds it for the process lifetime. `dsart_rt` now confirms UTC_START (re-poke every 0.25 s, up to 5) and writes `/mon/corr_rt/<n>/arm_verify`. Dashboard `/control/arm_check` + a Control-tab banner. |
+| x2/fu-cutout (9a96668) | **Per-row `row_valid`:** a row is valid when every fine DM had ≥ 75 % of its 64 stream inputs. n01's cutouts are no longer all-invalid (`complete` on qtjg/syul/stbr replays). Plotter, C3 `cube_veto` and R12 mask rows instead of whole DMs; old cutouts read as before. |
+| x2/fu-transient (ad20af3) | **Restart transients and post-arm blindness root-caused (§9.14):** corr_fast's warm-up dummies (~17× sky power) seeded the RFI array-burst detector, and `reset_warmup()` never cleared it. So the core group fired on every sample and zeroed the whole band from ~arm + 57 s to ~arm + 245 s on every corr node; the excision edge plus the Layer-1 sigma floor made the faint low-DM pair. The fix re-seeds the detector (and persistence) after the warm-up. The psrfold "post-arm blind period" is this, not quantiser NO_DATA. |
+| x2/fu-c1flood (f7cf867) | Vectorised C1 decode/merge: flood host time per half 10.5 → 3.4 ms p50 (18 → 5 ms p99), scatter worst case 157 → 16 ms; emitted rows bit-identical (159 equivalence tests). C1 was never the flood p99 cause (§10.5). |
+| x2/fu-ringcopy (ce69441, 81858c5) | `rx4_pread_copy_ragged`: one GIL-free call per increment, ~15–20 % less fetch-thread CPU. Per-DM row-state mon (`ring_rows_{present,hole,missing,…}`, late-stream fields) to separate loss from timing in partial windows. The `test_overrun_counter_bumped_on_lapped_slot` failure (§9.9) was a real 1x lap-rule bug, fixed. `tools/ops/rebuild_c_ext.sh` (content-stamped, atomic) + `fleet_update` step 7, closing the §9.3 `.so` trap once h23 is pulled. |
+| x2/fu-psr (3598398, e51501a) | Tap launcher host path (one H2D, two launches per 8 jobs, one D2H). Expected S/N uses the effective width (log-efficiency scatter 0.405 → 0.320 dex over six folds). **Ring tap:** box / ring / mixed jobs (schema 2), 11 → 19 catalogue transits/day at DEC +16.27. The phase–time plot marks each sub-integration's source with a strip (box light, ring hatched dark, mixed dotted), labelled switch lines and a legend. Ring jobs only go out when every half reports `psrtrack.ring`. |
+| x2/fu-annulus | (pending) |
+| (mine) | 0507f1f `cpu_governor.sh`; 46ef8e2 recal guard. |
+
+**n01/n02 link loss is in the switch fabric** (cutout agent, read-only):
+- n01's data NIC sees CRC errors at 5.7e-4, equal to its cutout input loss; symbol errors equal
+  CRC errors; there are no host drops.
+- The losses hit all 4 sub-band streams of 1–3 corr chgroups. The set changes at every arm, and
+  the same corr node's flows to n09/n13 are clean.
+- That points to a corrupting inter-switch / LAG / ECMP member that only some flows hash onto,
+  which needs switch port counters to confirm.
+- Separately, n01's RX lane 1 is at −2.2 dBm.
+
+**Running tests on a live corr node costs real-time data.** Partial-window bursts on all four
+search nodes (10–15 % at 17:17–17:21) coincided with agents' pytest runs on n03, whose corr_fast
+then went over its 67.1 ms block budget on 51 % of blocks. `tools/x2/prod_guard.sh` already
+refuses x2 work on corr nodes while observing; use `node_cpu_tests.sh` on a search node (guarded)
+or a stopped node.
+
+Integrated tests on n13 (guarded, CPU), x2/kbring at f59e2f6 + 46ef8e2: 20 files touched by the
+merged branches, about 403 passed, 3 skipped, 0 failed; `test_inject_bot.py` 55 passed.
