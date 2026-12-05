@@ -139,8 +139,15 @@ Live shadow output (KB 1.75 fleet):
 There's no post-arm or partial-fan-in veto on the annulus path yet. **Before `emit`**:
 - drop entries flagged warm-up (0x08) or partial fan-in (0x80), as the box path already does
   through C1/C2;
-- explain the post-arm burst. It recurs at every arm at S/N ~90–150 and is concentrated on one
-  or three halves, so it may be a real start-up state, not only warm-up;
+- fix the post-arm burst. It recurs at every arm at S/N ~90–150. Diagnosed on half 5 after
+  the 11:50 arm:
+  - all 405 entries are on one DM slice (d 13, DM 1310–1400) and the widest filter (q64),
+    scattered over the whole annulus;
+  - it ends ~17 s after the arm, but the warm-up flag (0x08) clears at ~9 s.
+
+  The annulus Layer 2 is an EMA (τ 30 s) seeded from the *box* bank's seeds. For q64 at high
+  DM that seed is too low, and the burn-in ends before the EMA has climbed. Fix: annulus-own
+  seeds (measured), or a burn-in that lasts until convergence;
 - even in steady state, 2–5 events/min reach ≥ 20σ fleet-wide. That is far more than real
   sources could give, so the annulus detector needs its own threshold and vetoes (or a C2
   cap) before anything reaches C2.
@@ -211,8 +218,19 @@ build and stayed under the threshold.
 
 n01's two halves report every cutout as `partial`, but that is **pre-existing and
 n01-specific**. In the last pre-KB run in its log, n01 h0 had 25/25 partial while n13 h0 had
-24/25 done. n02 is partial about a third of the time; n09 and n13 almost never. The cause isn't
-known: fan-in partial-window rates are similar on all four nodes (4.5–6.9 %).
+24/25 done. n02 is partial about a third of the time; n09 and n13 almost never.
+
+**Cause (read-only check of event 261205qtjg):** n01's cutout inputs are 99.92–99.96 % valid,
+with every fine DM missing a few rows, consistent with steady packet loss on n01's link. n13's
+inputs are 100 % valid. `CutoutImages.valid()` (`cutout_service.py:330`) then sets
+`row_valid[:, k] = 0` for *all* 512 rows of a DM whenever its input `valid_frac < 1.0`. So a
+handful of lost rows blanks n01's entire cutout.
+
+It's intermittent by day (n01 complete on 12-04, all-invalid on 12-01 and today). It doesn't
+depend on the kernel, and fan-in partial-window rates are similar on all four nodes
+(4.5–6.9 %), so they don't see it. Two fixes:
+- a per-row validity rule instead of per-DM all-or-nothing;
+- n01/n02's PHY loss.
 
 **GC is not the cause** (11:27 deploy, `DSART_X2_GC_FREEZE_HALVES=1`: half 1 frozen with
 ~205,300 objects, half 0 not). Over 10 samples the collector ran ≈ 0 times per minute on both
@@ -293,14 +311,21 @@ Settings:
 - n02: KB 1.75² + annulus + `--gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8`;
 - n09 and n13: unchanged from round 1.
 
-Medians over 11:57:30–12:07 (47 mon samples, 18 phase samples; to be extended):
+Medians over 11:57:30–12:33 (178 mon samples, 71 phase samples). The window ends before the
+B0940+16 recording on n01 h0.
 
-| node | settings | wall p50 | p99 (64-cyc), h0 / h1 | host p99 | c_host p50 / p99 | Δp99 vs round 1 |
-|---|---|---|---|---|---|---|
-| n01 | KB 1.75², no annulus | 151 | 233 / 201 | 108 / 80 | 12.7 / 54.9 | −7 / −55 |
-| n02 | KB 1.75² + ann + GIL/poll | 150 | 237 / 218 | 107 / 84 | **6.4 / 24.8** | −9 / −25 |
-| n09 | KB 1.5² + ann (control) | 150 | 220 / 221 | 98 / 99 | 9.5 / 29.9 | −16 / −14 |
-| n13 | KB 1.75², no annulus (control) | 142 | **162 / 168** | 49 / 58 | 15.3 / 35.2 | −34 / −16 |
+| node | settings | wall p50 | p99 (64-cyc), h0 / h1 | host p99, h0 / h1 | c_host p50 / p99 | a_sync p50 | windows > 181 ms, h0 / h1 |
+|---|---|---|---|---|---|---|---|
+| n01 | KB 1.75², no annulus | 151 | 231 / 196 | 106 / 74 | 13.0 / 51.1 | 56.5 | 100 % / 81 % |
+| n02 | KB 1.75² + ann + GIL/poll | 150 | 228 / 211 | 98 / 78 | **6.5 / 23.6** | 54.5 | 96 % / 93 % |
+| n09 | KB 1.5² + ann (control) | 149 | 210 / 216 | 87 / 93 | 9.7 / 29.2 | 46.1 | 89 % / 98 % |
+| n13 | KB 1.75², no annulus (control) | 142 | **160 / 167** | 48 / 56 | 15.6 / 33.7 | 47.8 | **10 % / 15 %** |
+
+Over this window the fleet's 64-cycle p99 had median 206, 90th percentile 239 and max 377. Lag
+peaked at 2.5 s (n02 h0) and there were 0 seeks on every half.
+
+The preliminary 11:57–12:07 numbers (47 samples) were within ~5 ms of these, except n13, which
+improved further, from 74–83 % to 85–90 % of windows under 181 ms.
 
 **Most of the node-to-node spread is DM ownership, not hardware.** The halves owning the lowest
 DMs carry the most (RFI) candidates:
@@ -340,7 +365,45 @@ The psrfold expected-S/N map on h23 is still the nearest/gridded one until the h
 is the 12-04 evening folds under the old engine: efficiencies 0.86, 1.24, 0.72 and 0.34, with 4
 of 8 transits lost to the old v2 tap drop rules.
 
-Results: PENDING (filled after each collection).
+### 7.1 B0940+16 (J0943+1631_20261205T123428): folded, S/N 49.9
+
+| | |
+|---|---|
+| psrfold state | **folded** (collected 12:48) |
+| fold S/N / expected | **49.94 / 20.99, efficiency 2.38** |
+| best DM | 25.84 pc/cc (catalogue 20.34; folded at `low_dm`, the 50 pc/cc floor's lowest trial) |
+| tap kernel | `kb1.75x1.75b2.69,3.06` (n01 h0, round 2) |
+| samples | 1,430,784 recorded, 1,370,005 valid (**95.75 %**), `nodata_frac` 4.8e-6 |
+| gaps | 59,136 gap rows = 154 paused cycles (4.13 %); `dropped_rows` 0 |
+| tap cost | `tap_ms_max` 146.7 ms; `tap_host_ms` 4–14 ms per cycle with one job vs the 3 ms budget |
+
+**This is the first on-sky fold through the KB owner kernel, and it worked end to end.** The
+chain ran psrfold post → tap on n01 h0 → KB-weighted pixel extraction along the track → fold →
+collect.
+
+The efficiency of 2.38 is relative to the old nearest/gridded expectation; h23 is not pulled
+(see the intro to this section). It is not a calibrated KB gain:
+- along this track (m ≈ 0, crossing l), §3 gives KB/nearest of ×0.98 at the centre, ×1.06 at
+  half-l and ×1.10 at the l edge, so the kernel accounts for only ~×1.05 of the 2.38;
+- B0940+16 scintillates strongly at 1.4 GHz, so a single transit can sit ×2 off its catalogue
+  flux in either direction.
+
+What it does show:
+- the KB tap weights are sane;
+- the fold is not diluted by the overlap engine's streaming order;
+- gap handling is correct: paused cycles become gap rows, not zeros.
+
+**The tap was over budget for the whole recording.** `over_budget_cycles` rose 6 → 1569.
+`tap_host_ms` sat at 4–14 ms against the 3 ms budget. That host work lands on n01 h0, the
+highest-loaded half, whose p99 was already 230 ms. So the lag crossed 600 ms three times, and
+the tap paused for 154 cycles in total (pauses 9 → 12, all resumed).
+
+Since cab5504, over-budget only counts, so nothing was lost beyond the 4 % of pause gaps. The
+fix is the same as for the cycle p99 (§6.3): less pread-path host time on the half. A second
+option is moving the tap's per-row host bookkeeping onto the GPU path; `tap_gpu_ms` was ~1–15
+ms.
+
+### 7.2 B1133+16: PENDING (recording 14:26:37–14:39:07 on n01 h0, KB 1.5², round 3)
 
 ## 8. What was built (x2/kbring → x2/main)
 
@@ -390,7 +453,10 @@ The targeted KB/annulus/reimage/psr files pass on n03.
    - the (−1, −1) MANUAL sentinel collision.
 7. Injections: K was calibrated on gridded/nearest. Recheck it under KB, using (l, m) ladders
    at the box edges and corners.
-8. Pre-existing:
+8. Pre-existing, found today: **n01's cutouts are marked entirely invalid** by a few lost
+   input rows (§6.2). Every event's n01 halves, i.e. coarse DMs 0/1/8/9/16/17, ship
+   `row_valid = 0`. Make `CutoutImages.valid()` per-row, and look at n01/n02's link loss.
+9. Pre-existing:
    - `test_inject_2x` stale assertion;
    - `dsart_c2` has no `PYTHONHASHSEED`;
    - the C3 fired-log 0.002 rad tolerance.
