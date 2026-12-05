@@ -50,7 +50,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from .candidates import (NOISE_WARMUP_FLAG, PARTIAL_FANIN_FLAG, Candidate2x,
+from .candidates import (ANNULUS_FLAG, NOISE_WARMUP_FLAG, PARTIAL_FANIN_FLAG, Candidate2x,
                          decode_chunkmax, decode_topk, merge_c1)
 from .combine import StreamRing, k0_rows_to_ring, k1_twin
 from .csr import OwnerCsr, expected_image_sigma
@@ -61,6 +61,19 @@ from .overlap import FetchJob, OverlapStats, StagingSlots, chunk_bounds, wait_fi
 
 __all__ = ["EngineConfig", "DmInputs", "DmState", "DmCycleResult", "CycleResult",
            "OwnerEngine"]
+
+
+def merge_c1_split(cands: List[Candidate2x], **kw) -> List[Candidate2x]:
+    """``merge_c1`` run separately on the box candidates and the annulus candidates
+    (``ANNULUS_FLAG``), concatenated: its OR-cross rule (same row OR same column) would
+    let an unrelated box candidate swallow an annulus one. No annulus candidates ->
+    exactly ``merge_c1(cands)``."""
+    ann = [c for c in cands if c.flags & ANNULUS_FLAG]
+    if not ann:
+        return merge_c1(cands, **kw)
+    box = [c for c in cands if not c.flags & ANNULUS_FLAG]
+    return (merge_c1(box, **kw) if box else []) + merge_c1(ann, **kw)
+
 
 _LOG = logging.getLogger(__name__)
 
@@ -133,6 +146,7 @@ class EngineConfig:
     annulus_mode: str = "off"                # "off" | "shadow" (detect + log) | "emit" (to C1)
     annulus_n1: int = 2048                   # 1-D grid cells at 45" output sampling
     annulus_r_px: Optional[float] = None     # disc radius in pixels (None: 10 % PB point, 230.4)
+    annulus_dir: Optional[str] = None        # shadow/emit candidate JSONL directory (None: log only)
 
     @classmethod
     def compat_1x(cls, **kw) -> "EngineConfig":
@@ -320,6 +334,12 @@ class OwnerEngine:
         if self.cfg.backend == "gpu":
             from .gpu_backend import GpuBackend
             self._gpu = GpuBackend(self)
+        # Phase R fan-beam annulus (annulus.py, gridkern/PLAN.md §4): None when off or no
+        # DM carries AnnulusInputs; its hooks below never raise into the cycle
+        self.annulus = None
+        if self.cfg.annulus_mode != "off":
+            from .annulus import AnnulusEngine
+            self.annulus = AnnulusEngine.maybe(self)
         # optional pulsar track tap (dsart.x2.psr.tap.PsrTap): run at the end
         # of every cycle, after the cycle's last host<->device sync; it never
         # raises into the cycle
@@ -359,6 +379,14 @@ class OwnerEngine:
         return 1.0 / sig
 
     # ------------------------------------------------------------------
+    def annulus_status(self) -> dict:
+        """Annulus counters for the mon payload (``AnnulusEngine.status``); off with
+        ``error`` when its set-up failed (the box search runs alone)."""
+        if self.annulus is not None:
+            return self.annulus.status()
+        err = getattr(self, "annulus_error", None)
+        return dict(mode="off", error=err) if err else dict(mode="off")
+
     def status(self) -> dict:
         """Published at start (plan "Fail loudly"): per-DM pattern/CSR build."""
         return dict(half=self.plan.half, opoint=self.plan.opoint, plan_id=self.plan.plan_id,
@@ -380,14 +408,17 @@ class OwnerEngine:
                                                   keep_maps=keep_maps)
         if self.psr_tap is not None:
             self._run_psr_tap(int(k), phase_ms)
+        if self.annulus is not None and self._gpu is not None:      # ANN hook C: decode
+            self.annulus.finish_cycle(int(k), per_dm)
         a = time.perf_counter()
         for spec in self.order_dms():
             cands.extend(per_dm[spec.d].candidates)
         if self.cfg.c1_merge and cands:
-            cands = merge_c1(cands, lm_max_cells=self.cfg.c1_lm_max_cells,
-                             dm_max_trials=self.cfg.c1_dm_max_trials, t_frac=self.cfg.c1_t_frac,
-                             sample_period_specnum=self.cfg.c1_sample_period_specnum,
-                             dm_index_mode=self.cfg.dm_index_mode)
+            cands = merge_c1_split(cands, lm_max_cells=self.cfg.c1_lm_max_cells,
+                                   dm_max_trials=self.cfg.c1_dm_max_trials,
+                                   t_frac=self.cfg.c1_t_frac,
+                                   sample_period_specnum=self.cfg.c1_sample_period_specnum,
+                                   dm_index_mode=self.cfg.dm_index_mode)
             cands = [c for c in cands if c.snr >= self.cfg.threshold]
         out = CycleResult(cycle=int(k), per_dm=per_dm, candidates=cands,
                           wall_ms=1e3 * (time.perf_counter() - t_start), phase_ms=phase_ms)
@@ -1137,9 +1168,12 @@ class OwnerEngine:
             idx = np.linspace(0, flat.shape[1] - 1, cfg.layer2_max_samples).astype(np.int64)
             flat = flat[:, idx]
         sig_k = sigma_clipped_std_batched(torch.from_numpy(np.ascontiguousarray(flat)))
-        return self._dm_finish(st, k, t0, sig_k, None, best, tk, sigma_new=sigma_new,
-                               sigma_applied=sigma_applied, s_k_applied=s_k_applied,
-                               keep_maps=keep_maps, tm=tm)
+        res = self._dm_finish(st, k, t0, sig_k, None, best, tk, sigma_new=sigma_new,
+                              sigma_applied=sigma_applied, s_k_applied=s_k_applied,
+                              keep_maps=keep_maps, tm=tm)
+        if self.annulus is not None and st.inp.annulus is not None:     # ANN hook (CPU twins)
+            self.annulus.cpu_dm(st, k, res)
+        return res
 
     def _process_cycle_serial_overlap(self, k: int, *, keep_maps: bool,
                                       phase_ms: dict) -> Dict[int, DmCycleResult]:
@@ -1239,6 +1273,10 @@ class OwnerEngine:
         l1_host = gpu.to_host(l1_dev)
         t_ph = time.perf_counter()
         sync_ms = ph["a_sync"] = 1e3 * (t_ph - a)
+        if self.annulus is not None:          # ANN hook A: the GPU images the beams while
+            for st in order:                  # the host runs the Layer-1 updates below
+                if st.inp.annulus is not None:
+                    self.annulus.gpu_image(st, k)
         sig, b_dev, shapes = {}, {}, {}
         for st in order:                                         # phase B
             d = st.spec.d
@@ -1251,6 +1289,8 @@ class OwnerEngine:
             vals, idx, tkv, shapes[d], taps = gpu.k3b_topk_launch(
                 st, t0 - st.delay, sig[d][3], sig[d][4], self._n_top(st.spec))
             b_dev[d] = (vals, idx, tkv, gpu.layer2_launch(st, taps, self.cfg.layer2_max_samples))
+            if self.annulus is not None and st.inp.annulus is not None:  # ANN hook B
+                self.annulus.gpu_detect(st, k, b_dev)
             tms[d]["k3b_ms"] = 1e3 * (time.perf_counter() - a)
             # [hook B] annulus: after DM d's K3b launch (ANN)
         a = time.perf_counter()
