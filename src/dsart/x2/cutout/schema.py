@@ -223,7 +223,8 @@ def reduce_images(
     ``peak_grid`` = max over all N^2 pixels -- exactly today's
     ``cube.max(axis=(2, 3))`` (``dump/cube_dump.py``); ``peak_pix`` = flat
     index ``l * N + m`` of the first maximum; ``pix_lc`` = value at
-    ``(l_pix, m_pix)`` (shape ``(0, F)`` when no pixel was requested).
+    ``(l_pix, m_pix)`` (shape ``(0, F)`` when no pixel was requested, or the
+    pixel lies outside the image -- an annulus candidate, gridkern R6).
     """
     img = np.asarray(images)
     if img.ndim != 4 or img.shape[2] != img.shape[3]:
@@ -233,7 +234,7 @@ def reduce_images(
     peak_pix = np.argmax(flat, axis=2).astype(np.int32)
     peak_grid = np.take_along_axis(flat, peak_pix[..., None], axis=2)[..., 0]
     peak_grid = peak_grid.astype(np.float32)
-    if l_pix >= 0 and m_pix >= 0:
+    if 0 <= l_pix < n and 0 <= m_pix < n:
         pix_lc = img[:, :, int(l_pix), int(m_pix)].astype(np.float32)
     else:
         pix_lc = np.zeros((0, f), dtype=np.float32)
@@ -536,7 +537,8 @@ def assemble_cutout(
     n_d = len(off) - 1
     n_grid = int(geometry["n_grid"])
     l_req, m_req = int(request.l_pix), int(request.m_pix)
-    has_pix = l_req >= 0 and m_req >= 0
+    # an annulus pixel outside the image (gridkern R6) has no light curve / stamp
+    has_pix = 0 <= l_req < n_grid and 0 <= m_req < n_grid
     t0 = int(request.t0_ext)
     if int(n_t) != int(request.n_t):
         raise CutoutError(f"n_t={n_t} != request.n_t={request.n_t}")

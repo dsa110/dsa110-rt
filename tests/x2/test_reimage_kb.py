@@ -345,3 +345,111 @@ def test_reimage_kb_default_scale_is_the_noise_map():
     near = R.reimage_from_raw(slab, 0, 1, 3, **kw)
     near_e = R.reimage_from_raw(slab, 0, 1, 3, owner_kernel=NEAREST, **kw)
     assert np.array_equal(near, near_e)                          # nearest: today's path
+
+
+# ---------------------------------------------------------------------------
+# GPU (x2_gpu, n07): the cutout re-imaging == the live image ring == float64
+# ---------------------------------------------------------------------------
+
+torch = pytest.importorskip("torch")
+
+
+def _gpu(fn):
+    fn = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (CP1)")(fn)
+    return pytest.mark.x2_gpu(fn)
+
+
+def _kb_engine(kern, *, backend="gpu", fold="row", seed=1, fft_mode="fused"):
+    """A 256^2 engine on a synthetic ring whose owner CSR is ``kern``'s
+    footprint of fractional value positions (``ref_owner_csr``); nearest =
+    the rint cells, ``ent_weight`` None (today's CSR)."""
+    from dsart.x2.search.codec import RowFormat
+    from dsart.x2.search.engine import EngineConfig, OwnerEngine
+    from dsart.x2.search.geometry import owner_plan_from_tiers
+    from dsart.x2.search.ring import MemoryRing
+    from dsart.x2.search.synth import Burst, SyntheticSky, make_dm_inputs, random_value_cells
+
+    NG, V, S = 256, 60, 16
+    fa = np.array([50.0, 53.0, 56.0])
+    plan = owner_plan_from_tiers([dict(name="A", t_native=16, coarse=np.array([53.0]), fine=fa,
+                                       f2c=np.zeros(3, int))], half=0, n_sub=1, csf=2,
+                                 n_halves=1)
+    spec = plan.dms[0]
+    fmt = RowFormat("frame2", n_values=V, n_heavy=2, bits=4)
+    cells = random_value_cells(S, V, NG, radius=40, seed=seed, n_unused=2)
+    rng = np.random.default_rng(seed)
+    uv = []
+    for c in cells:
+        ok = c >= 0
+        r = np.where(ok, c // NG + rng.uniform(-0.5, 0.5, c.size), np.nan)
+        w = np.where(ok, c % NG + rng.uniform(-0.5, 0.5, c.size), np.nan)
+        uv.append((r, w))
+    ring = MemoryRing({0: fmt}, 16, t_buf=4096)
+    sky = SyntheticSky(plan=plan, cells={0: cells}, formats={0: fmt}, n_grid=NG,
+                       bursts=[Burst(d=0, f=1, t=384 + 100, l=100, m=150, amp=1.5)])
+    sky.fill(ring, spec, 0, 3 * 384)
+    inp = make_dm_inputs(cells, n_grid=NG, fmt=fmt, step_main=0.3534, step_heavy=0.1)
+    if kern.is_nearest:
+        ent = [(np.nonzero(c >= 0)[0], c[c >= 0], None) for c in cells]
+        csr = R.ref_owner_csr(cells, n_grid=NG, fold=fold, weighted=False)
+    else:
+        ent = R.kb_entries_from_uv(uv, kern, n_grid=NG)
+        csr = R.ref_owner_csr(ent, n_grid=NG, fold=fold)
+    inp = replace(inp, csr=csr)
+    eng = OwnerEngine(plan, {0: inp}, ring, EngineConfig(
+        n_grid=NG, backend=backend, fft_mode=fft_mode if backend == "gpu" else "pruned",
+        layer2_n_burnin=0, k1_impl="staged", k3b_impl="reg"))
+    return eng, sky, ent
+
+
+@_gpu
+@pytest.mark.parametrize("kern", [NEAREST, OwnerKernel("kb", 1.5, 1.5),
+                                  OwnerKernel("kb", 1.75, 1.75)])
+@pytest.mark.parametrize("fold", ["row", "col"])
+def test_gpu_reimage_equals_live_image_ring(kern, fold):
+    """The cutout path's re-imaging (low stream, private ring, same kernels)
+    is the live detection image bit for bit, for nearest and KB CSRs; with
+    the K1 weight kernels the live image is the float64 weighted gridding."""
+    eng, sky, ent = _kb_engine(kern, fold=fold)
+    eng.process_cycle(1)
+    st = eng.states[0]
+    x = eng._gpu.dm[0]
+    lo = st.image_hi - 96
+    got = []
+    for rows, img, vf in eng.reimage_iter(0, lo, lo + 64, batch_rows=32, normalise=False):
+        got.append((rows, img))
+    torch.cuda.synchronize()
+    for rows, img in got:
+        live = x.image[torch.as_tensor(np.mod(rows, st.R_img), device=x.image.device)]
+        live = live.float().cpu().numpy().reshape(img.shape)
+        assert np.array_equal(img, live)
+    # with reduce_pix (the cutout's form): same float16 images, reductions on them
+    for rows, img16, vf, red in eng.reimage_iter(0, lo, lo + 32, batch_rows=32, normalise=False,
+                                                 reduce_pix=(100, 150)):
+        assert np.array_equal(img16.astype(np.float32), got[0][1])
+        assert np.array_equal(red[2], img16[:, :, 100, 150].astype(np.float32))
+    if not kern.is_nearest and not _k1_twin_has_weights():
+        pytest.skip("K1 ent_weight kernels not on this branch: live == reimage checked only")
+    spec = st.spec
+    rows = np.arange(lo, lo + 32)
+    s_lo = int(rows[0] - spec.shifts.max())
+    vals = sky.decoded_block(0, s_lo, int(rows[-1] - spec.shifts.min()) + 1 - s_lo,
+                             spec.n_stream, int(st.inp.c_v.shape[1]))
+    G = R.ref_grid_dedispersed(vals, ent, spec.shifts, row0=s_lo, out_rows=rows, n_grid=256)
+    ref = R.ref_image(G, np.ones((256, 256)), 1.0) * st.mask_scaled.astype(np.float64)
+    ref = np.moveaxis(ref, 0, 1)                                       # [T, F, N, N]
+    tol = 2e-3 * np.abs(ref).max()
+    assert np.max(np.abs(got[0][1] - ref)) < tol
+
+
+@_gpu
+def test_gpu_reimage_handles_an_annulus_request_pixel():
+    """A request pixel outside the image (annulus candidate) must not index out
+    of range: no light curve, same images."""
+    eng, _sky, _ent = _kb_engine(NEAREST)
+    eng.process_cycle(1)
+    st = eng.states[0]
+    lo = st.image_hi - 64
+    a = next(eng.reimage_iter(0, lo, lo + 32, batch_rows=32, reduce_pix=(-40, 300)))
+    b = next(eng.reimage_iter(0, lo, lo + 32, batch_rows=32, reduce_pix=(-1, -1)))
+    assert a[3][2].shape == (0, st.spec.n_fdm) and np.array_equal(a[1], b[1])

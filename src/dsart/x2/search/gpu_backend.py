@@ -515,7 +515,8 @@ class GpuBackend:
                 for i in range(n):
                     img[i] = (img[i].float() / sig_t[i, :, None]).half()
             peak, pix = torch.max(img, dim=2)               # first max, as np.argmax
-            lc = (img[:, :, l_pix * N + m_pix] if l_pix >= 0 and m_pix >= 0 else None)
+            # an annulus request pixel (gridkern R6) may lie outside the image: no lc
+            lc = (img[:, :, l_pix * N + m_pix] if 0 <= l_pix < N and 0 <= m_pix < N else None)
             host = img.cpu()
             peak, pix = peak.float().cpu(), pix.to(torch.int32).cpu()
             lc = lc.float().cpu() if lc is not None else None

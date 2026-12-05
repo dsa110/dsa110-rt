@@ -234,8 +234,8 @@ class CutoutImages:
         tier_img = np.empty((thi - tlo, F, N, N), dtype=np.float16)
         peak = np.empty((thi - tlo, F), dtype=np.float32)
         ppix = np.empty((thi - tlo, F), dtype=np.int32)
-        lc = np.empty((thi - tlo if self.pix[0] >= 0 and self.pix[1] >= 0 else 0, F),
-                      dtype=np.float32)
+        in_img = 0 <= self.pix[0] < N and 0 <= self.pix[1] < N      # annulus: may be outside
+        lc = np.empty((thi - tlo if in_img else 0, F), dtype=np.float32)
         sig, vf = [], []
         for rows, img, v, red in self.eng.reimage_iter(
                 spec.d, tlo, thi, batch_rows=self.batch_rows, normalise=True,
