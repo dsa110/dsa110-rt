@@ -438,19 +438,56 @@ class OwnerService:
 
 
 def _ring_fanin(ring, d: int) -> dict:
-    """Ring v4 fan-in of DM ``d`` for its D11 key (empty for other rings)."""
+    """Ring v4 fan-in of DM ``d`` for its D11 key (empty for other rings).
+
+    ``fanin_rows_missing_total`` (rows copied without RV_PRESENT) splits by state into
+    ``ring_rows_{hole,missing,lapped,mismatch}_total``: ``hole`` = rows the RX writer
+    declared lost, ``missing`` = rows not yet written when this half copied them (taken
+    early by the fan-in rule). ``ring_writer_rows_{written,hole,late}_total`` are the
+    RX writer's DM-wide totals (``late``: a datagram arriving after its rows were already
+    final). For the windows counted ``fan_in`` / ``deadline``:
+    ``fanin_late_by_stream`` (per stream, how often it was not yet final) and
+    ``fanin_short_rows_sum`` (rows the furthest-behind stream was short of the window
+    end, summed; / partial+deadline windows = the mean)."""
     fan = getattr(ring, "fan_in", None)
     if fan is None:
         return {}
     f = fan(d)
     w = f["windows"]
-    return dict(fanin_last_status=f["last_status"], fanin_last_n_final=int(f["last_n_final"]),
-                fanin_last_wait_ms=float(f["last_waited_ms"]),
-                fanin_windows_complete_total=int(w.get("complete", 0)),
-                fanin_windows_partial_total=int(w.get("fan_in", 0)),
-                fanin_windows_deadline_total=int(w.get("deadline", 0)),
-                fanin_rows_missing_total=int(f["rows_missing"]),
-                fanin_rows_lapped_total=int(f["rows_lapped"]))
+    out = dict(fanin_last_status=f["last_status"], fanin_last_n_final=int(f["last_n_final"]),
+               fanin_last_wait_ms=float(f["last_waited_ms"]),
+               fanin_windows_complete_total=int(w.get("complete", 0)),
+               fanin_windows_partial_total=int(w.get("fan_in", 0)),
+               fanin_windows_deadline_total=int(w.get("deadline", 0)),
+               fanin_rows_missing_total=int(f["rows_missing"]),
+               fanin_rows_lapped_total=int(f["rows_lapped"]))
+    if "late_by_stream" in f:
+        late = [int(x) for x in f["late_by_stream"]]
+        top = max(range(len(late)), key=late.__getitem__) if late and max(late) > 0 else -1
+        # the list stays in etcd (the Influx pusher keeps scalars only): the most-late
+        # stream and its count are the scalar summary
+        out.update(fanin_late_by_stream=late,
+                   fanin_most_late_stream=top,
+                   fanin_most_late_count=late[top] if top >= 0 else 0,
+                   fanin_short_rows_sum=int(f.get("short_rows_sum", 0)),
+                   fanin_last_short_rows=int(f.get("last_short_rows", 0)))
+    rs = getattr(ring, "row_states", None)
+    if rs is not None:
+        try:
+            st = rs(d)
+        except Exception:                                    # noqa: BLE001 -- telemetry only
+            st = {}
+        r, wr = st.get("reader") or {}, st.get("writer") or {}
+        if r:
+            out.update(ring_rows_present_total=r["present"], ring_rows_hole_total=r["hole"],
+                       ring_rows_missing_total=r["missing"],
+                       ring_rows_lapped_total=r["lapped"],
+                       ring_rows_mismatch_total=r["pattern_mismatch"])
+        if wr:
+            out.update(ring_writer_rows_written_total=wr["rows_written"],
+                       ring_writer_rows_hole_total=wr["rows_hole"],
+                       ring_writer_rows_late_total=wr["rows_late"])
+    return out
 
 
 def _status_call(eng, name: str) -> dict:
@@ -487,7 +524,8 @@ def _kbring_mon(svc: OwnerService) -> dict:
                    dm_order=str(getattr(cfg, "dm_order", "tier")),
                    layer1_device=bool(getattr(cfg, "layer1_device", False)),
                    gil_switch_ms=round(1e3 * sys.getswitchinterval(), 3),
-                   ring_copy=str(getattr(getattr(eng.ring, "r", None), "copy_impl", "")))
+                   ring_copy=str(getattr(getattr(eng.ring, "r", None), "copy_impl", "")),
+                   ring_ranges=bool(getattr(eng.ring, "supports_ranges", False)))
     overlap.update(_status_call(eng, "overlap_status"))
     annulus = dict(mode=str(getattr(cfg, "annulus_mode", "off")))
     req = getattr(svc, "annulus_requested", None)
@@ -1060,10 +1098,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.gil_switch_ms is not None:
         sys.setswitchinterval(1e-3 * a.gil_switch_ms)
     _LOG.info("x2 half %d: GIL switch interval %.2f ms (%s); stream poll %.1f-%.1f ms; "
-              "ring copy %s", half, 1e3 * sys.getswitchinterval(),
+              "ring copy %s%s", half, 1e3 * sys.getswitchinterval(),
               "--gil-switch-ms" if a.gil_switch_ms is not None else "Python default",
               cfg.stream_poll_ms, cfg.stream_max_sleep_ms,
-              getattr(getattr(ring, "r", None), "copy_impl", "?"))
+              getattr(getattr(ring, "r", None), "copy_impl", "?"),
+              " (+ ragged increments)" if getattr(ring, "supports_ranges", False) else "")
     mon = MonThread(svc, opoint=a.opoint, put=_etcd_put(), interval_s=a.mon_interval_s)
     mon.start()
     tap, tap_link = (start_psr_tap(svc, a, node=node, geom=geom, clock=clock)

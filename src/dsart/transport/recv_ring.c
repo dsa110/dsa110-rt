@@ -747,11 +747,21 @@ rx_ring_assemble_validity_block(
              * than t_abs; comparing them directly trips overrun for
              * any t_abs > t_buf / (n_active_dms_per_corr - 1) which
              * collapses validity to 0 for the entire run. Scale the
-             * lap threshold accordingly. */
+             * lap threshold accordingly.
+             *
+             * Lap rule (2026-12-05): slot t_abs is overwritten by the
+             * write of sample t_abs + t_buf, i.e. once
+             * wseq > (t_abs + t_buf) * n_active -- the same rule as
+             * rx_ring_read_slot (``wseq > t_seq + t_buf``) scaled by
+             * n_active. The M7.4 amend also added ``+ t_det`` to the
+             * threshold (unexplained; it looks copied from the
+             * fan-in wait gate ``target_seq = (... + t_det) * n``),
+             * which let up to t_det samples of already-overwritten
+             * slots read back as valid data from a later lap. */
             const uint64_t n_active_safe =
                 n_active_dms_per_corr > 0 ? n_active_dms_per_corr : 1;
             const uint64_t wseq_lap_threshold =
-                (t_buf + (uint64_t)t_det) * n_active_safe;
+                (uint64_t)t_buf * n_active_safe;
             for (uint32_t t = 0; t < t_det; t++) {
                 const uint64_t t_abs = specnum_start + (uint64_t)t;
                 int bad = 0;
@@ -996,11 +1006,12 @@ rx_ring_assemble_dense_block(
         /* M7.4 amend (2026-05-26): wseq is in slot-write units; t_abs
          * is in sample units. See rx_ring_assemble_validity_block for
          * the full rationale. Scale the lap threshold by
-         * ``n_active_dms_per_corr``. */
+         * ``n_active_dms_per_corr`` (no ``+ t_det`` slack; see the
+         * lap-rule note there). */
         const uint64_t n_active_safe =
             n_active_dms_per_corr > 0 ? n_active_dms_per_corr : 1;
         const uint64_t wseq_lap_threshold =
-            (t_buf + (uint64_t)t_det) * n_active_safe;
+            (uint64_t)t_buf * n_active_safe;
         for (uint32_t t = 0; t < t_det; t++) {
             const uint64_t t_abs = specnum_start + (uint64_t)t;
 
@@ -1195,10 +1206,11 @@ rx_ring_assemble_compact_block(
         float  *offre_corr = out_offset_re_per_t + (size_t)corr * sidecar_t_stride;
         float  *offim_corr = out_offset_im_per_t + (size_t)corr * sidecar_t_stride;
 
+        /* Lap rule: see rx_ring_assemble_validity_block. */
         const uint64_t n_active_safe =
             n_active_dms_per_corr > 0 ? n_active_dms_per_corr : 1;
         const uint64_t wseq_lap_threshold =
-            (t_buf + (uint64_t)t_det) * n_active_safe;
+            (uint64_t)t_buf * n_active_safe;
 
         for (uint32_t t = 0; t < t_det; t++) {
             const uint64_t t_abs = specnum_start + (uint64_t)t;
@@ -2243,6 +2255,102 @@ rx4_pread_rows(int fd, uint64_t region_off, uint64_t tb, size_t item, uint32_t s
     return 0;
 }
 
+/* Steps 1-6 for per-stream row ranges (the core of rx4_pread_copy and
+ * rx4_pread_copy_ragged): stream s0 + j (j < m) copies window rows [lo_j, hi_j)
+ * (absolute rows t_first + i), lo_j = lo ? lo[j] : 0 and hi_j = hi ? hi[j] : n_rows;
+ * hi_j <= lo_j copies nothing for that stream. Row i of stream j lands at
+ * out_rows + j * out_stride + i * row_bytes, its steps at out_steps + j *
+ * steps_stride + 8 i bytes, its validity at out_v[j * v_stride + i]: the RV bits,
+ * or with v_present 1 / 0 = PRESENT or not (a numpy bool). c[b] += rows carrying
+ * RV bit b. The phases run over every stream in rx4_pread_copy's order (flows,
+ * all t1, all bytes, all t2, classify), so a uniform range is that function. */
+static int
+rx4_pread_ranges(int fd, uint32_t d, uint64_t t_buf, uint64_t tags_off,
+                 uint64_t data_off, uint64_t steps_off, uint32_t row_bytes,
+                 uint64_t t_first, uint32_t n_rows, uint32_t s0, uint32_t m,
+                 const int64_t *lo, const int64_t *hi, uint8_t *out_rows,
+                 uint64_t out_stride, float *out_steps, uint64_t steps_stride,
+                 uint8_t *out_v, uint64_t v_stride, int v_present, uint64_t *c)
+{
+    size_t nv = 0;
+    for (uint32_t j = 0; j < m; j++) {
+        const int64_t a = lo ? lo[j] : 0, b = hi ? hi[j] : (int64_t)n_rows;
+        if (b <= a) continue;
+        if (a < 0) return -1;
+        if (b > (int64_t)n_rows) return -2;
+        nv += (size_t)(b - a);
+    }
+    if (!nv) return 0;
+    const size_t rb = row_bytes;
+    const uint64_t flows_off = offsetof(rx4_header_t, flows)
+                               + (uint64_t)d * RX4_MAX_STREAM * sizeof(rx4_flow_t);
+    rx4_flow_t *fl = (rx4_flow_t *)malloc((size_t)m * sizeof(rx4_flow_t));
+    uint64_t *t1 = (uint64_t *)malloc(2 * nv * sizeof(uint64_t));
+    if (!fl || !t1) {
+        free(fl);
+        free(t1);
+        return -4;
+    }
+    uint64_t *t2 = t1 + nv;
+    int rc = rx4_pread_full(fd, fl, (size_t)m * sizeof(rx4_flow_t),
+                            flows_off + (uint64_t)s0 * sizeof(rx4_flow_t));
+    size_t k = 0;
+    for (uint32_t j = 0; !rc && j < m; j++) {
+        const int64_t a = lo ? lo[j] : 0, b = hi ? hi[j] : (int64_t)n_rows;
+        if (b <= a) continue;
+        rc = rx4_pread_rows(fd, tags_off, t_buf, 8, s0 + j, t_first + (uint64_t)a,
+                            (uint32_t)(b - a), (uint8_t *)(t1 + k));
+        k += (size_t)(b - a);
+    }
+    for (uint32_t j = 0; !rc && j < m; j++) {
+        const int64_t a = lo ? lo[j] : 0, b = hi ? hi[j] : (int64_t)n_rows;
+        if (b <= a) continue;
+        rc = rx4_pread_rows(fd, data_off, t_buf, rb, s0 + j, t_first + (uint64_t)a,
+                            (uint32_t)(b - a),
+                            out_rows + (size_t)j * out_stride + (size_t)a * rb);
+        if (!rc && out_steps)
+            rc = rx4_pread_rows(fd, steps_off, t_buf, 8, s0 + j, t_first + (uint64_t)a,
+                                (uint32_t)(b - a),
+                                (uint8_t *)out_steps + (size_t)j * steps_stride
+                                + (size_t)a * 8);
+    }
+    k = 0;
+    for (uint32_t j = 0; !rc && j < m; j++) {
+        const int64_t a = lo ? lo[j] : 0, b = hi ? hi[j] : (int64_t)n_rows;
+        if (b <= a) continue;
+        rc = rx4_pread_rows(fd, tags_off, t_buf, 8, s0 + j, t_first + (uint64_t)a,
+                            (uint32_t)(b - a), (uint8_t *)(t2 + k));
+        k += (size_t)(b - a);
+    }
+    if (rc) {
+        free(fl);
+        free(t1);
+        return rc;
+    }
+    k = 0;
+    for (uint32_t j = 0; j < m; j++) {
+        const int64_t a = lo ? lo[j] : 0, b = hi ? hi[j] : (int64_t)n_rows;
+        if (b <= a) continue;
+        const uint64_t me = fl[j].max_end;
+        uint8_t *row = out_rows + (size_t)j * out_stride;
+        float *st = out_steps ? (float *)((uint8_t *)out_steps + (size_t)j * steps_stride) : NULL;
+        uint8_t *vj = out_v + (size_t)j * v_stride;
+        for (int64_t i = a; i < b; i++, k++) {
+            uint8_t v = rx4_classify(t1[k], t_first + (uint64_t)i, me, t_buf);
+            if ((v & RX4_RV_PRESENT) && t2[k] != t1[k]) v = RX4_RV_LAPPED;
+            if (!(v & RX4_RV_PRESENT)) {
+                memset(row + (size_t)i * rb, 0, rb);
+                if (st) st[2 * i] = st[2 * i + 1] = 0.0f;
+            }
+            vj[i] = v_present ? (uint8_t)(v & RX4_RV_PRESENT) : v;
+            for (int bit = 0; bit < 8; bit++) c[bit] += (v >> bit) & 1u;
+        }
+    }
+    free(fl);
+    free(t1);
+    return 0;
+}
+
 int
 rx4_pread_copy(int fd, uint32_t d, uint32_t n_stream, uint64_t t_buf,
                uint64_t tags_off, uint64_t data_off, uint64_t steps_off,
@@ -2255,66 +2363,62 @@ rx4_pread_copy(int fd, uint32_t d, uint32_t n_stream, uint64_t t_buf,
         || s0 >= s1 || s1 > n_stream || n_rows == 0 || t_buf == 0 || !out_rows || !out_v)
         return -1;
     if (n_rows > t_buf) return -2;
-    const uint32_t m = s1 - s0;
-    const size_t rb = row_bytes;
-    const size_t nv = (size_t)m * n_rows;
-    const uint64_t flows_off = offsetof(rx4_header_t, flows)
-                               + (uint64_t)d * RX4_MAX_STREAM * sizeof(rx4_flow_t);
-    rx4_flow_t *fl = (rx4_flow_t *)malloc((size_t)n_stream * sizeof(rx4_flow_t));
-    uint64_t *t1 = (uint64_t *)malloc(2 * nv * sizeof(uint64_t));
-    if (!fl || !t1) {
-        free(fl);
-        free(t1);
-        return -4;
-    }
-    uint64_t *t2 = t1 + nv;
     uint64_t c[8] = {0};
-    int rc = rx4_pread_full(fd, fl, (size_t)m * sizeof(rx4_flow_t),
-                            flows_off + (uint64_t)s0 * sizeof(rx4_flow_t));
-    for (uint32_t j = 0; !rc && j < m; j++)
-        rc = rx4_pread_rows(fd, tags_off, t_buf, 8, s0 + j, t_first, n_rows,
-                            (uint8_t *)(t1 + (size_t)j * n_rows));
-    for (uint32_t j = 0; !rc && j < m; j++) {
-        rc = rx4_pread_rows(fd, data_off, t_buf, rb, s0 + j, t_first, n_rows,
-                            out_rows + (size_t)j * out_stride);
-        if (!rc && out_steps)
-            rc = rx4_pread_rows(fd, steps_off, t_buf, 8, s0 + j, t_first, n_rows,
-                                (uint8_t *)out_steps + (size_t)j * steps_stride);
-    }
-    for (uint32_t j = 0; !rc && j < m; j++)
-        rc = rx4_pread_rows(fd, tags_off, t_buf, 8, s0 + j, t_first, n_rows,
-                            (uint8_t *)(t2 + (size_t)j * n_rows));
-    if (rc) {
-        free(fl);
-        free(t1);
-        return rc;
-    }
-    for (uint32_t j = 0; j < m; j++) {
-        const uint64_t me = fl[j].max_end;
-        uint8_t *row = out_rows + (size_t)j * out_stride;
-        float *st = out_steps ? (float *)((uint8_t *)out_steps + (size_t)j * steps_stride) : NULL;
-        for (uint32_t i = 0; i < n_rows; i++) {
-            const size_t k = (size_t)j * n_rows + i;
-            uint8_t v = rx4_classify(t1[k], t_first + i, me, t_buf);
-            if ((v & RX4_RV_PRESENT) && t2[k] != t1[k]) v = RX4_RV_LAPPED;
-            if (!(v & RX4_RV_PRESENT)) {
-                memset(row + (size_t)i * rb, 0, rb);
-                if (st) st[2 * i] = st[2 * i + 1] = 0.0f;
-            }
-            out_v[k] = v;
-            for (int b = 0; b < 8; b++) c[b] += (v >> b) & 1u;
+    int rc = rx4_pread_ranges(fd, d, t_buf, tags_off, data_off, steps_off, row_bytes,
+                              t_first, n_rows, s0, s1 - s0, NULL, NULL, out_rows,
+                              out_stride, out_steps, steps_stride, out_v, n_rows, 0, c);
+    if (rc) return rc;
+    if (out_n_final) {
+        rx4_flow_t *fl = (rx4_flow_t *)malloc((size_t)n_stream * sizeof(rx4_flow_t));
+        if (!fl) return -4;
+        rc = rx4_pread_full(fd, fl, (size_t)n_stream * sizeof(rx4_flow_t),
+                            offsetof(rx4_header_t, flows)
+                            + (uint64_t)d * RX4_MAX_STREAM * sizeof(rx4_flow_t));
+        if (!rc) {
+            uint32_t nf = 0;
+            for (uint32_t s = 0; s < n_stream; s++)
+                nf += fl[s].complete_through >= t_first + n_rows;
+            *out_n_final = nf;
         }
+        free(fl);
+        if (rc) return rc;
     }
-    rc = rx4_pread_full(fd, fl, (size_t)n_stream * sizeof(rx4_flow_t), flows_off);
-    if (!rc && out_n_final) {
-        uint32_t nf = 0;
-        for (uint32_t s = 0; s < n_stream; s++)
-            nf += fl[s].complete_through >= t_first + n_rows;
-        *out_n_final = nf;
-    }
-    if (!rc && out_counts)
+    if (out_counts)
         for (int b = 0; b < 8; b++) out_counts[b] += c[b];
-    free(fl);
-    free(t1);
-    return rc;
+    return 0;
+}
+
+/* The streamed prefetch's increment in ONE call (gridkern RESULTS §6.6 "fewer,
+ * larger calls", 2026-12-05): stream s0 + j copies window rows [lo[j], hi[j]) of
+ * [t_first, t_first + n_rows) -- every stream its own range, hi[j] <= lo[j] skips
+ * it -- into out_rows + j * out_stride + lo[j] * row_bytes (the staging window's
+ * rows), steps likewise if out_steps, validity at out_v + j * v_stride + lo[j]
+ * (RV bits, or 1 / 0 = PRESENT with v_present: a numpy bool window). Per stream
+ * exactly what rx4_pread_copy does for that stream's range (shared core;
+ * tests/x2/test_rx4_pread_copy.py); no n_final (the caller has the release state).
+ * out_counts[b] += rows carrying RV bit b. Returns 0; -1 bad arguments; -2 a range
+ * past n_rows or n_rows > t_buf; -3 pread error or short read; -4 out of memory. */
+int
+rx4_pread_copy_ragged(int fd, uint32_t d, uint32_t n_stream, uint64_t t_buf,
+                      uint64_t tags_off, uint64_t data_off, uint64_t steps_off,
+                      uint32_t row_bytes, uint64_t t_first, uint32_t n_rows,
+                      uint32_t s0, uint32_t s1, const int64_t *lo, const int64_t *hi,
+                      uint8_t *out_rows, uint64_t out_stride, float *out_steps,
+                      uint64_t steps_stride, uint8_t *out_v, uint64_t v_stride,
+                      uint32_t v_present, uint64_t *out_counts)
+{
+    if (fd < 0 || d >= RX4_MAX_DM || n_stream < 1 || n_stream > RX4_MAX_STREAM
+        || s0 >= s1 || s1 > n_stream || n_rows == 0 || t_buf == 0 || !lo || !hi
+        || !out_rows || !out_v)
+        return -1;
+    if (n_rows > t_buf) return -2;
+    uint64_t c[8] = {0};
+    const int rc = rx4_pread_ranges(fd, d, t_buf, tags_off, data_off, steps_off,
+                                    row_bytes, t_first, n_rows, s0, s1 - s0, lo, hi,
+                                    out_rows, out_stride, out_steps, steps_stride,
+                                    out_v, v_stride, v_present != 0, c);
+    if (rc) return rc;
+    if (out_counts)
+        for (int b = 0; b < 8; b++) out_counts[b] += c[b];
+    return 0;
 }

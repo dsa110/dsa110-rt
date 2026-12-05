@@ -284,6 +284,18 @@ int rx4_pread_copy(int fd, uint32_t dm_local, uint32_t n_stream, uint64_t t_buf,
                    float *out_steps, uint64_t steps_stride, uint8_t *out_validity,
                    uint64_t *out_counts, uint32_t *out_n_final);
 
+/* The same copy for a ragged set of per-stream row ranges in one call: stream
+ * s0 + j copies window rows [lo[j], hi[j]) of [t_first, t_first + n_rows) into
+ * out_rows + j * out_stride + lo[j] * row_bytes (validity at out_validity +
+ * j * v_stride + lo[j]; v_present: 1 / 0 = PRESENT instead of the RV bits). */
+int rx4_pread_copy_ragged(int fd, uint32_t dm_local, uint32_t n_stream, uint64_t t_buf,
+                          uint64_t tags_off, uint64_t data_off, uint64_t steps_off,
+                          uint32_t row_bytes, uint64_t t_first, uint32_t n_rows,
+                          uint32_t s0, uint32_t s1, const int64_t *lo, const int64_t *hi,
+                          uint8_t *out_rows, uint64_t out_stride, float *out_steps,
+                          uint64_t steps_stride, uint8_t *out_validity, uint64_t v_stride,
+                          uint32_t v_present, uint64_t *out_counts);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

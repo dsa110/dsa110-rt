@@ -303,6 +303,64 @@ class TestCompactCpuParity:
             ring.close()
             RxRing.unlink_name(name)
 
+    def test_lapped_slots_invalid_in_dense_and_compact(self) -> None:
+        """A slot whose sample was overwritten by sample t + t_buf is
+        an overrun in BOTH cube assemblers (same rule as
+        rx_ring_read_slot, scaled by n_active_dms_per_corr): validity
+        0, row left zero, overrun counted once per (corr, t). Rows that
+        still hold their own sample stay valid."""
+        name = _unique_shm()
+        t_buf = 8
+        dims = _dims(n_corr=2, n_coarse_dm=2, t_buf=t_buf, n_filled=4)
+        ring = _open_ring(name, dims)
+        try:
+            n_corr, n_dm, n_filled = dims.n_corr, dims.n_coarse_dm, 4
+            n_written, t_det, n_grid, owned_dm = 13, 6, 8, 0
+            for t in range(n_written):
+                payload = np.full(n_filled * 2, t + 1, dtype=np.int8).tobytes()
+                for c in range(n_corr):
+                    for dm in range(n_dm):
+                        ring.write_slot(
+                            corr=c, dm=dm, t_seq=t, payload=payload,
+                            validity_flags=VF_DATA_PRESENT,
+                            scale=1.0, offset=0.0,
+                        )
+            # wseq = 13 * 2 per corr: samples 0..4 were overwritten by
+            # samples 8..12; sample 5 still owns its slot.
+            lapped = np.arange(t_det) + t_buf < n_written
+            lut = _make_lut(n_corr, n_filled, n_grid)
+            nfp = np.full((n_corr,), n_filled, dtype=np.int32)
+            before = ring.get_overrun_count(compute_half=0)
+            (dense_c, scale_c, *_rest, valid_c, n_oc, n_pc, n_dc) = (
+                ring.assemble_dense_block(
+                    specnum_start=0, t_det=t_det, n_grid=n_grid,
+                    owned_dm=owned_dm, n_filled_per_corr=nfp,
+                    linear_lut_strided=lut, compute_half=0,
+                    n_active_dms_per_corr=n_dm,
+                )
+            )
+            (cells, scale_k, _re_k, _im_k, valid_k, n_ok, n_pk, n_dk) = (
+                ring.assemble_compact_block(
+                    specnum_start=0, t_det=t_det, owned_dm=owned_dm,
+                    n_filled_per_corr=nfp, n_filled_max=n_filled,
+                    sidecar_t_stride=t_det, compute_half=0,
+                    n_active_dms_per_corr=n_dm,
+                )
+            )
+            after = ring.get_overrun_count(compute_half=0)
+            n_lapped = int(lapped.sum()) * n_corr
+            assert (n_oc, n_pc, n_dc) == (n_lapped, 0, 0)
+            assert (n_ok, n_pk, n_dk) == (n_lapped, 0, 0)
+            assert after - before == 2 * n_lapped
+            np.testing.assert_array_equal(np.asarray(valid_c, bool), ~lapped)
+            np.testing.assert_array_equal(valid_c, valid_k)
+            np.testing.assert_array_equal(scale_c, scale_k)
+            assert (cells[:, lapped] == 0).all()
+            assert (cells[:, ~lapped] == 6).all()  # sample 5's payload
+        finally:
+            ring.close()
+            RxRing.unlink_name(name)
+
     def test_silent_corr_zero(self) -> None:
         """n_filled_per_corr[c] = -1 → compact rows for that corr stay zero."""
         name = _unique_shm()

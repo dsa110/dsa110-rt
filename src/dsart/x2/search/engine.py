@@ -589,6 +589,9 @@ class OwnerEngine:
         ``complete_pos``; else ``write_pos``: a ring whose released rows are final) -- a
         lagging or dead stream holds back only its own rows."""
         n, start, d, S = job.n, job.start, job.d, job.shape[0]
+        tk = getattr(self.ring, "takeable", None)
+        if tk is not None:                     # RingV4Source: the same, from one heads read
+            return tk(d, start, n)
         if int(self.ring.write_pos(d)) - start >= n:
             return np.full(S, n, dtype=np.int64)
         ctf = getattr(self.ring, "complete_through", None)
@@ -607,9 +610,12 @@ class OwnerEngine:
         window, copied as the ring makes rows takeable (:meth:`_stream_avail`, per
         stream) in geometric increments (:meth:`_stream_step`; each call costs
         per-stream preads under the GIL). Once a stream of the chunk is a step ahead,
-        the streams at least a quarter step ahead are copied, one ``wait_window_into``
-        per contiguous run of them at the same row, rows ``[done, min avail of the
-        run)`` into the slot -- a dead or lagging stream is left behind on its own and
+        the streams at least a quarter step ahead are copied: with a ring that
+        :attr:`supports_ranges` in ONE ``copy_ranges`` call, every such stream its rows
+        ``[done, avail)``; otherwise one ``wait_window_into`` per contiguous run of them
+        at the same row, rows ``[done, min avail of the run)`` into the slot (same
+        bytes either way: each row is copied once, once takeable) -- a dead or lagging
+        stream is left behind on its own and
         copied once the release rule releases its rows (the grace / deadline rows come with that last increment, as a
         whole-window copy would take them). Chunk 0 polls the ring (non-blocking;
         sleeping until the next increment's rows are due at ``row_s`` per row, 1-4 ms)
@@ -626,8 +632,10 @@ class OwnerEngine:
         done = np.zeros(s1 - s0, dtype=np.int64)
         t_end = time.monotonic() + self.STREAM_GIVE_UP_S
         busy = 0.0
-        kw = {k: v for k, v in (("count_window", False), ("streams_final", True))
+        kw = {k: v for k, v in (("count_window", False), ("streams_final", True),
+                                ("takeable", True))
               if self._ring_kw(k)}
+        ranged = bool(getattr(self.ring, "supports_ranges", False))
         while True:
             if job.cancel.is_set():
                 job.incomplete = True
@@ -665,8 +673,21 @@ class OwnerEngine:
                 # must not split a chunk into runs); a stream further behind waits
                 due = new_rows & ((av == n) | (av - done >= np.maximum(1, stp // 4)))
                 a = time.perf_counter()
-                i = 0
-                m = s1 - s0
+                i = m = 0
+                if ranged:                     # the whole increment in one ring call
+                    hi_ = np.where(due, av, done)
+                    try:
+                        self.ring.copy_ranges(d, start, n, done, hi_, out=buf[s0:s1],
+                                              valid=job.valid[s0:s1], s0=s0)
+                    except Exception:          # noqa: BLE001 -- the cycle copies afresh
+                        _LOG.warning("streamed copy of dm %d window [%d, %d) streams [%d, "
+                                     "%d) failed (the cycle copies afresh)", d, start,
+                                     start + n, s0, s1, exc_info=True)
+                        self._stream_abort(job)
+                        return buf[s0:s1], job.valid[s0:s1]
+                    done = hi_
+                else:
+                    m = s1 - s0
                 while i < m:                   # runs of due streams at the same row
                     if not due[i]:
                         i += 1

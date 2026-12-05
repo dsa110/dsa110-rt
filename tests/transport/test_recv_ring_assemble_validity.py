@@ -283,7 +283,9 @@ class TestParity:
         ring = _open_ring(name, dims)
         try:
             # Advance write_seq past the lookback window by writing
-            # t_buf+5 slots (wseq = 13, t_buf = 8 → slot t=0 lapped).
+            # t_buf+5 slots: wseq = 13, t_buf = 8, so every slot with
+            # t + t_buf < 13 (t = 0..4) has been overwritten by sample
+            # t + 8 (same rule as rx_ring_read_slot).
             for t in range(13):
                 ring.write_slot(
                     corr=0, dm=0, t_seq=t, payload=None,

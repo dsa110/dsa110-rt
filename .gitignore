@@ -8,6 +8,8 @@ __pycache__/
 src/dsart.egg-info/
 build/
 src/dsart/transport/_recv_ring*.so
+src/dsart/transport/_recv_epoll*.so
+src/dsart/transport/_send_mmsg*.so
 # Vendored capture binary + object files built on each node by
 # `setup.py build_ext` / the capture Makefile. These are per-host build
 # artifacts (not source); leaving them untracked made `git status

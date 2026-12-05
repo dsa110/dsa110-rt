@@ -17,6 +17,15 @@ Operator workflow
    ``git pull --ff-only origin <branch>`` (or
    ``git reset --hard origin/<branch>`` when ``force=true``) and
    reports the new SHA.
+5. After the pull each host runs ``tools/ops/rebuild_c_ext.sh`` from
+   the freshly pulled tree: it rebuilds the transport C extensions
+   (``_recv_ring`` / ``_recv_epoll`` / ``_send_mmsg``) in place, and
+   only those whose C sources are now newer than the built ``.so``
+   (temp build + atomic rename; nothing is restarted, so running
+   processes keep the old build until their next start). Its one-line
+   summary lands in the per-host ``c_ext`` field; a failed rebuild
+   marks the host failed (``c_ext_rebuild_failed``) with the old
+   ``.so`` left in place.
 
 Safety
 ------
@@ -98,6 +107,15 @@ DEFAULT_MAX_WORKERS: int = 8
 #: 4 × host_timeout_s / max_workers × n_hosts in the worst case.
 DEFAULT_HOST_TIMEOUT_S: float = 30.0
 
+#: Node-side post-pull C-extension rebuild (relative to the checkout).
+#: Missing on branches that predate it -> reported, not an error.
+REBUILD_C_EXT_SCRIPT: str = "tools/ops/rebuild_c_ext.sh"
+
+#: Timeout for that step. A no-op (nothing stale) returns in well under
+#: a second; a real rebuild compiles three -O3 extensions at nice 10 on a
+#: loaded node, ~10-30 s.
+C_EXT_TIMEOUT_S: float = 180.0
+
 #: Canonical ssh args. ``-n`` so stdin is closed and ssh cannot block
 #: on interactive prompts; ``BatchMode=yes`` defeats passphrase
 #: prompts; ``StrictHostKeyChecking=no`` because the fleet uses a
@@ -175,6 +193,7 @@ def _empty_host_result(host: str, dry_run: bool, force: bool) -> dict[str, Any]:
         "post_sha": None,
         "dirty_files": [],
         "changed": False,
+        "c_ext": None,
         "error": None,
         "dry_run": bool(dry_run),
         "force": bool(force),
@@ -202,6 +221,9 @@ def _per_host_update(
       5. ssh: ``git pull --ff-only origin <branch>`` (or
          ``git reset --hard origin/<branch>`` when ``force``).
       6. ssh: ``git rev-parse HEAD`` for the new post-SHA.
+      7. ssh: ``tools/ops/rebuild_c_ext.sh`` (apply path only) —
+         rebuild stale transport C extensions in place; its summary
+         line goes to ``c_ext``.
 
     No exception escapes this function — everything turns into an
     ``error`` string on the returned dict so the fan-out can continue.
@@ -318,8 +340,52 @@ def _per_host_update(
     post_sha = post_sha_lines[0].strip()
     res["post_sha"] = post_sha
     res["changed"] = (post_sha != pre_sha)
+
+    # Step 7: rebuild the transport C extensions whose sources the pull
+    # made newer than the built .so (runs even when the SHA did not move,
+    # so a node left stale by an earlier update catches up).
+    ok, c_ext, err_s = _rebuild_c_ext(host, timeout_s=max(timeout_s, C_EXT_TIMEOUT_S))
+    res["c_ext"] = c_ext
+    if not ok:
+        res["error"] = err_s
+        return res
     res["ok"] = True
     return res
+
+
+def _rebuild_c_ext(host: str, *, timeout_s: float) -> tuple[bool, str, str | None]:
+    """Run :data:`REBUILD_C_EXT_SCRIPT` on ``host`` (post-pull).
+
+    Returns ``(ok, c_ext_summary, error)``. The script prints a final
+    ``rebuild_c_ext: ...`` line (``up-to-date ...`` / ``rebuilt ...`` /
+    ``FAILED ...``); exit 0 = nothing to do or rebuilt. A checkout whose
+    branch has no script reports ``absent`` and counts as ok.
+    """
+    script = REBUILD_C_EXT_SCRIPT
+    cmd = (
+        f"cd {REMOTE_CHECKOUT_PATH} && "
+        f"if [ -x {script} ]; then {script}; "
+        f"else echo 'rebuild_c_ext: absent ({script} not in this checkout)'; fi"
+    )
+    try:
+        rc, out, err = _ssh_run(host, cmd, timeout_s=timeout_s)
+    except subprocess.TimeoutExpired:
+        return False, "timeout", "c_ext_rebuild_timeout"
+    except Exception as exc:                                       # noqa: BLE001
+        return False, "ssh exception", f"ssh_exception: {exc!r}"
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+    summary = next(
+        (ln for ln in reversed(lines) if ln.startswith("rebuild_c_ext:")),
+        lines[-1] if lines else "",
+    )
+    summary = summary[len("rebuild_c_ext:"):].strip() if summary.startswith(
+        "rebuild_c_ext:") else summary
+    if rc != 0:
+        detail = summary or (err or "").strip()[-200:]
+        return False, summary or f"rc={rc}", (
+            f"c_ext_rebuild_failed: rc={rc} {detail[:200]!r}"
+        )
+    return True, summary, None
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +405,9 @@ def _summarise(per_host: list[dict[str, Any]], *, dry_run: bool,
         "n_failed": sum(1 for r in per_host if not r.get("ok")),
         "n_dirty": sum(1 for r in per_host if r.get("dirty_files")),
         "n_changed": sum(1 for r in per_host if r.get("changed")),
+        "n_c_rebuilt": sum(
+            1 for r in per_host if str(r.get("c_ext") or "").startswith("rebuilt")
+        ),
         "dry_run": bool(dry_run),
         "force": bool(force),
         "branch": branch,
@@ -376,7 +445,7 @@ def update_fleet(
           "hosts": [<per-host dict>, ...] sorted by host name,
           "summary": {
             "n_hosts": int, "n_ok": int, "n_failed": int,
-            "n_dirty": int, "n_changed": int,
+            "n_dirty": int, "n_changed": int, "n_c_rebuilt": int,
             "dry_run": bool, "force": bool, "branch": str|None,
           }
         }
@@ -485,6 +554,8 @@ __all__ = [
     "DEFAULT_MAX_WORKERS",
     "DEFAULT_HOST_TIMEOUT_S",
     "REMOTE_CHECKOUT_PATH",
+    "REBUILD_C_EXT_SCRIPT",
+    "C_EXT_TIMEOUT_S",
     "update_fleet",
     "_per_host_update",
     "_ssh_run",
