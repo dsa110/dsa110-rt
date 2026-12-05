@@ -1486,6 +1486,27 @@ class TestInjectRouteBrightnessGuard:
         assert r.status_code == 200
         assert seen["fluence_jy_ms"] == pytest.approx(3e-4)
 
+    def test_annulus_flag_widens_the_lm_bound(self, flask_client, monkeypatch):
+        """gridkern R6/R8: l = 0.04 rad is refused as a box shot and
+        accepted as an annulus shot (the pulse gets the wider bound)."""
+        client, app_mod, _fake = flask_client
+        seen: Dict[str, Any] = {}
+
+        def fake_pulse(store, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True, "inj_id": kwargs["inj_id"]}
+
+        monkeypatch.setattr(app_mod, "control_inject_pulse", fake_pulse)
+        data = {**self._BASE, "l_rad": "0.04", "dm_pc_cm3": "2500",
+                "fluence_jy_ms": "0.0003"}
+        r = client.post("/control/inject", data=data)
+        assert r.status_code == 400 and "within" in r.get_json()["error"]
+        assert seen == {}
+        r = client.post("/control/inject", data={**data, "annulus": "1"})
+        assert r.status_code == 200
+        assert seen["l_rad"] == pytest.approx(0.04)
+        assert seen["lm_max_rad"] == pytest.approx(0.052)
+
 
 class TestInjectCalibrateRouteLadderField:
     def _patch_prober(self, app_mod, monkeypatch) -> Dict[str, Any]:

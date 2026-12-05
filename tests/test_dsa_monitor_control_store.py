@@ -514,6 +514,27 @@ class TestSendInject:
         assert "chgroups=3" in audit_payload["note"]
         assert "apply_at_specnum=1000000" in audit_payload["note"]
 
+    def test_annulus_bound_is_opt_in_and_the_wire_payload_unchanged(self, fake_store_pair):
+        """gridkern R6/R8: an annulus shot (|l| or |m| beyond the box
+        half-FoV) passes only with the wider bound, and the corr-side
+        payload keys stay exactly InjectionConfig's."""
+        cs, fake = fake_store_pair
+        ann = dict(self._valid, l_rad=0.04, m_rad=-0.03)
+        with pytest.raises(ValueError, match="within"):
+            control_store.send_inject(cs, **ann)
+        assert fake.puts == []
+        out = control_store.send_inject(
+            cs, chgroups=(0,), **ann,
+            lm_max_rad=control_store.INJECT_LM_MAX_ANNULUS_RAD)
+        assert out["ok"] is True
+        payload = [p for p in fake.puts if p[0].startswith("/cmd/dsart/corr/")][0][1]
+        assert set(payload["val"]) == set(control_store._INJECT_REQUIRED_KEYS)
+        assert payload["val"]["l_rad"] == 0.04
+        with pytest.raises(ValueError, match="within"):
+            control_store.send_inject(
+                cs, **dict(ann, l_rad=0.06),
+                lm_max_rad=control_store.INJECT_LM_MAX_ANNULUS_RAD)
+
 
 class TestControlInjectPulse:
     """High-level helper that supports apply_at_specnum=None auto-arm."""

@@ -66,6 +66,7 @@ def test_c1_wire_round_trips_negative_and_large_pixels():
 
 
 def test_c1_filter_caps_annulus_candidates_and_leaves_the_box_alone():
+    pytest.importorskip("torch")                  # c1_cycle imports search_compute
     from dsart.x2.search.c1_cycle import C1CycleConfig, C1CyclePool
 
     pool = C1CyclePool(C1CycleConfig(noise_color_strength=None, dm_width_floor_frac=None,
@@ -102,3 +103,54 @@ def test_cutout_request_wire_carries_annulus_pixels():
 def _encode(req):
     from dsart.coinc import wire
     return wire.encode_cutout_request(req)
+
+
+# ---------------------------------------------------------------------------
+# h23 side (torch-free; R8)
+# ---------------------------------------------------------------------------
+
+
+def test_c2_build_request_keeps_an_annulus_peak_pixel():
+    """C2's cutout request for a cluster whose peak is an annulus candidate
+    carries the pixel and sky offset unchanged (validate() used to raise on
+    a negative pixel, so no request was sent at all)."""
+    from dsart.coinc.wire import CutoutRequest as WireReq
+
+    for lp, mp in ((-40, 300), (300, 5), (-1, 200), (128, -230)):
+        req = WireReq(event_name="261205annw", request_id=1, t_peak_ext=2000, t0_ext=1744,
+                      n_t=512, flags=1, l_pix=lp, m_pix=mp, l_rad=0.04, m_rad=-0.02)
+        req.validate()
+        assert req.has_pixel
+    assert not WireReq(event_name="261205annx", request_id=1, t_peak_ext=2000, t0_ext=1744,
+                       n_t=512, flags=1).has_pixel                  # MANUAL sentinel
+
+
+def test_sidereal_veto_matches_annulus_positions():
+    from dsart.coinc.veto import SiderealVetoRegistry
+
+    reg = SiderealVetoRegistry(tol_rad=60 * 4.848e-6, min_hits=3, min_span_s=60.0,
+                               now=lambda: 0.0)
+    for k in range(3):
+        reg.observe(0.045 + 1e-5 * k, -0.031, now=100.0 * k)
+    assert reg.is_vetoed(0.045, -0.031, now=300.0)
+    assert not reg.is_vetoed(-0.045, -0.031, now=300.0)              # mirror: not aliased
+    assert not reg.is_vetoed(0.045 - 0.0558, -0.031, now=300.0)      # box alias position
+
+
+def test_lm_to_radec_round_trips_at_the_annulus_edge():
+    """Dashboard SIN (de)projection is exact (no small-angle or FoV
+    assumption) out to the annulus edge (~2.9 deg)."""
+    import os
+    import sys
+    d = os.path.join(os.path.dirname(__file__), "..", "..", "tools", "dashboard", "dsa_monitor")
+    sys.path.insert(0, os.path.normpath(d))
+    try:
+        import sky_astrometry as SA
+    finally:
+        sys.path.pop(0)
+    for dec0 in (16.27, 71.63):
+        l = np.array([0.05, -0.035, 0.0, 0.03])
+        m = np.array([0.0, 0.035, -0.05, -0.04])
+        ra, dec = SA.lm_to_radec(l, m, ra0_deg=300.0, dec0_deg=dec0)
+        l2, m2 = SA.radec_to_lm(ra, dec, ra0_deg=300.0, dec0_deg=dec0)
+        assert np.allclose(l2, l, atol=1e-12) and np.allclose(m2, m, atol=1e-12)

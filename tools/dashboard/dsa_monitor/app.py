@@ -1673,6 +1673,10 @@ def control_inject_post():
                       imaged half-FoV the source FFT-aliases to the
                       conjugate sky position; recommended |l|,|m| <=
                       0.02 rad (primary-beam half-power ~0.025 rad).
+      annulus         truthy -> an ANNULUS shot (gridkern R6/R8): the
+                      per-axis bound widens to INJECT_LM_MAX_ANNULUS_RAD
+                      (0.052) for the 2x fan-beam annulus search; the
+                      box image still aliases the source.
       dm_pc_cm3       float
       fluence_jy_ms   float — required iff ``target_snr`` is unset
       target_snr      float (optional). When set, the dashboard
@@ -1857,7 +1861,12 @@ def control_inject_post():
     # writes so a malformed payload (l^2 + m^2 >= 1, unknown
     # profile, etc.) surfaces as a clean 400 — _control_json_or_error
     # would otherwise wrap the ValueError into an opaque 500.
-    from control_store import _validate_inject_payload          # local
+    from control_store import (                                 # local
+        INJECT_LM_MAX_ANNULUS_RAD, INJECT_LM_MAX_RAD, _validate_inject_payload)
+    annulus = (f.get("annulus") or "").strip().lower() in ("1", "true", "yes", "on")
+    lm_max = INJECT_LM_MAX_ANNULUS_RAD if annulus else INJECT_LM_MAX_RAD
+    if annulus:
+        kwargs["lm_max_rad"] = lm_max
     try:
         _validate_inject_payload({
             "inj_id": kwargs["inj_id"],
@@ -1868,7 +1877,7 @@ def control_inject_post():
             "width_samples": kwargs["width_samples"],
             "profile": kwargs["profile"],
             "apply_at_specnum": kwargs["apply_at_specnum"] or 0,
-        })
+        }, lm_max_rad=lm_max)
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
