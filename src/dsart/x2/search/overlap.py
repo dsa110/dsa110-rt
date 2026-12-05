@@ -123,7 +123,7 @@ class FetchJob:
 
     __slots__ = ("d", "k", "start", "n", "slot", "nbytes", "shape", "futs", "t_submit",
                  "t_done", "prefetched", "staging", "consumed", "dev", "cancel", "streaming",
-                 "valid", "incomplete", "cond", "avail", "cdone")
+                 "valid", "incomplete", "cond", "avail", "sdone")
 
     def __init__(self, d: int, k: int, start: int, n: int, *, slot: Optional[int],
                  staging: Optional[StagingSlots], nbytes: int, shape: tuple,
@@ -142,8 +142,8 @@ class FetchJob:
         self.valid: Optional[np.ndarray] = None   # streaming: [S, n] filled per increment
         self.incomplete = False      # streaming chunk gave up (bounded wait): copy afresh
         self.cond: Optional[threading.Condition] = None   # streaming: chunk 0 -> others
-        self.avail: List[int] = []   # streaming, per chunk: rows takeable now (chunk 0 polls)
-        self.cdone: List[int] = []   # streaming, per chunk: rows copied
+        self.avail: Optional[np.ndarray] = None   # streaming, per stream: rows takeable now
+        self.sdone: Optional[np.ndarray] = None   # streaming, per stream: rows copied
 
     def h2d_event(self):
         """The end event of an H2D already enqueued from this job's slot, else None."""

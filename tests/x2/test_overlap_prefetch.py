@@ -98,7 +98,7 @@ def _cfg(**kw):
     return EngineConfig(**base)
 
 
-ON = dict(prefetch_next=True, fetch_chunks=3, dm_order="ready", fetch_threads=4)
+ON = dict(prefetch_next=True, fetch_chunks=3, dm_order="ready", fetch_threads=6)
 
 
 def _key(res):
@@ -236,6 +236,27 @@ def test_streaming_prefetch_when_caught_up():
     assert not eng._pending
 
 
+def test_no_streaming_when_pool_cannot_hold_every_chunk():
+    """fetch_threads < n_dm x chunks: a queued chunk would stall its job, so the
+    prefetch does not stream (counted not_ready); identical results."""
+    ks = list(range(0, 3))
+    plan, inputs, ring = _setup(last_cycle=4)
+    off = _run(OwnerEngine(plan, inputs, ring, _cfg()), ks)
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**dict(ON, fetch_threads=2)))
+    on = []
+    for k in ks:
+        for s in plan.dms:
+            ring.limit[s.d] = (k + 1) * s.hop + s.max_neg
+        on.append(eng.process_cycle(k, keep_maps=True))
+        assert not eng._pending
+    for a, b in zip(off, on):
+        _same(a, b)
+    st = eng.overlap_status()
+    assert st["prefetch_streamed_total"] == 0
+    assert st["prefetch_not_ready_total"] == len(plan.dms) * len(ks)
+    eng.close()
+
+
 def test_streaming_prefetch_drained_on_close_and_seek():
     plan, inputs, ring = _setup(last_cycle=9)
     eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
@@ -264,15 +285,22 @@ def test_streaming_prefetch_drained_on_close_and_seek():
 
 
 class CtRing(FakeRing):
-    """FakeRing + per-stream ``complete_through`` (``stuck``: streams held at row 0, as a
-    dead / lagging sender's would be)."""
+    """FakeRing + per-stream ``complete_through``: ``stuck`` streams held at row 0 (a dead
+    sender's); with ``prog[d]`` set, stream s is final through ``prog[d] - jit[s]`` (rows
+    arriving, with per-stream frame jitter), else through everything written."""
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.stuck = set()
+        self.prog = {}
+        self.jit = np.zeros(self._S, np.int64)
 
     def complete_through(self, d):
-        ct = np.full(self._S, MemoryRing.write_pos(self, d), np.int64)
+        hi = MemoryRing.write_pos(self, d)
+        if d in self.prog:
+            ct = np.minimum(hi, int(self.prog[d]) - self.jit)
+        else:
+            ct = np.full(self._S, hi, np.int64)
         ct[list(self.stuck)] = 0
         return ct
 
@@ -280,40 +308,72 @@ class CtRing(FakeRing):
         return super().wait_window_into(d, t_first, n_rows, **kw)
 
 
-def test_streaming_per_chunk_complete_edge():
-    """A dead stream holds back only ITS chunk of a streamed prefetch: the other chunks
-    copy their rows before the window is released, the dead stream's chunk copies all
-    of its rows once the release rule releases them; bit-identical."""
+@pytest.mark.parametrize("chunks", [1, 3])
+def test_streaming_dead_stream_held_back_alone(chunks):
+    """A dead stream holds back only ITS rows of a streamed prefetch: every other stream
+    (also those of its chunk) is copied before the window is released, the dead stream's
+    rows once the release rule releases them; bit-identical."""
     ks = list(range(0, 4))
     plan, inputs, ring = _setup(last_cycle=5, ring_cls=CtRing)
     off = _run(OwnerEngine(plan, inputs, ring, _cfg()), ks)
     ring.stuck = {S - 1}
-    eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
-    parts = chunk_bounds(S, ON["fetch_chunks"])
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**dict(ON, fetch_chunks=chunks)))
     on = []
+    n0 = None
     for k in ks:
         for s in plan.dms:
             ring.limit[s.d] = (k + 1) * s.hop + s.max_neg
         on.append(eng.process_cycle(k, keep_maps=True))
+        n0 = len(ring.calls) if n0 is None else n0     # after cycle 0's own copies
         jobs = list(eng._pending.values())
         assert jobs and all(j.streaming for j in jobs)
         t = time.monotonic()
         while time.monotonic() - t < 5.0 and not all(
-                j.cdone[:-1] == [j.n] * (len(parts) - 1) for j in jobs):
+                (j.sdone[:-1] == j.n).all() for j in jobs):
             time.sleep(0.005)
-        for j in jobs:                        # live chunks done, the dead stream's untouched
-            assert j.cdone[:-1] == [j.n] * (len(parts) - 1) and j.cdone[-1] == 0
+        for j in jobs:                        # live streams done, the dead one untouched
+            assert (j.sdone[:-1] == j.n).all() and j.sdone[-1] == 0
             assert not j.done()
     for a, b in zip(off, on):
         _same(a, b)
     assert eng.overlap_status()["prefetch_hits_total"] == len(plan.dms) * (len(ks) - 1)
-    # the dead stream's chunk: each prefetched window in ONE call, at release
-    s0 = parts[-1][0]
+    # the dead stream: each prefetched window in ONE call, at release, on its own
+    per_win = {}
+    for d, t, n, a, b, _p in ring.calls[n0:]:
+        if a <= S - 1 < b:
+            assert (a, b) == (S - 1, S)
+            per_win[(d, t)] = per_win.get((d, t), 0) + 1
+    assert per_win and set(per_win.values()) == {1}
+    eng.close()
+
+
+def test_streaming_jitter_keeps_streams_together():
+    """Streams final a few rows apart (frame jitter) are still copied together: a few
+    calls per window per stream run, not one per stream; bit-identical."""
+    ks = list(range(0, 4))
+    plan, inputs, ring = _setup(last_cycle=5, ring_cls=CtRing)
+    off = _run(OwnerEngine(plan, inputs, ring, _cfg()), ks)
+    ring.jit = np.random.default_rng(3).integers(0, 6, S).astype(np.int64)
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**dict(ON, fetch_chunks=1)))
+    on = []
+    for k in ks:
+        for s in plan.dms:
+            ring.limit[s.d] = (k + 1) * s.hop + s.max_neg
+            ring.prog[s.d] = ring.limit[s.d]
+        on.append(eng.process_cycle(k, keep_maps=True))
+        for step in range(1, 17):            # cycle k + 1's rows arrive in 16 steps
+            for s in plan.dms:
+                ring.prog[s.d] = (k + 1) * s.hop + s.max_neg + (s.hop * step) // 16
+            time.sleep(0.003)
+        time.sleep(0.02)
+    for a, b in zip(off, on):
+        _same(a, b)
     n_calls = {}
-    for d, t, n, a, b, _p in ring.calls:
-        if a == s0:
-            n_calls[(d, t)] = n_calls.get((d, t), 0) + 1
-    assert set(n_calls.values()) == {1}
+    for d, t, n, a, b, _p in ring.calls:      # cycle 0's own copy + 4 streamed windows
+        n_calls[d] = n_calls.get(d, 0) + 1
+    per_window = (max(n_calls.values()) - 1) / len(ks)
+    assert per_window <= 10, n_calls          # ~5 geometric increments (+ jitter runs)
+    assert eng.overlap_status()["prefetch_hits_total"] == len(plan.dms) * (len(ks) - 1)
     eng.close()
 
 

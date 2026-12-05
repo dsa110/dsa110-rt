@@ -495,8 +495,8 @@ class OwnerEngine:
             job.streaming = True
             job.valid = np.zeros((S, n), dtype=bool)
             job.cond = threading.Condition()
-            job.avail = [0] * len(parts)
-            job.cdone = [0] * len(parts)
+            job.avail = np.zeros(S, dtype=np.int64)
+            job.sdone = np.zeros(S, dtype=np.int64)
             row_s = float(st.spec.t_native) * 32.768e-6
             for ci in range(len(parts)):
                 job.futs.append(pool.submit(self._stream_chunk, job, ci, parts, row_s))
@@ -511,69 +511,71 @@ class OwnerEngine:
     STREAM_MIN_FRAC = 1.0 / 16.0
     STREAM_GIVE_UP_S = 10.0
 
-    def _stream_avail(self, job: FetchJob, parts: list) -> List[int]:
-        """Rows of the job's window each chunk may take now: all of them once the window
-        is released (``write_pos``); before that, rows final on every stream OF THE
-        CHUNK (``complete_through`` per stream, copied with ``streams_final``; else the
-        ring's ``complete_pos``; else ``write_pos``: a ring whose released rows are final)
-        -- a lagging or dead stream holds back its own chunk only."""
-        n, start, d = job.n, job.start, job.d
+    def _stream_avail(self, job: FetchJob) -> np.ndarray:
+        """Per stream, rows of the job's window that may be taken now: all of them once
+        the window is released (``write_pos``); before that, the rows final on THAT
+        stream (``complete_through``, copied with ``streams_final``; else the ring's
+        ``complete_pos``; else ``write_pos``: a ring whose released rows are final) -- a
+        lagging or dead stream holds back only its own rows."""
+        n, start, d, S = job.n, job.start, job.d, job.shape[0]
         if int(self.ring.write_pos(d)) - start >= n:
-            return [n] * len(parts)
+            return np.full(S, n, dtype=np.int64)
         ctf = getattr(self.ring, "complete_through", None)
         if ctf is not None and self._ring_kw("streams_final"):
-            ct = np.asarray(ctf(d), dtype=np.int64)
-            return [max(0, min(int(ct[a:b].min()) - start, n)) for a, b in parts]
+            return np.clip(np.asarray(ctf(d), dtype=np.int64) - start, 0, n)
         cpf = getattr(self.ring, "complete_pos", None) or self.ring.write_pos
-        return [max(0, min(int(cpf(d)) - start, n))] * len(parts)
+        return np.full(S, max(0, min(int(cpf(d)) - start, n)), dtype=np.int64)
+
+    def _stream_step(self, done: np.ndarray, n: int) -> np.ndarray:
+        """Geometric increments: half of what is left, >= ``STREAM_MIN_FRAC`` of the
+        window -- ~5 calls per stream run with a 1/16 tail."""
+        return np.maximum(max(1, int(n * self.STREAM_MIN_FRAC)), (n - done) // 2)
 
     def _stream_chunk(self, job: FetchJob, ci: int, parts: list, row_s: float) -> tuple:
         """One pool task of a streaming prefetch: streams ``parts[ci]`` of the job's
-        window, copied in row increments as the ring releases them -- geometric: half
-        of what is left, but >= 1/16 of the window, so ~5 calls with a 1/16 tail (each
-        call costs per-stream preads under the GIL) -- each a ``wait_window_into`` of rows
-        already takeable (:meth:`_stream_avail`) into the slot's rows ``[done, avail)``.
-        Before the window is released only rows final on every stream of the chunk are
-        taken; the rows the fan-in grace / deadline rules release come with the last
-        increment, as a whole-window copy would take them. Chunk 0 polls the ring
-        (non-blocking; sleeping until the next increment's rows are due at ``row_s`` per
-        row, 1-4 ms) for every chunk until all are done, and publishes; the others wait
-        on the job's condition (no GIL traffic from idle copy threads). Stops when the
-        job is drained; gives up after ``STREAM_GIVE_UP_S`` (``job.incomplete``: the
-        cycle copies afresh) -- never raises a timeout into a cycle it may not belong
-        to."""
+        window, copied as the ring makes rows takeable (:meth:`_stream_avail`, per
+        stream) in geometric increments (:meth:`_stream_step`; each call costs
+        per-stream preads under the GIL). Once a stream of the chunk is a step ahead,
+        the streams at least a quarter step ahead are copied, one ``wait_window_into``
+        per contiguous run of them at the same row, rows ``[done, min avail of the
+        run)`` into the slot -- a dead or lagging stream is left behind on its own and
+        copied once the release rule releases its rows (the grace / deadline rows come with that last increment, as a
+        whole-window copy would take them). Chunk 0 polls the ring (non-blocking;
+        sleeping until the next increment's rows are due at ``row_s`` per row, 1-4 ms)
+        for every chunk until all are done, and publishes; the others wait on the
+        job's condition (no GIL traffic from idle copy threads). Stops when the job is
+        drained; a failure or the ``STREAM_GIVE_UP_S`` bound aborts the job
+        (``job.incomplete``: the cycle copies afresh) -- never raises a timeout into a
+        cycle it may not belong to."""
         s0, s1 = parts[ci]
         buf = job.staging.view(job.slot, job.nbytes).reshape(job.shape)
         n, start, d = job.n, job.start, job.d
-        min_rows = max(1, int(n * self.STREAM_MIN_FRAC))
         lead = ci == 0
         cond = job.cond
-        done = 0
+        done = np.zeros(s1 - s0, dtype=np.int64)
         t_end = time.monotonic() + self.STREAM_GIVE_UP_S
         busy = 0.0
-
-        def step_of(dn: int) -> int:                   # geometric: few calls, small tail
-            return max(min_rows, (n - dn) // 2)
-
+        kw = {k: v for k, v in (("count_window", False), ("streams_final", True))
+              if self._ring_kw(k)}
         while True:
             if job.cancel.is_set():
                 job.incomplete = True
                 return buf[s0:s1], job.valid[s0:s1]
             if lead:
                 try:
-                    av = self._stream_avail(job, parts)
+                    av_all = self._stream_avail(job)
                 except Exception:              # noqa: BLE001 -- the cycle copies afresh
                     _LOG.warning("streamed prefetch of dm %d: ring poll failed", d,
                                  exc_info=True)
                     self._stream_abort(job)
                     return buf[s0:s1], job.valid[s0:s1]
                 with cond:
-                    if any(a > b for a, b in zip(av, job.avail)):
-                        job.avail = [max(a, b) for a, b in zip(av, job.avail)]
+                    if (av_all > job.avail).any():
+                        job.avail = np.maximum(av_all, job.avail)
                         cond.notify_all()
-                    av = list(job.avail)
-                    cdone = list(job.cdone)
-                if all(c >= n for c in cdone):
+                    av_all = job.avail
+                    sdone = job.sdone.copy()
+                if (sdone >= n).all():
                     note = getattr(self.ring, "note_window", None)
                     if note is not None:       # the window's fan-in status, counted once
                         try:
@@ -581,41 +583,62 @@ class OwnerEngine:
                         except Exception:          # noqa: BLE001 -- telemetry only
                             pass
                     break
-            avail = job.avail[ci]
-            if done < n and avail > done and (avail == n or avail - done >= step_of(done)):
+            av = job.avail[s0:s1]              # the lead swaps in a new array: a snapshot
+            left = done < n
+            new_rows = left & (av > done)
+            stp = self._stream_step(done, n)
+            # a step ready on some stream, or every remaining row takeable (released)
+            due = new_rows & (av - done >= stp)
+            if due.any() or (left.any() and (av[left] == n).all()):
+                # with every stream within 3/4 of a step (frame jitter between streams
+                # must not split a chunk into runs); a stream further behind waits
+                due = new_rows & ((av == n) | (av - done >= np.maximum(1, stp // 4)))
                 a = time.perf_counter()
-                kw = {k: v for k, v in (("count_window", False), ("streams_final", True))
-                      if self._ring_kw(k)}
-                try:
-                    _o, v = self.ring.wait_window_into(
-                        d, start + done, avail - done, out=buf[s0:s1, done:avail],
-                        timeout_s=0.0, streams=(s0, s1), **kw)
-                except Exception:              # noqa: BLE001 -- the cycle copies afresh
-                    _LOG.warning("streamed copy of dm %d rows [%d, %d) failed (the cycle "
-                                 "copies afresh)", d, start + done, start + avail,
-                                 exc_info=True)
-                    self._stream_abort(job)
-                    return buf[s0:s1], job.valid[s0:s1]
-                job.valid[s0:s1, done:avail] = v
+                i = 0
+                m = s1 - s0
+                while i < m:                   # runs of due streams at the same row
+                    if not due[i]:
+                        i += 1
+                        continue
+                    j = i + 1
+                    while j < m and due[j] and done[j] == done[i]:
+                        j += 1
+                    lo, hi = int(done[i]), int(av[i:j].min())
+                    try:
+                        _o, v = self.ring.wait_window_into(
+                            d, start + lo, hi - lo, out=buf[s0 + i:s0 + j, lo:hi],
+                            timeout_s=0.0, streams=(s0 + i, s0 + j), **kw)
+                    except Exception:          # noqa: BLE001 -- the cycle copies afresh
+                        _LOG.warning("streamed copy of dm %d rows [%d, %d) streams [%d, %d) "
+                                     "failed (the cycle copies afresh)", d, start + lo,
+                                     start + hi, s0 + i, s0 + j, exc_info=True)
+                        self._stream_abort(job)
+                        return buf[s0:s1], job.valid[s0:s1]
+                    job.valid[s0 + i:s0 + j, lo:hi] = v
+                    done[i:j] = hi
+                    i = j
                 busy += time.perf_counter() - a
-                done = avail
                 with cond:
-                    job.cdone[ci] = done
-                    if done >= n:
+                    job.sdone[s0:s1] = done
+                    if (done >= n).all():
                         cond.notify_all()
-                if done >= n and not lead:
+                if (done >= n).all() and not lead:
                     break
                 continue
             if time.monotonic() >= t_end:
                 self._stream_abort(job)
                 return buf[s0:s1], job.valid[s0:s1]
             if lead:
-                need = min((min(n, c + step_of(c)) - a for a, c in zip(av, cdone) if c < n),
-                           default=1)
+                # rows until the next step is due on a stream still short of the end (a
+                # stream at the end waits for the others or the release: no busy polling)
+                w = (sdone < n) & (av_all < n)
+                need = (int((np.minimum(n, sdone + self._stream_step(sdone, n)) - av_all)[w].min())
+                        if w.any() else 1)
                 time.sleep(min(max(self.STREAM_POLL_S, need * row_s), self.STREAM_MAX_SLEEP_S))
             else:
                 with cond:
-                    if job.avail[ci] == avail and not job.cancel.is_set():
+                    if job.avail is not None and np.array_equal(job.avail[s0:s1], av) \
+                            and not job.cancel.is_set():
                         cond.wait(timeout=0.05)
         b = time.perf_counter()
         self.ovl.chunk_done((s1 - s0) * n * job.shape[2], busy)
@@ -805,7 +828,7 @@ class OwnerEngine:
                 if win is None:
                     continue
                 if int(wp(d)) < win[0] + win[1]:
-                    if self._ring_streams() and self._staging(st) is not None:
+                    if self._can_stream() and self._staging(st) is not None:
                         # caught up: copy the rows as they are released
                         self._pending[d] = self._submit_fetch(st, kn, win, prefetched=True,
                                                               streaming=True)
@@ -820,6 +843,21 @@ class OwnerEngine:
             self.ovl.add("submitted")
             n += 1
         return n
+
+    def _can_stream(self) -> bool:
+        """A streamed prefetch holds one pool thread per stream chunk until its rows
+        arrive (chunk 0 waits for the others): only with stream ranges and a pool
+        holding every DM's chunks at once (``fetch_threads >= n_dm * chunks``), else a
+        queued chunk would stall its job."""
+        c = self.__dict__.get("_can_stream_v")
+        if c is None:
+            chunks = int(self.cfg.fetch_chunks) if self._ring_streams() else 1
+            c = self._ring_streams() and int(self.cfg.fetch_threads) >= len(self.states) * chunks
+            if self._ring_streams() and not c:
+                _LOG.warning("streamed prefetch off: fetch_threads=%d < %d DMs x %d chunks",
+                             int(self.cfg.fetch_threads), len(self.states), chunks)
+            self._can_stream_v = c
+        return c
 
     def _upload_landed(self) -> int:
         """GPU, O2: enqueue the H2D of every prefetched window that has landed (cycle
@@ -881,6 +919,7 @@ class OwnerEngine:
                    prefetch_next=bool(cfg.prefetch_next), dm_order=str(cfg.dm_order),
                    layer1_device=bool(cfg.layer1_device),
                    ring_stream_ranges=self._ring_streams(),
+                   prefetch_streaming=bool(cfg.prefetch_next and self._can_stream()),
                    prefetch_pending=len(self._pending))
         out.update(self.ovl.status())
         return out
@@ -1115,12 +1154,15 @@ class OwnerEngine:
 
         Phase O (PLAN §2): the ring copies are :class:`FetchJob` s on the
         pool (``fetch_chunks`` stream ranges each); with ``prefetch_next``
-        cycle ``k + 1``'s already-released windows are submitted once phase
-        B's kernels are launched (and re-checked after the B sync and at the
-        end) and taken by the next cycle iff ``(k, start, n)`` match; with
+        cycle ``k + 1``'s windows are submitted once phase B's kernels are
+        launched (and re-checked after the B sync and at the end) -- a
+        released window as one copy, one not yet released STREAMED (each
+        chunk copies its rows as they become final, :meth:`_stream_chunk`)
+        -- landed ones are H2D'd ahead while this cycle decodes, and the next
+        cycle takes a job iff ``(k, start, n)`` match; with
         ``dm_order="ready"`` phase A launches whichever DM's copy landed
-        first. Phases B and C keep tier order (outputs are per DM, so no
-        order changes a result).
+        first (smallest first). Phases B and C keep tier order (outputs are
+        per DM, so no order changes a result).
 
         Extension points (ANN, PLAN §4), each guarded by
         ``st.inp.annulus is not None``: [hook A] after a DM's image + Layer-1
