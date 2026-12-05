@@ -346,6 +346,85 @@ On that basis:
 - **n13 without the annulus passes the gate in 74–83 % of 13-s windows** (p99 162–168, host p99
   49–58, lag ≤ 0.52 s). That is the best live result so far, on the lightest-loaded DMs.
 
+### 6.5 Round 3 (ca573bf, armed 12:52:44): GIL knobs on n01/n02/n09, flag-byte LUT fleet-wide
+
+Settings:
+- n01: KB 1.5², annulus off, GIL/poll knobs;
+- n02: KB 1.75² + annulus, GIL/poll knobs (unchanged);
+- n09: KB 1.5² + annulus, GIL/poll knobs;
+- n13: KB 1.75², annulus off, Python defaults (the control);
+- everywhere: the flag-byte LUT `_classify_tags` (a659c4a).
+
+Interim medians, 12:54–13:18 (120 mon samples, 49 phase samples):
+
+| node | wall p50 | p99 (64-cyc), h0 / h1 | host p99, h0 / h1 | c_host p50 / p99 | windows > 181 ms, h0 / h1 | C1 rows/min, h0 / h1 |
+|---|---|---|---|---|---|---|
+| n01 | 134 | **151 / 194** | 34 / 80 | 8.4 / 32.7 | **7 %** / 68 % | 29 / 18 |
+| n02 | 143 | 179 / 175 | 48 / 42 | 4.5 / 15.1 | 45 % / 43 % | 13 / 12 |
+| n09 | 139 | 160 / 197 | 36 / 72 | 6.4 / 21.1 | 26 % / 65 % | 11 / 10 |
+| n13 | 135 | 164 / 161 | 51 / 49 | 13.0 / 31.3 | 26 % / 22 % | 10 / 9 |
+
+The fleet's 64-cycle p99 had median 170, 90th percentile 230 and max 364. Lag was ≤ 1.7 s and
+there were 0 seeks.
+
+**Read this round with care: the RFI load fell.** C1 rows per minute against round 2:
+- n01 h0 52 → 29;
+- n02 ~22 → 12.5;
+- n09 ~15 → 10.5;
+- n13 13 → 9.4.
+
+n02 changed only by the fleet-wide LUT, and its p99 still fell 44 ms, so most of the round-2 →
+round-3 gain on the loaded halves is load drift. The control n13, already lightly loaded, did
+not move (p99 162 → 164). The GIL knobs cannot be separated from that drift. What the round
+does show:
+- **at today's afternoon load, with the knobs, every half's median 64-cycle p99 is within
+  ~15 ms of the 181 gate;**
+- p50 is 133–143 everywhere;
+- n01 h0, the heaviest half, owning coarse DM 0, now passes in 93 % of windows, on KB 1.5²
+  without the annulus.
+
+### 6.6 The structural fix: the ring copy in one C call (2972a69)
+
+The fetch threads' GIL time is pread-path bookkeeping (§6.3). py-spy on n13 h1 in round 3, with
+the LUT, still shows the three fetch threads holding the GIL 37 % of wall. `_classify_tags`
+fell from ~2.5 % to ~1.3 % per thread. The rest is spread over many small calls:
+- the per-stream `preadv` loop, each call dropping and retaking the GIL;
+- `_copy_streams`, `_count_rows`, `heads`, `_flows`, `wait_window_into`.
+
+`rx4_pread_copy` (recv_ring.c) does the whole pread copy of a stream range in one ctypes call,
+with no GIL held. The steps are flows → tags → classify → rows (+ steps) → tags recheck →
+zero-fill → per-bit counts → n_final.
+- It returns exactly what the numpy path returns (`tests/x2/test_rx4_pread_copy.py`):
+  - writer states;
+  - every flag byte × seq relation, including WRITING tags with and without a lapping
+    max_end;
+  - stream ranges into strided views, with canary bytes around them;
+  - row counters.
+- The existing mmap-vs-pread equality test now runs through it too.
+
+**Micro-bench** (h23; production dims 64 streams × 1840 B; 3 DMs streamed per 201 ms cycle in
+geometric increments). The main thread timed batches of 200 GIL release/reacquire calls:
+
+| fetchers | batch p50 | batch p99 | copy per window |
+|---|---|---|---|
+| none | 12.4 ms | 13.4 ms | — |
+| numpy pread path | 13.7 ms | 19.6 ms (+6.1) | 36.5 ms |
+| `rx4_pread_copy` | 12.9 ms | 14.4 ms (+1.0) | 18.9 ms |
+
+The 0.5 ms switch interval changes nothing in this bench, because the fetchers release the GIL
+at every pread anyway.
+
+**Deploy.** `fleet_update` does not rebuild C extensions. So the `.so` is built on each search
+node with `build_rr.sh`: the interpreter's flags plus setup.py's, then an atomic rename, so
+processes that already loaded the old `.so` keep its inode.
+- A node or `.so` without the symbol keeps the numpy path (`copy_impl` "pread-numpy"), so the
+  code is safe to roll out first.
+- `DSART_X2_RING_C_HALVES` (one value on both halves) selects which GPU halves use C.
+
+**Round 4** (2c0355f, after the B1133+16 fold) runs C on GPU half 0 and numpy on half 1, with
+round 3's hostargs. That gives a same-time, within-node A/B: the change in each node's h1 − h0
+gap against round 3. Results: PENDING.
+
 ## 7. Transits
 
 Both jobs land on n01 h0, which owns coarse DM 0. Both pulsars are below the 50 pc/cc fine
@@ -418,7 +497,8 @@ ms.
 | x2/kbring-ann (981848f) | `annulus.py` (beams, GEMM, detector, veto, shadow/emit), downstream C2/plotter hooks |
 | x2/kbring-ops (e0414ec) | flags, `kbring_switch_opoint.py`, `kbring_matrix.sh`, mon `owner_kernel`/`overlap`/`annulus` |
 | integration fixes | fixed-shape normalisation (study9, 09068b9), low-stream allocations in `reimage_iter`, `kb_meta` cache isolation, `eng.close()` in the service, annulus status median (1640fe0) |
-| live diagnosis (12-05) | `gcmon` (GC pause telemetry + optional `gc.freeze`, f3f650e; deadlock fixed 0c564a5); per-node A/B through `hostargs` (fe96144, e812872); `--gil-switch-ms`, `--stream-poll-ms`, `--stream-max-sleep-ms` (6a0b289); LUT `_classify_tags` for the pread path (a659c4a, on x2/kbring) |
+| live diagnosis (12-05) | `gcmon` (GC pause telemetry + optional `gc.freeze`, f3f650e; deadlock fixed 0c564a5); per-node A/B through `hostargs` (fe96144, e812872); `--gil-switch-ms`, `--stream-poll-ms`, `--stream-max-sleep-ms` (6a0b289); LUT `_classify_tags` for the pread path (a659c4a) |
+| pread copy in C (12-05) | `rx4_pread_copy` + numpy fallback + `copy_impl` / mon `overlap.ring_copy` (2972a69); `DSART_X2_RING_C_HALVES` per-half switch, round-4 A/B config (2c0355f); `.so` built per search node (fleet_update does not rebuild C) |
 
 Tests: the integrated `tests/x2` suite on n09 has two failures:
 
@@ -434,9 +514,16 @@ The targeted KB/annulus/reimage/psr files pass on n03.
    `hostargs`, push the op-point, switch, and restart.
 2. **Annulus: keep it in shadow, or off, until the host time is fixed.** It is the only change
    that puts p99 far over the gate live (§6.3).
-3. **The live host-time fix (§6.3–6.4)** decides whether either support meets the 181 ms p99
-   gate with the annulus. Measured knobs so far: GIL switch interval, poll cadence, LUT
-   classify. The structural fix is C (GIL-free) bookkeeping on the `pread` path.
+3. **The live host-time fix (§6.3–6.6)** decides whether either support meets the 181 ms p99
+   gate with the annulus. The parts:
+   - knobs: GIL switch interval, poll cadence;
+   - the LUT classify;
+   - the structural fix, `rx4_pread_copy` (§6.6), deployed by building `_recv_ring` on the
+     search nodes.
+
+   **`update_dsart` does not rebuild C.** A search node re-imaged or re-synced without that
+   build silently falls back to the numpy copy. Its start-up log says `ring copy
+   pread-numpy`, and mon has `overlap.ring_copy`.
 4. **Pull the h23 live checkout and restart `dsa_monitor`**:
    - so the web-UI Start offers the baselines/KB set. Until then a web-UI Start **silently
      reverts to the stored gridded set**, today's engine; use `/control/start` without
