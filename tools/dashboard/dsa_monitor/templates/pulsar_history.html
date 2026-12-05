@@ -16,6 +16,13 @@
 <div class="plot-card">
     <img class="psr-fig" src="/pulsars/history/{{ psr|urlencode }}/plot.png" alt="S/N and efficiency of {{ psr }} vs date">
 </div>
+<div class="card">
+    <div class="psr-head">
+        <h3 style="margin:0;">Ephemeris (psr.par)</h3>
+        {% if par_from %}<span class="psr-small">used by the latest fold, <a href="/pulsars/{{ par_from.job_id|urlencode }}">{{ par_from.utc }} UTC</a></span>{% endif %}
+    </div>
+    {% if par_text %}<pre class="psr-par">{{ par_text }}</pre>{% else %}<p class="psr-small">{{ par_note }}</p>{% endif %}
+</div>
 {% if rows %}
 <div class="card">
     {% include "pulsars_table.html" %}

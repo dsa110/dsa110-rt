@@ -47,8 +47,7 @@
 <div class="card">
     <div class="psr-head">
         <h3 style="margin:0;">Ephemeris (psr.par)</h3>
-        {% if par_text %}<a class="psr-small" href="/pulsars/par/{{ v.job_id|urlencode }}.par?download=1">download {{ v.psr }}.par</a>
-        <a class="psr-small" href="/pulsars/par/{{ v.job_id|urlencode }}.par">raw</a>{% endif %}
+        <span class="psr-small">used by this fold</span>
     </div>
     {% if par_text %}<pre class="psr-par">{{ par_text }}</pre>{% else %}<p class="psr-small">{{ par_note }}</p>{% endif %}
 </div>

@@ -14,8 +14,9 @@ Routes (Blueprint ``psrfold``, registered from app.py):
   /pulsars/img/<job_id>.png      the transit's plot.png (path from the DB,
                                  must resolve under the psrfold root)
   /pulsars/ppdot/<job_id>.png    the transit's P-Pdot optimisation figure
-  /pulsars/par/<job_id>.par      the ephemeris the fold used (psr.par; text,
-                                 ?download=1 saves it as <PSR>.par)
+
+The ephemeris a fold used (``psr.par`` in its product directory) is shown on
+the transit page and, from the latest fold, on the pulsar's history page.
   /pulsars/history/<psr>         one pulsar's transits over time
   /pulsars/history/<psr>/plot.png  S/N and efficiency vs date (two panels)
 
@@ -32,7 +33,6 @@ import json
 import logging
 import math
 import os
-import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -260,7 +260,6 @@ def view_row(row: dict) -> dict:
         "flags": _flags(row),
         "notes": str(row.get("notes") or ""),
         "has_plot": bool(row.get("plot_path") or row.get("result_path")),
-        "has_par": product_file(row, "psr.par") is not None,
     }
 
 
@@ -533,27 +532,24 @@ def pulsar_ppdot(job_id: str):
     return send_file(q, mimetype="image/png", max_age=60)
 
 
-@bp.route("/pulsars/par/<job_id>.par")
-def pulsar_par(job_id: str):
-    row = _row_or_404(job_id)
-    q = product_file(row, "psr.par")
-    if q is None:
-        abort(404)
-    name = re.sub(r"[^A-Za-z0-9+._-]", "_", str(row.get("psr") or job_id)) + ".par"
-    return send_file(q, mimetype="text/plain", max_age=60, download_name=name,
-                     as_attachment=request.args.get("download") == "1")
-
-
 @bp.route("/pulsars/history/<psr>")
 def pulsar_history(psr: str):
-    error, rows = "", []
+    error, raw = "", []
     try:
-        rows = [view_row(r) for r in fetch_transits(psr, 5000)]
+        raw = fetch_transits(psr, 5000)
     except DbUnavailable as exc:
         error = str(exc)
+    # the ephemeris of the latest fold that has one (rows are newest first)
+    par_text, par_note, par_from = None, "no psr.par yet (written when a transit is folded)", None
+    for r in raw:
+        t, _note = read_par(r)
+        if t:
+            par_text, par_from = t, view_row(r)
+            break
     resp = make_response(render_template(
-        "pulsar_history.html", active_tab="pulsars", psr=psr, rows=rows,
-        error=error))
+        "pulsar_history.html", active_tab="pulsars", psr=psr,
+        rows=[view_row(r) for r in raw], error=error, par_text=par_text,
+        par_note=par_note, par_from=par_from))
     resp.headers["Cache-Control"] = "no-cache"
     return resp
 

@@ -106,9 +106,9 @@ Tracks stay within |l|, |m| <= 0.48 * N * cell (inside the imaged field).
 `beam.fil` + `beam.json` (pulled from the node; beam.fil deleted after 14 d),
 `psr.par` (`psrcat -e`), `fold.ar` (PSRFITS), `fold.npz`, `plot.png`,
 `ppdot.png` (P-Pdot optimisation, folds from 2026-12-05), `result.json`. Database
-`/dataz/dsa110/operations/psrfold/psrfold.sqlite`. The dashboard serves `psr.par`
-at `/pulsars/par/<job_id>.par` (`?download=1`) and `ppdot.png` at
-`/pulsars/ppdot/<job_id>.png`.
+`/dataz/dsa110/operations/psrfold/psrfold.sqlite`. The dashboard shows `psr.par` on
+the transit page and (latest fold) on the pulsar's history page, and serves
+`ppdot.png` at `/pulsars/ppdot/<job_id>.png`.
 
 `fold.npz` (FOLD writes, WEB reads; all float32 unless noted):
 

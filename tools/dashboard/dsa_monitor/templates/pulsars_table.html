@@ -20,7 +20,7 @@
         <td class="num">{{ r.snr_expected }}</td>
         <td class="num">{{ r.efficiency }}</td>
         <td class="num">{{ r.tobs }}</td>
-        <td><a href="/pulsars/{{ r.job_id|urlencode }}">details</a>{% if r.has_par %} · <a href="/pulsars/par/{{ r.job_id|urlencode }}.par?download=1" title="ephemeris used by the fold">par</a>{% endif %}</td>
+        <td><a href="/pulsars/{{ r.job_id|urlencode }}">details</a></td>
     </tr>
     {% endfor %}
     </tbody>

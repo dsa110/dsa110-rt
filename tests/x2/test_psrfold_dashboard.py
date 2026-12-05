@@ -142,24 +142,25 @@ def test_par_file_and_ppdot_figure(client, env_tree):
     q = quote(folded["job_id"], safe="")
     html = client.get("/pulsars/" + q).get_data(as_text=True)
     assert f"/pulsars/ppdot/{q}.png" in html
+    # the ephemeris is displayed (not offered as a download)
     assert "Ephemeris (psr.par)" in html and "PSRJ B1933+16" in html
-    assert f"/pulsars/par/{q}.par?download=1" in html
+    assert "/pulsars/par/" not in html
+    assert client.get(f"/pulsars/par/{q}.par").status_code == 404
+    assert "/pulsars/par/" not in client.get("/pulsars").get_data(as_text=True)
     img = client.get(f"/pulsars/ppdot/{q}.png")
     assert img.status_code == 200 and img.data.startswith(PNG)
-    par = client.get(f"/pulsars/par/{q}.par")
-    assert par.status_code == 200 and par.mimetype == "text/plain"
-    assert par.get_data(as_text=True).startswith("PSRJ B1933+16")
-    assert "attachment" not in par.headers.get("Content-Disposition", "")
-    dl = client.get(f"/pulsars/par/{q}.par?download=1")
-    assert 'attachment; filename=B1933+16.par' in dl.headers.get("Content-Disposition", "")
-    # the table links each folded transit's par file
-    assert f"/pulsars/par/{q}.par?download=1" in client.get("/pulsars").get_data(as_text=True)
-    # a scheduled transit has neither
-    sched = quote(next(r for r in rows if r["state"] == "scheduled")["job_id"], safe="")
-    assert client.get(f"/pulsars/ppdot/{sched}.png").status_code == 404
-    assert client.get(f"/pulsars/par/{sched}.par").status_code == 404
-    assert "no psr.par" in client.get("/pulsars/" + sched).get_data(as_text=True)
-    assert client.get("/pulsars/par/nope_20261204T000000.par").status_code == 404
+    # the history page shows the latest fold's ephemeris and links that fold
+    newest = max((r for r in rows if r["psr"] == "B1933+16"), key=lambda r: r["mjd_transit"])
+    hist = client.get("/pulsars/history/B1933%2B16").get_data(as_text=True)
+    assert "Ephemeris (psr.par)" in hist and "PSRJ B1933+16" in hist
+    assert "used by the latest fold" in hist and quote(newest["job_id"], safe="") in hist
+    # a scheduled transit has neither; a pulsar never folded says so
+    sched = next(r for r in rows if r["state"] == "scheduled")
+    sq = quote(sched["job_id"], safe="")
+    assert client.get(f"/pulsars/ppdot/{sq}.png").status_code == 404
+    assert "no psr.par" in client.get("/pulsars/" + sq).get_data(as_text=True)
+    assert "no psr.par" in client.get(
+        "/pulsars/history/" + quote(sched["psr"], safe="")).get_data(as_text=True)
 
 
 def test_index_has_no_tagline(client, env_tree):
