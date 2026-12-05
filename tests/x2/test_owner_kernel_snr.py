@@ -73,7 +73,12 @@ def _study_rho(S, B, kernel):
 
 
 def _chain_rho(vm, inp, positions):
-    mult = _mask() * OwnerEngine._image_scale(SimpleNamespace(cfg=EngineConfig()), inp)
+    # the engine's pixel multiply without the edge mask's zeros (it drops the DC pixel
+    # (128, 128), the study's "centre"): its sign is the (-1)^(y+x) checkerboard
+    mask = _mask()
+    chk = np.where((np.add.outer(np.arange(256), np.arange(256)) & 1) == 1, -1.0, 1.0)
+    assert np.array_equal(mask[mask != 0], chk[mask != 0])
+    mult = chk * OwnerEngine._image_scale(SimpleNamespace(cfg=EngineConfig()), inp)
     mats = k1_matrices(inp.csr, vm.n_values)
     ntot = float(sum(int(st.n_contrib.sum()) for st in vm.streams))
     out = {}

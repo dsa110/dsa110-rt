@@ -46,7 +46,7 @@ import numpy as np
 
 __all__ = ["OwnerKernel", "NEAREST", "DEFAULT_BETA", "NORMS", "parse_owner_kernel",
            "kb_axis", "kb_footprints", "build_kb_csr", "owner_csr", "owner_id",
-           "effective_owner_id", "noise_table", "noise_variance_map", "noise_flat_map"]
+           "effective_owner_id", "csr_value_footprints", "noise_table", "noise_variance_map", "noise_flat_map"]
 
 #: Study defaults (README / study.py): beta per axis for the two supports measured.
 DEFAULT_BETA = {1.5: (2.35, 2.35), 1.75: (2.69, 3.06)}
@@ -310,15 +310,19 @@ def _wrap(d: np.ndarray, N: int) -> np.ndarray:
     return np.mod(d + N // 2, N) - N // 2
 
 
-def noise_table(csr, value_sigma: Sequence[np.ndarray]) -> Tuple[np.ndarray, int]:
-    """``(C, D)``: ``C [2D+1, 2D+1]`` float64 with ``C[D + dr, D + dc]`` =
-    ``sum_values sigma_v^2 sum_{e, e'} w_e w_e'`` over pairs of the value's
-    full-plane footprint cells with ``(row_e - row_e', col_e - col_e') = (dr, dc)``.
+def csr_value_footprints(csr) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """De-fold an owner CSR into per-value FULL-PLANE footprints -- the source of truth
+    for anything that needs a value's cells (noise map, psr tap phasors, re-imaging).
 
-    Built from the CSR alone: an entry's full-plane cell is its half cell (direct)
-    or the mirror of it (conj); the self-mirror line's direct + conj duplicates of
-    one full-plane cell are merged. ``value_sigma[s][v]`` = per-component std of
-    the decoded value (as :func:`csr.expected_image_sigma`)."""
+    Returns ``(stream, value, row, col, weight)`` (int64 x4, float64), one row per
+    (value, full-plane cell), sorted by (stream, value, row, col): a direct entry's
+    full-plane cell is its half cell ``(cell_u, cell_w)``, a conj entry's the mirror
+    ``((N - u) % N, (N - w) % N)``; on the self-mirror line a value's direct and conj
+    entries are the SAME full-plane cell and appear once. ``weight`` = the entry's
+    ``ent_weight`` (1 when None). Value ``z`` then images as
+    ``Re(z sum_cells weight e^{2 pi i (row y + col x) / N}) / N^2`` (``row``, ``col``
+    in today's DC-at-N/2 array layout; ``y, x`` the ifft2 output index, i.e. before
+    the fftshift = the engine's checkerboard)."""
     N = int(csr.n_grid)
     ne = np.diff(np.asarray(csr.cell_ptr, dtype=np.int64))
     cu = np.repeat(np.asarray(csr.cell_u, np.int64), ne)
@@ -331,22 +335,32 @@ def noise_table(csr, value_sigma: Sequence[np.ndarray]) -> Tuple[np.ndarray, int
     s = np.asarray(csr.ent_stream, np.int64)
     v = np.asarray(csr.ent_value, np.int64)
     V1 = int(v.max(initial=0)) + 1
-    vkey = s * V1 + v
-    # unique (value, full cell): merge the self-mirror duplicates
-    ckey = (vkey * N + fr) * N + fc
+    ckey = ((s * V1 + v) * N + fr) * N + fc
     order = np.argsort(ckey, kind="stable")
-    ckey, vkey, fr, fc, wt = ckey[order], vkey[order], fr[order], fc[order], wt[order]
+    ckey, s, v, fr, fc, wt = ckey[order], s[order], v[order], fr[order], fc[order], wt[order]
     first = np.concatenate([[True], np.diff(ckey) != 0])
     if not first.all():
         head = np.nonzero(first)[0][np.cumsum(first) - 1]       # each entry's group head
         if np.max(np.abs(wt - wt[head])) > 1e-6 * max(1.0, float(np.abs(wt).max())):
             raise AssertionError("direct/conj duplicates of one full-plane cell disagree in weight")
-    vkey, fr, fc, wt = vkey[first], fr[first], fc[first], wt[first]
+    return s[first], v[first], fr[first], fc[first], wt[first]
+
+
+def noise_table(csr, value_sigma: Sequence[np.ndarray]) -> Tuple[np.ndarray, int]:
+    """``(C, D)``: ``C [2D+1, 2D+1]`` float64 with ``C[D + dr, D + dc]`` =
+    ``sum_values sigma_v^2 sum_{e, e'} w_e w_e'`` over pairs of the value's
+    full-plane footprint cells with ``(row_e - row_e', col_e - col_e') = (dr, dc)``
+    (:func:`csr_value_footprints`, i.e. from the CSR alone). ``value_sigma[s][v]`` =
+    per-component std of the decoded value (as :func:`csr.expected_image_sigma`)."""
+    N = int(csr.n_grid)
+    s, v, fr, fc, wt = csr_value_footprints(csr)
+    V1 = int(v.max(initial=0)) + 1
+    vkey = s * V1 + v
     sig2 = np.zeros(vkey.size)
     for st_i in np.unique(s):
-        sel = (vkey // V1) == st_i
+        sel = s == st_i
         sv = np.asarray(value_sigma[int(st_i)], dtype=np.float64)
-        sig2[sel] = sv[vkey[sel] % V1] ** 2
+        sig2[sel] = sv[v[sel]] ** 2
     # group per value, pad to K cells
     starts = np.concatenate([[0], np.nonzero(np.diff(vkey))[0] + 1])
     cnt = np.diff(np.concatenate([starts, [vkey.size]]))

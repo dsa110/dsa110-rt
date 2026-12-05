@@ -184,6 +184,30 @@ def test_kb_csr_fold_straddles_synthetic(monkeypatch, fold, kernel):
             assert np.allclose(tot, 1.0, atol=1e-12)
 
 
+@pytest.mark.parametrize("fold", ["col", "row"])
+def test_csr_value_footprints_round_trip(fold):
+    """De-folding the CSR gives back every value's full-plane footprint exactly once with
+    its f32 weight (what the psr tap / re-imaging build multi-cell phasors from)."""
+    from dsart.x2.search.owner_kernel import csr_value_footprints, kb_footprints
+
+    vm, inp = prod_inputs(KB175, fold=fold)
+    s, v, r, c, w = csr_value_footprints(inp.csr)
+    got = np.stack([s, v, r, c])
+    want = []
+    for si, (fv, fr, fc, fw) in enumerate(kb_footprints(vm, KB175)):
+        want.append(np.stack([np.full(fv.size, si), fv, fr, fc, fw.astype(np.float32)]))
+    want = np.concatenate(want, axis=1)
+    o = np.lexsort((want[3], want[2], want[1], want[0]))    # by stream, value, row, col
+    want = want[:, o]
+    assert np.array_equal(got, want[:4].astype(np.int64))
+    assert np.array_equal(w, want[4])
+    _vm, inp0 = prod_inputs(NEAREST, fold=fold)
+    s0, v0, r0, c0, w0 = csr_value_footprints(inp0.csr)
+    assert np.all(w0 == 1.0) and s0.size == int(vm.n_values.sum())     # one cell per value
+    cells = np.concatenate([sv.cell_row.astype(np.int64) * 256 + sv.cell_col for sv in vm.streams])
+    assert np.array_equal(r0 * 256 + c0, cells)              # (stream, value) order
+
+
 def test_kb_needs_baselines_map():
     vm = prod_map("2x-gridded-ns4-cint4")
     with pytest.raises(ValueError, match="baselines"):

@@ -215,6 +215,8 @@ def test_gpu_engine_kb_pixel_map_equals_cpu(kernel):
         rings[backend] = (img[rows], res)
     a, b = rings["cpu"][0], rings["gpu"][0]
     sig = float(np.std(a))
-    assert 0.5 < sig < 2.0                                  # sigma units
+    # uniform random codes (~1.5 sigma_hat); x ~1.8 more for KB while K1 ignores
+    # ent_weight (pre-K1-work-item kernels sum every footprint entry unweighted)
+    assert 0.5 < sig < 5.0
     assert np.max(np.abs(a - b)) / sig <= 5e-3
     assert np.allclose(rings["cpu"][1].sigma_applied, rings["gpu"][1].sigma_applied, rtol=1e-3)
