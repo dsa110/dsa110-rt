@@ -161,11 +161,18 @@ def run_half(a, half: int, vname: str, kw: dict, seconds: float) -> dict:
     from dsart.x2.search.service import CycleScheduler, prime_engine
     from dsart.x2.search.valuemap import dm_inputs_from_value_map
 
-    op, vm = b8._value_map(a.opoint)
+    from dsart.x2.search.owner_kernel import parse_owner_kernel
+
+    op, vm = b8._value_map(a.opoint, dec_deg=a.dec_deg)
     plan = b8._plan_for(op, a.plan)
     oplan = owner_plan_from_tiered(plan, half=half)
     sm, sh = b8._steps(op)
-    inp = dm_inputs_from_value_map(vm, s_main=sm, s_heavy=sh, bits_main=op.bits_main)
+    okern = parse_owner_kernel(a.owner_kernel, a.owner_kernel_support, "auto")
+    if okern.is_nearest:
+        inp = dm_inputs_from_value_map(vm, s_main=sm, s_heavy=sh, bits_main=op.bits_main)
+    else:
+        inp = dm_inputs_from_value_map(vm, s_main=sm, s_heavy=sh, bits_main=op.bits_main,
+                                       owner_kernel=okern)
     inputs = {s.d: inp for s in oplan.dms}
     fmts = {s.d: inp.fmt for s in oplan.dms}
     cls = b8.ClockedRing
@@ -218,6 +225,7 @@ def run_half(a, half: int, vname: str, kw: dict, seconds: float) -> dict:
                       p99=round(float(np.percentile(v, 99)), 2),
                       mean=round(float(np.mean(v)), 2)) for kk, v in phase.items()}
     return dict(half=half, variant=vname, cfg=kw, opoint=a.opoint, input=a.input,
+                owner_kernel=okern.label(), dec_deg=a.dec_deg,
                 n_cycles=len(rec), n_measured=len(body),
                 wall_p50=round(float(np.percentile(wall, 50)), 2),
                 wall_p99=round(float(np.percentile(wall, 99)), 2),
@@ -249,6 +257,11 @@ def main(argv=None) -> int:
     p.add_argument("--backlog", action="store_true",
                    help="capacity mode: the ring is 1000 cycles ahead (the engine is always "
                         "behind: every cycle's rows are released, no seeks)")
+    p.add_argument("--owner-kernel", dest="owner_kernel", default="nearest",
+                   choices=("nearest", "kb"), help="gridkern Phase K owner kernel")
+    p.add_argument("--owner-kernel-support", dest="owner_kernel_support", default="1.5,1.5")
+    p.add_argument("--dec-deg", dest="dec_deg", type=float, default=71.63,
+                   help="value-map declination (b8 default 71.63; on-sky 16.27 since 11-27)")
     p.add_argument("--out", default="ovl_out")
     p.add_argument("--child", default=None, help=argparse.SUPPRESS)
     a = p.parse_args(argv)
@@ -272,7 +285,8 @@ def main(argv=None) -> int:
             cmd = [sys.executable, __file__, "--child", f"{h}|{vname}|{json.dumps(kw)}",
                    "--opoint", a.opoint, "--plan", a.plan, "--seconds", str(a.seconds),
                    "--input", a.input, "--t-buf", str(a.t_buf), "--loss", str(a.loss),
-                   "--dead", str(a.dead),
+                   "--dead", str(a.dead), "--owner-kernel", a.owner_kernel,
+                   "--owner-kernel-support", a.owner_kernel_support, "--dec-deg", str(a.dec_deg),
                    "--out", str(out)] + (["--backlog"] if a.backlog else [])
             procs.append((h, subprocess.Popen(cmd, env=env)))
         for h, pr in procs:

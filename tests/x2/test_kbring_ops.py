@@ -381,8 +381,10 @@ def test_mon_payload_gridkern_fields():
     assert comp["owner_kernel"] == "nearest"
     csr = next(iter(svc.eng.states.values())).inp.csr
     assert comp["owner_id"] == csr.pattern_id             # nearest: the CSR's own id
-    assert comp["overlap"] == dict(fetch_threads=3, fetch_chunks=2, prefetch_next=False,
-                                   dm_order="tier", layer1_device=False)
+    # the settings; OVL's eng.overlap_status() adds its telemetry keys (counters, phase p50/p99)
+    want = dict(fetch_threads=3, fetch_chunks=2, prefetch_next=False, dm_order="tier",
+                layer1_device=False)
+    assert {k: comp["overlap"].get(k) for k in want} == want
     assert comp["annulus"] == {"mode": "off"}
     # the service's attributes + the engine's status calls (OVL / ANN), failures contained
     svc.owner_kernel = OwnerKernel("kb", 1.5, 1.5)
