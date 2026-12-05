@@ -146,9 +146,10 @@ def test_ops_builder_hook():
     import inspect
     from dsart.x2.search.annulus import AnnulusInputs
     sig = inspect.signature(AnnulusInputs.from_value_map)
-    assert {"dm_inputs", "n1", "r_px"} <= set(sig.parameters) and "out_dir" not in sig.parameters
-    a = AnnulusInputs.from_value_map(_vm(), dm_inputs=_inp(), n1=2048, r_px=None)
-    assert a.pattern_id == _ann().pattern_id and a.H == 230
+    assert {"dm_inputs", "n1", "r_px", "out_dir"} <= set(sig.parameters)
+    a = AnnulusInputs.from_value_map(_vm(), dm_inputs=_inp(), n1=2048, out_dir="/tmp/annx")
+    assert a.pattern_id == _ann().pattern_id and a.H == 230 and a.out_dir == "/tmp/annx"
+    assert _ann().out_dir is None
 
 
 def _cand(l_, m_, snr, flags, t=1000, f=0):
@@ -420,7 +421,7 @@ def _raw_rows(vm, inp, y):
 
 
 def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, burst=None,
-            seed=3, noise=1.0):
+            seed=3, noise=1.0, ann_out_dir=None):
     """One tier-A DM (2 fine DMs), 64 streams, the production value map; noise + an
     optional burst ``(col, row, cycle_row, amp)`` in fine DM 0."""
     from dataclasses import replace
@@ -436,7 +437,7 @@ def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, bur
     spec = plan.dms[0]
     inp = _inp()
     if mode != "off":
-        inp = replace(inp, annulus=_ann(full_disc))
+        inp = replace(inp, annulus=replace(_ann(full_disc), out_dir=ann_out_dir))
     S = len(vm.streams)
     V = int(max(sv.n_values for sv in vm.streams))
     n_rows = (n_cycles + 2) * spec.hop + spec.max_pos + 64
@@ -457,6 +458,15 @@ def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, bur
                        annulus_dir=str(tmp_path) if tmp_path is not None else None,
                        k1_impl="staged", k3b_impl="reg" if backend == "gpu" else "v1")
     return OwnerEngine(plan, {spec.d: inp}, ring, cfg), spec
+
+
+def test_engine_jsonl_dir_from_inputs(tmp_path):
+    """OPS passes --annulus-dir to the builder (AnnulusInputs.out_dir), not EngineConfig."""
+    eng, _spec = _engine("shadow", None, n_cycles=1, ann_out_dir=str(tmp_path / "ann"))
+    assert eng.annulus.dir == str(tmp_path / "ann")
+    assert eng.annulus_status()["jsonl"] == str(tmp_path / "ann" / "annulus_half0.jsonl")
+    eng2, _spec = _engine("shadow", tmp_path / "cfg", n_cycles=1, ann_out_dir=str(tmp_path / "ann"))
+    assert eng2.annulus.dir == str(tmp_path / "cfg")              # EngineConfig wins
 
 
 @pytest.mark.slow

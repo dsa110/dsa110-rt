@@ -66,6 +66,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -135,6 +136,7 @@ class AnnulusInputs:
     jp0: int
     jn0: int
     pattern_id: str
+    out_dir: Optional[str] = None     # shadow/emit JSONL directory (OPS --annulus-dir)
 
     @property
     def NB(self) -> int:
@@ -176,11 +178,14 @@ class AnnulusInputs:
         return int(self.allowed().sum())
 
     @classmethod
-    def from_value_map(cls, vmap, *, dm_inputs, n1: int = 2048,
-                       r_px: Optional[float] = None) -> "AnnulusInputs":
+    def from_value_map(cls, vmap, *, dm_inputs, n1: int = 2048, r_px: Optional[float] = None,
+                       out_dir: Optional[str] = None) -> "AnnulusInputs":
         """The service's builder hook (OPS ``build_annulus_inputs`` looks this up first):
-        :func:`build_annulus_inputs` with the box's ``DmInputs`` as ``dm_inputs``."""
-        return build_annulus_inputs(vmap, dm_inputs, n1=n1, r_px=r_px)
+        :func:`build_annulus_inputs` with the box's ``DmInputs`` as ``dm_inputs``;
+        ``out_dir`` (``--annulus-dir``) is where the engine writes the candidate JSONL
+        unless ``EngineConfig.annulus_dir`` is set."""
+        a = build_annulus_inputs(vmap, dm_inputs, n1=n1, r_px=r_px)
+        return replace(a, out_dir=(str(out_dir) if out_dir else None))
 
     def summary(self) -> dict:
         return dict(n1=self.n1, r_px=self.r_px, H=self.H, box=(self.box_lo, self.box_hi),
@@ -1205,6 +1210,7 @@ class AnnulusEngine:
     MAX_LOG_PER_CYCLE = 32           # JSONL records per cycle (all DMs)
     MAX_NODE_LOG_PER_CYCLE = 3       # node-log lines per cycle (the brightest)
     MAX_DECODE_PER_DM = 64           # above-threshold entries decoded per DM-cycle
+    MAX_JSONL_BYTES = 256 << 20      # JSONL rotated to .1 beyond this (one generation kept)
 
     def __init__(self, eng) -> None:
         cfg = eng.cfg
@@ -1212,13 +1218,14 @@ class AnnulusEngine:
         self.mode = str(cfg.annulus_mode)
         if self.mode not in ("shadow", "emit"):
             raise ValueError(f"annulus_mode={self.mode!r} (off|shadow|emit)")
-        self.dir = getattr(cfg, "annulus_dir", None)
         self.dm: Dict[int, _AnnDm] = {}
         for d, st in eng.states.items():
             if st.inp.annulus is not None:
                 if st.inp.annulus.n_grid != cfg.n_grid:
                     raise ValueError(f"DM {d}: annulus n_grid {st.inp.annulus.n_grid} != {cfg.n_grid}")
                 self.dm[d] = _AnnDm(st, st.inp.annulus, eng)
+        self.dir = getattr(cfg, "annulus_dir", None) or next(
+            (x.ann.out_dir for x in self.dm.values() if x.ann.out_dir), None)
         self.cycle = None
         self.c_cycle = dict(cands=0, logged=0, max_snr=0.0, ms=0.0)
         self.totals = dict(cands=0, logged=0, errors=0, cycles=0)
@@ -1306,6 +1313,11 @@ class AnnulusEngine:
         if p:
             try:
                 Path(p).parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if os.path.getsize(p) > self.MAX_JSONL_BYTES:      # bounded: <= 2x per half
+                        os.replace(p, p + ".1")
+                except FileNotFoundError:
+                    pass
                 with open(p, "a") as fh:
                     fh.write("\n".join(lines) + "\n")
             except OSError:
