@@ -721,7 +721,7 @@ One line per item: `file:line` — assumption → required 2x change [class].
 |---|---|---|
 | `coarse_owned` | i16[D] | global d ascending |
 | `fine_offset` | i32[D+1] | the fines of `coarse_owned[k]` are `[fine_offset[k], fine_offset[k+1])` |
-| `row_valid` | u8[n_t, D] | 1 when every input of that row was present (replaces `live_span`) |
+| `row_valid` | u8[n_t, D] | 1 when every fine of the DM had >= 75 % of its stream inputs at that row (`cutout_service.row_input_frac`, `ROW_VALID_MIN_FRAC`; replaces `live_span`). Since 2026-12-05, marked by `status_json.row_valid_rule = "per_row_stream_frac"`; older cutouts set 0 for a WHOLE DM when any input was missing -- read through `products.effective_row_valid` |
 | `apex_t`, `apex_f` | i32[D] | apex of each coarse block: `np.unravel_index(np.nanargmax(peak_grid[:, fo[k]:fo[k+1]]))` over ALL rows, i.e. **exactly C3's definition** (`cube_veto.py:488`); `apex_f` is local to the block |
 | `apex_image` | f16[D, n_grid, n_grid] | full image at (apex_t[k], apex_f[k]) → R1 / R4 |
 

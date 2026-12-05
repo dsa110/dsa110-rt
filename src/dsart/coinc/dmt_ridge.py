@@ -271,10 +271,15 @@ def dm_time_from_cutouts(event_dir, *, kind: str = "pix") -> Optional[Dict[str, 
 
     ``kind="pix"``: the light curve at the requested pixel (``pix_lc``, a
     beam on the candidate); ``"max"``: the image maximum (``peak_grid``, what
-    the plot shows). A half whose window carried no input at all is left out.
+    the plot shows). A half whose window carried no input at all is left out;
+    rows without data (``products.effective_row_valid``: per row, or a whole
+    input-less coarse DM of an older cutout) are NaN, which every step here
+    skips -- so they can only remove evidence, never draw a line.
     Returns ``{"plane", "dms", "t_trig", "width", "dm_trig", "n_halves"}`` or
     None when there is no usable cutout.
     """
+    from ..x2.cutout.products import effective_row_valid
+
     key = {"pix": "pix_lc", "max": "peak_grid"}[kind]
     planes = []
     for f in sorted(glob.glob(str(Path(event_dir) / "cutouts" / "cutout_s*_g*.npz"))):
@@ -284,6 +289,17 @@ def dm_time_from_cutouts(event_dir, *, kind: str = "pix") -> Optional[Dict[str, 
                 ivf = np.asarray(zf["input_valid_frac"])
                 if arr.size == 0 or (ivf.size and float(ivf.max()) <= 0.0):
                     continue
+                if "row_valid" in zf.files and "fine_offset" in zf.files:
+                    rv = effective_row_valid({k: zf[k] for k in (
+                        "row_valid", "input_valid_frac", "fine_offset", "status_json")
+                        if k in zf.files})
+                    off = np.asarray(zf["fine_offset"]).astype(np.int64)
+                    blk = np.repeat(np.arange(off.size - 1), np.diff(off))   # fine -> coarse k
+                    if blk.size == arr.shape[1] and rv.shape[0] >= arr.shape[0]:
+                        ok = rv[:arr.shape[0]][:, blk]
+                        if not ok.any():
+                            continue
+                        arr = np.where(ok, arr, np.float32(np.nan))
                 planes.append((int(zf["t0_ext"]), arr, np.asarray(zf["fine_dm_pc_cc"], np.float64),
                                int(zf["t_peak_ext"]), int(zf["width_ext_req"]), float(zf["dm_req"])))
         except (OSError, KeyError, ValueError):

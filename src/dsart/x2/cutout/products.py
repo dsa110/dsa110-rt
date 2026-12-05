@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import glob
+import json
 import os
 import struct
 import zipfile
@@ -50,7 +51,20 @@ __all__ = [
     "mmap_npz_member",
     "load_cube_peak_grid",
     "cube_file_halves",
+    "ROW_VALID_RULE_KEY",
+    "ROW_VALID_RULE_PER_ROW",
+    "row_valid_is_per_row",
+    "effective_row_valid",
 ]
+
+#: ``status_json`` key the producer sets when ``row_valid`` is per ROW (the
+#: row's own inputs were insufficient, ``cutout_service.row_input_frac``).
+#: Cutouts written before 2026-12-05 lack it: their ``row_valid`` is 0 for a
+#: WHOLE coarse DM when any input of its window was missing (n01/n02's light
+#: datagram loss) and says nothing about which rows -- see
+#: :func:`effective_row_valid`.
+ROW_VALID_RULE_KEY = "row_valid_rule"
+ROW_VALID_RULE_PER_ROW = "per_row_stream_frac"
 
 KIND_CUTOUTS = "cutouts"
 KIND_CUBES = "cubes"
@@ -158,7 +172,7 @@ class PeakPlane:
     fine_global_idx: Optional[np.ndarray] = None
     fine_local_idx: Optional[np.ndarray] = None
     t_step: int = 1
-    row_valid: Optional[np.ndarray] = None
+    row_valid: Optional[np.ndarray] = None          # [T] bool: rows that carry data
     input_valid_frac: Optional[np.ndarray] = None   # [F] of this plane's fines
     t0_ext: Optional[int] = None
     t_ext_us: Optional[float] = None
@@ -191,13 +205,52 @@ class PeakPlane:
         return self._apex_image_fn is not None
 
 
+def _status_detail(arrays: Dict[str, np.ndarray]) -> Dict[str, object]:
+    try:
+        d = json.loads(str(np.asarray(arrays["status_json"]).reshape(()).item()) or "{}")
+        return d if isinstance(d, dict) else {}
+    except (KeyError, ValueError, TypeError):
+        return {}
+
+
+def row_valid_is_per_row(arrays: Dict[str, np.ndarray]) -> bool:
+    """The cutout's ``row_valid`` follows the per-row rule (see
+    :data:`ROW_VALID_RULE_KEY`)."""
+    return _status_detail(arrays).get(ROW_VALID_RULE_KEY) == ROW_VALID_RULE_PER_ROW
+
+
+def effective_row_valid(arrays: Dict[str, np.ndarray]) -> np.ndarray:
+    """``[T, D]`` bool: the rows of each coarse DM that carry data, whatever
+    rule the producer used -- what consumers mask on.
+
+    * per-row cutouts (:func:`row_valid_is_per_row`): ``row_valid`` as written;
+    * older cutouts: a coarse DM whose fines had no input at all
+      (``input_valid_frac`` max <= 0: its window rotated out of the ring) is
+      invalid on every row, every other DM valid on every row. Their per-DM
+      flag only said "some input of the window was missing"; missing inputs
+      are zero-filled, so those images are good (2026-11-09: the n01/n02
+      halves -- half the waterfall -- were blank on it)."""
+    rv = np.asarray(arrays["row_valid"]).astype(bool)
+    if row_valid_is_per_row(arrays):
+        return rv
+    out = np.ones_like(rv)
+    if "input_valid_frac" in arrays and "fine_offset" in arrays:
+        ivf = np.asarray(arrays["input_valid_frac"], dtype=np.float64)
+        off = np.asarray(arrays["fine_offset"]).astype(np.int64)
+        for k in range(rv.shape[1]):
+            blk = ivf[int(off[k]):int(off[k + 1])]
+            if blk.size and float(blk.max()) <= 0.0:
+                out[:, k] = False
+    return out
+
+
 def _planes_from_cutout(c: Cutout) -> List[PeakPlane]:
     a = c.arrays
     planes: List[PeakPlane] = []
     n_t = int(c.scalar("n_t"))
     t0 = int(c.scalar("t0_ext"))
     t_ext_us = float(c.scalar("t_ext_us"))
-    row_valid = np.asarray(a["row_valid"]).astype(bool)
+    row_valid = effective_row_valid(a)          # per-row; older cutouts translated
     ivf = np.asarray(a["input_valid_frac"], dtype=np.float32) if "input_valid_frac" in a else None
     pix = np.asarray(a["pix_lc"])
     for k in range(c.n_coarse):

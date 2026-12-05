@@ -725,6 +725,34 @@ def compute_metrics(event_dir: Path, event_name: str) -> CubeMetrics:
     )
 
 
+#: Ext rows either side of the requested peak that must all be valid for C3 to
+#: judge a cutout (64 x 0.524 ms = 33.6 ms, beyond R2's 31.5 ms reach).
+_TRIGGER_ROW_GUARD_EXT = 64
+
+
+def _cutout_peak_row(cut, plane) -> Optional[int]:
+    """The requested peak's row in ``plane`` (``t_peak_ext - t0_ext``), or None."""
+    if cut is None or plane.t0_ext is None:
+        return None
+    try:
+        return int(cut.scalar("t_peak_ext")) - int(plane.t0_ext)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _fill_invalid_rows(pg: np.ndarray, row_valid: Optional[np.ndarray]) -> np.ndarray:
+    """``pg`` with each invalid row replaced by its column's median over the
+    valid rows (a plane with no valid row is returned unchanged)."""
+    if row_valid is None:
+        return pg
+    ok = np.asarray(row_valid, dtype=bool)
+    if pg.ndim != 2 or ok.shape != (pg.shape[0],) or ok.all() or not ok.any():
+        return pg
+    out = np.array(pg, dtype=np.float32, copy=True)
+    out[~ok] = np.median(out[ok], axis=0)
+    return out
+
+
 def _compute_metrics_cutouts(
     event_dir: Path, trig: dict, *, l_t: int, m_t: int, snr_c1: float,
     dm_c1: float, width_c1: int,
@@ -761,9 +789,25 @@ def _compute_metrics_cutouts(
                        np.asarray(plane.fine_global_idx, dtype=np.int64))
         if mine.any() and float(ivf[mine].max()) <= 0.0:
             return CubeMetrics(ok=False, reason="trigger cutout holds no valid rows")
+    # Per-row validity (products.effective_row_valid): a row that lost a large
+    # part of its band images to ~zeros. Near the trigger that is no evidence
+    # either way -- fail open; elsewhere the row is replaced by its fine's
+    # median over the valid rows, so it moves neither an apex nor a median.
+    rv_t = plane.row_valid
+    if rv_t is not None:
+        rv_t = np.asarray(rv_t, dtype=bool)
+        if not rv_t.any():
+            return CubeMetrics(ok=False, reason="trigger cutout holds no valid rows")
+        t_pk = _cutout_peak_row(cut, plane)
+        if t_pk is not None:
+            guard = max(_TRIGGER_ROW_GUARD_EXT, 2 * max(0, int(width_c1)))
+            lo, hi = max(0, t_pk - guard), min(rv_t.size, t_pk + guard + 1)
+            if lo < hi and not rv_t[lo:hi].all():
+                return CubeMetrics(ok=False, reason="trigger cutout rows invalid at the trigger")
     grids: Dict[Tuple[int, ...], np.ndarray] = {}
     for p in prod.planes:
-        grids[p.key] = np.asarray(p.peak_grid, dtype=np.float32)[::max(1, int(p.t_step))]
+        pg = _fill_invalid_rows(np.asarray(p.peak_grid, dtype=np.float32), p.row_valid)
+        grids[p.key] = pg[::max(1, int(p.t_step))]
     step = max(1, int(plane.t_step))
     mismatch = [0]
 

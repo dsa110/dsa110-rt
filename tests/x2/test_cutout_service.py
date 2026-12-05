@@ -525,3 +525,169 @@ def test_batch_pause_runs_once_per_reimage_batch(monkeypatch):
     naps.clear()
     CutoutImages(eng, t0_ext=800, n_t=64, batch_rows=8).valid()
     assert naps == []                                          # default: no pause
+
+
+# ---------------------------------------------------------------------------
+# per-row validity (RESULTS §6.2 / §9 item 8, 2026-12-05): a few lost
+# datagrams blanked a whole coarse DM -- every n01 cutout was all-invalid
+# ---------------------------------------------------------------------------
+
+def _ref_row_frac(valid, row0, shifts, t_lo, t_hi):
+    """Brute force: fraction of streams whose row ``t - shifts[f, s]`` is valid."""
+    S = valid.shape[0]
+    out = np.zeros((t_hi - t_lo, shifts.shape[0]))
+    for i, t in enumerate(range(t_lo, t_hi)):
+        for f in range(shifts.shape[0]):
+            n = 0
+            for s in range(S):
+                r = t - int(shifts[f, s]) - row0
+                n += bool(0 <= r < valid.shape[1] and valid[s, r])
+            out[i, f] = n / S
+    return out
+
+
+@pytest.mark.parametrize("p_loss", [0.0, 0.004, 0.05, 0.7])   # 0.7: the dense branch
+def test_row_input_frac_matches_brute_force(p_loss):
+    from dsart.x2.search.cutout_service import row_input_frac
+
+    rng = np.random.default_rng(7)
+    F, S, n = 5, 16, 260
+    shifts = rng.integers(-6, 40, size=(F, S))
+    valid = rng.random((S, n)) >= p_loss
+    row0 = 1000
+    # windows inside the snapshot, and partly outside it (outside = missing)
+    for t_lo, t_hi in ((1050, 1150), (1010, 1060), (1200, 1290)):
+        got = row_input_frac(valid, row0, shifts, t_lo, t_hi)
+        assert got.dtype == np.float32 and got.shape == (t_hi - t_lo, F)
+        assert np.allclose(got, _ref_row_frac(valid, row0, shifts, t_lo, t_hi), atol=1e-6)
+
+
+def test_row_input_frac_unshifted_lost_rows_blank_only_those_rows():
+    from dsart.x2.search.cutout_service import row_input_frac
+
+    valid = np.ones((8, 100), bool)
+    valid[:, 40:43] = False                                    # rows lost on every stream
+    q = row_input_frac(valid, 0, np.zeros((3, 8), np.int64), 30, 60)
+    assert np.all(q[10:13] == 0.0)
+    assert np.all(np.delete(q, [10, 11, 12], axis=0) == 1.0)
+
+
+def _snaps(eng, req):
+    p = CutoutProducer(eng, search_node_id=1, gpu_half=0, out_root="/nonexistent",
+                       plan=_axis_plan(eng))
+    snaps, too_late, _n = p.raw_snapshot(req)
+    assert not too_late
+    return p, {d: (raw, np.array(v, bool), row0) for d, (raw, v, row0) in snaps.items()}
+
+
+def _ref_rv(eng, spec, snap, t0_ext, n_t, min_frac):
+    r = eng.plan.ext_factor(spec)
+    t_rows = (t0_ext + np.arange(n_t)) // r
+    q = _ref_row_frac(snap[1], snap[2], spec.shifts, int(t_rows[0]), int(t_rows[-1]) + 1)
+    m = q[t_rows - t_rows[0]].min(axis=1)
+    return (m >= min_frac) & (m > 0)
+
+
+def test_a_few_lost_datagrams_leave_every_row_valid():
+    """n01 (261205qtjg): one stream loses 4-row runs, ~0.05 % of the inputs.
+    The images are zero-filled and good: every row stays valid, the input
+    fraction records the loss, and the cutout is complete (it used to ship
+    row_valid = 0 for the whole DM and be `partial`)."""
+    from dsart.x2.cutout.products import ROW_VALID_RULE_KEY, ROW_VALID_RULE_PER_ROW, \
+        effective_row_valid
+    from dsart.x2.search.cutout_service import ROW_VALID_MIN_FRAC
+
+    eng = _engine()
+    req = _req()
+    p, snaps = _snaps(eng, req)
+    a_spec, b_spec = sorted(eng.plan.dms, key=lambda s: s.d)
+    v, row0 = snaps[a_spec.d][1], snaps[a_spec.d][2]
+    for r in (770, 801, 833, 850):                             # 4-row runs of stream 5
+        v[5, r - row0:r - row0 + 4] = False
+    src = CutoutImages(eng, t0_ext=req.t0_ext, n_t=req.n_t, raw=snaps)
+    rv, ivf = src.valid()
+    assert rv.shape == (req.n_t, 2) and rv.dtype == np.uint8 and rv.all()
+    fa = slice(0, a_spec.n_fdm)
+    assert np.all(ivf[fa] < 1.0) and np.all(ivf[fa] > 0.97)
+    assert np.all(ivf[a_spec.n_fdm:] == 1.0)
+    arrays, status = p.build_arrays(req, snaps)
+    assert status == "complete"
+    import json
+    det = json.loads(str(arrays["status_json"]))
+    assert det[ROW_VALID_RULE_KEY] == ROW_VALID_RULE_PER_ROW
+    assert det["rows_invalid"] == [0, 0] and det["row_valid_min_frac"] == ROW_VALID_MIN_FRAC
+    assert effective_row_valid(arrays).all()
+
+
+def test_lost_rows_on_every_stream_blank_only_their_dedispersed_rows():
+    """A block of stream rows lost on EVERY stream spoils, for each fine, the
+    rows that read it through that fine's shifts: those rows are invalid when
+    more than 1 - ROW_VALID_MIN_FRAC of their streams are gone, and only
+    those; tier-B ext rows 2k, 2k+1 share their validity."""
+    from dsart.x2.search.cutout_service import ROW_VALID_MIN_FRAC
+
+    eng = _engine()
+    req = _req()
+    p, snaps = _snaps(eng, req)
+    a_spec, b_spec = sorted(eng.plan.dms, key=lambda s: s.d)
+    for spec, (lo, hi) in ((a_spec, (770, 794)), (b_spec, (388, 412))):
+        v, row0 = snaps[spec.d][1], snaps[spec.d][2]
+        v[:, lo - row0:hi - row0] = False
+    src = CutoutImages(eng, t0_ext=req.t0_ext, n_t=req.n_t, raw=snaps)
+    rv, _ivf = src.valid()
+    for k, spec in enumerate((a_spec, b_spec)):
+        want = _ref_rv(eng, spec, snaps[spec.d], req.t0_ext, req.n_t, ROW_VALID_MIN_FRAC)
+        assert np.array_equal(rv[:, k].astype(bool), want), k
+        assert 0 < int((~want).sum()) < req.n_t, (k, int((~want).sum()))
+    assert np.array_equal(rv[0::2, 1], rv[1::2, 1])
+    _arrays, status = p.build_arrays(req, snaps)
+    assert status == "partial"
+
+
+def test_a_whole_missing_dm_is_invalid_and_the_others_untouched():
+    import json
+
+    from dsart.x2.cutout.products import effective_row_valid
+
+    eng = _engine()
+    req = _req()
+    p, snaps = _snaps(eng, req)
+    a_spec, b_spec = sorted(eng.plan.dms, key=lambda s: s.d)
+    snaps[b_spec.d][1][:] = False                              # DM 1: no input at all
+    rv, ivf = CutoutImages(eng, t0_ext=req.t0_ext, n_t=req.n_t, raw=snaps).valid()
+    assert rv[:, 0].all() and not rv[:, 1].any()
+    assert np.all(ivf[:a_spec.n_fdm] == 1.0) and np.all(ivf[a_spec.n_fdm:] == 0.0)
+    arrays, status = p.build_arrays(req, snaps)
+    assert status == "partial"
+    assert json.loads(str(arrays["status_json"]))["rows_invalid"] == [0, req.n_t]
+    assert np.array_equal(effective_row_valid(arrays), rv.astype(bool))
+
+
+def test_ring_reads_carry_the_same_row_validity_as_a_copy():
+    """A DM without a copy (TOO_LATE, or a direct build) reads the ring window
+    itself: same images, same row validity as the copied snapshot."""
+    eng = _engine()
+    req = _req()
+    _p, snaps = _snaps(eng, req)
+    a = CutoutImages(eng, t0_ext=req.t0_ext, n_t=req.n_t, raw=snaps)
+    b = CutoutImages(eng, t0_ext=req.t0_ext, n_t=req.n_t)
+    for x, y in zip(a.valid(), b.valid()):
+        assert np.array_equal(x, y)
+    _lap_ring(eng)                                             # the window rotated out
+    rv, ivf = CutoutImages(eng, t0_ext=req.t0_ext, n_t=req.n_t).valid()
+    assert not rv.any() and np.all(ivf == 0.0)
+
+
+def test_listener_status_reports_valid_dms_and_input_fraction(monkeypatch, tmp_path):
+    from dsart.x2.search.cutout_service import PARTIAL, STATUS_STRUCT, CutoutListener
+
+    eng = _engine()
+    p = CutoutProducer(eng, search_node_id=0, gpu_half=0, out_root=tmp_path, plan=_axis_plan(eng))
+    lis = CutoutListener(p, bind_host="127.0.0.1", base_port=0, c2_host="127.0.0.1",
+                         status_port=9, event_root=tmp_path)
+    sent = []
+    monkeypatch.setattr(lis, "_send", lambda b: sent.append(STATUS_STRUCT.unpack(b)))
+    req = _req()
+    lis._status(req, PARTIAL, 0, n_ok=1, valid_frac=0.75)
+    st = sent[-1]
+    assert st[2] == PARTIAL and st[8] == 2 and st[9] == 1 and st[10] == pytest.approx(0.75)
