@@ -18,6 +18,15 @@ RE-WIRE: :func:`default_imager` binds to ``search2x_ref.reimage_from_raw``;
 until WS-S lands that entry point the tool exits with a clear message, and
 tests inject their own imager. CPU only; never run against a live ring.
 
+Owner kernel (gridkern PLAN K6) and annulus re-centring (R6): by default the
+kernel is the one each slab recorded (``owner_kernel`` / ``owner_wu`` / ...
+in the slab extras; absent = nearest, a window archived before the change)
+and an annulus window is re-centred on the ``meta.json`` ``reimage.centre_pix``
+the half used; ``--owner-kernel`` / ``--centre`` override both. The imager
+needs the value map of the slab's ``pattern_id``: registered by the caller
+(``search2x_ref.register_value_map``) or built here from ``--opoint`` /
+``--antpos`` / ``--dec-deg``.
+
 Example::
 
     python tools/x2/reimage_raw_window.py \\
@@ -50,6 +59,44 @@ def default_imager() -> Imager:
     if fn is None:
         raise SystemExit("dsart.x2.ref.search2x_ref has no reimage_from_raw(); "
                          "re-wire tools/x2/reimage_raw_window.default_imager")
+    return fn
+
+
+def owner_kernel_from_extra(extra: Optional[Dict[str, Any]]):
+    """The owner kernel a slab recorded (raw_archive extras), as an
+    ``OwnerKernel``: nearest when absent (archived before gridkern); a KB
+    label carries its support / beta in ``owner_wu`` .. ``owner_beta_v``."""
+    from dsart.x2.search.owner_kernel import NEAREST, OwnerKernel
+
+    ex = dict(extra or {})
+    label = str(ex.get("owner_kernel", "nearest") or "nearest")
+    if label == "nearest":
+        return NEAREST
+    if "owner_wu" not in ex:
+        raise ValueError(f"slab owner_kernel {label!r} without its support; pass --owner-kernel")
+    args = ("kb", float(ex["owner_wu"]), float(ex["owner_wv"]),
+            float(ex["owner_beta_u"]), float(ex["owner_beta_v"]))
+    norm = str(ex.get("owner_norm", "int") or "int")
+    if norm == "int":                    # the default (fixed shape); stub-compatible
+        return OwnerKernel(*args)
+    return OwnerKernel(*args, norm=norm)
+
+
+def owner_imager(base: Imager, *, kernel: Any = "auto", centre_pix: Optional[tuple] = None,
+                 value_map: Any = None) -> Imager:
+    """``base`` (``search2x_ref.reimage_from_raw``) with the owner kernel
+    (``"auto"`` = each slab's recorded one), the annulus ``centre_pix`` and an
+    explicit value map bound."""
+    def fn(slab, f_local, t0_ext, n_t, *, ext_factor):
+        k = owner_kernel_from_extra(getattr(slab, "extra", None)) if kernel == "auto" else kernel
+        kw: Dict[str, Any] = {}
+        if k is not None and not k.is_nearest:
+            kw["owner_kernel"] = k
+        if centre_pix is not None:
+            kw["centre_pix"] = (int(centre_pix[0]), int(centre_pix[1]))
+        if value_map is not None:
+            kw["value_map"] = value_map
+        return base(slab, f_local, t0_ext, n_t, ext_factor=ext_factor, **kw)
     return fn
 
 
@@ -107,6 +154,15 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--out-kind", choices=("cutout", "cube"), default="cutout")
     ap.add_argument("--n-grid", type=int, default=256)
+    ap.add_argument("--owner-kernel", default="auto", help="auto (the slab's) | nearest | kb")
+    ap.add_argument("--owner-kernel-support", default=None, help="kb: WU,WV cells")
+    ap.add_argument("--owner-kernel-beta", default=None, help="kb: auto | BU,BV")
+    ap.add_argument("--centre", default="auto",
+                    help="auto (meta.json reimage.centre_pix) | none | L_PIX,M_PIX")
+    ap.add_argument("--opoint", default="", help="build + register the value map (with "
+                    "--antpos / --dec-deg) instead of relying on a registered one")
+    ap.add_argument("--antpos", default="")
+    ap.add_argument("--dec-deg", type=float, default=None)
     args = ap.parse_args(argv)
 
     from dsart.coinc.wire import CUTOUT_FLAG_CUTOUT, CutoutRequest, default_cutout_window
@@ -119,7 +175,28 @@ def main(argv: Optional[list] = None) -> int:
     sid, g = int(ident.get("search_node_id", 0)), int(ident.get("gpu_half", 0))
     half = int(ident.get("half_index", (1, 2, 9, 13).index(sid) * 2 + g))
     t0, n_t = default_cutout_window(args.t_peak_ext, args.n_t)
-    imager = default_imager()
+    rmeta = dict(meta.get("reimage") or {})
+    if args.owner_kernel == "auto":
+        kern: Any = "auto"
+    else:
+        from dsart.x2.search.owner_kernel import parse_owner_kernel
+        kern = parse_owner_kernel(args.owner_kernel, args.owner_kernel_support,
+                                  args.owner_kernel_beta)
+    if args.centre == "auto":
+        centre = rmeta.get("centre_pix")
+    elif args.centre == "none":
+        centre = None
+    else:
+        centre = [int(x) for x in args.centre.split(",")]
+    vm = None
+    if args.opoint:
+        from dsart.x2 import prod_inputs as pi
+        from dsart.x2.opoint import opoint_from_id
+        if not args.antpos or args.dec_deg is None:
+            raise SystemExit("--opoint needs --antpos and --dec-deg")
+        vm = pi.value_map_for(opoint_from_id(args.opoint), args.antpos, args.dec_deg)
+    imager = owner_imager(default_imager(), kernel=kern,
+                          centre_pix=None if centre is None else tuple(centre), value_map=vm)
     r = reimage(args.raw, plan, half=half, t0_ext=t0, n_t=n_t, imager=imager,
                 n_grid=args.n_grid)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -133,6 +210,11 @@ def main(argv: Optional[list] = None) -> int:
                      t_ext_us=np.float64(16 * 32.768), coarse=np.int32(d))
         print(f"wrote {len(ax['coarse_owned'])} cubes to {args.out}")
         return 0
+    geometry: Dict[str, Any] = dict(n_grid=args.n_grid)
+    if centre is not None:
+        # the image centre is the re-centring pixel: its sky offset (R6)
+        geometry.update(l0_rad=float(rmeta.get("l0_rad", 0.0)),
+                        m0_rad=float(rmeta.get("m0_rad", 0.0)))
     req = CutoutRequest(event_name=str(meta.get("request", {}).get("event_name", "offline")),
                         request_id=0, t_peak_ext=args.t_peak_ext, t0_ext=t0, n_t=n_t,
                         flags=CUTOUT_FLAG_CUTOUT, stamp_half_px=0, n_stamp_t=0)
@@ -146,7 +228,9 @@ def main(argv: Optional[list] = None) -> int:
         identity=dict(search_node_id=sid, gpu_half=g, half_index=half,
                       plan_id=int(getattr(plan, "plan_id", 0)), opoint="offline"),
         clock=dict(t_ext_us=16 * 32.768, native_per_ext=16),
-        geometry=dict(n_grid=args.n_grid), status_detail={"source": "offline"})
+        geometry=geometry,
+        status_detail={"source": "offline", "centre_pix": centre,
+                       "owner_kernel": kern if kern == "auto" else kern.label()})
     npz, _ = write_cutout(args.out, fields)
     print(f"wrote {npz}")
     return 0

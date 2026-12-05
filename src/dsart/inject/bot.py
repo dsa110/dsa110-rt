@@ -176,6 +176,15 @@ ALL_CHGROUPS: Tuple[int, ...] = tuple(range(16))
 #: /control/inject docstring), so the bot default stays inside it.
 DEFAULT_LM_MAX_RAD = 0.02
 
+#: gridkern R6/R8 annulus shots: (l, m) uniform over the disc of radius
+#: ``annulus_lm_max_rad`` with max(|l|, |m|) beyond the imaged half-FoV
+#: (``annulus_lm_min_rad``), fired with the dashboard's ``annulus`` flag
+#: (per-axis bound INJECT_LM_MAX_ANNULUS_RAD = 0.052). Off by default:
+#: only useful once the node emits annulus candidates to C1 (``emit``);
+#: in ``shadow`` mode such a shot can only read as a miss in C2.
+DEFAULT_ANNULUS_LM_MIN_RAD = 0.0279
+DEFAULT_ANNULUS_LM_MAX_RAD = 0.045
+
 
 def bucket_key(
     dm_pc_cm3: float,
@@ -304,6 +313,11 @@ class InjectBotConfig:
     width_samples: int = CALIBRATION_WIDTH_SAMPLES
     profile: str = "gaussian"
     lm_max_rad: float = DEFAULT_LM_MAX_RAD
+    #: Fraction of shots placed in the annulus (0 = never; see
+    #: DEFAULT_ANNULUS_LM_MIN_RAD).
+    annulus_frac: float = 0.0
+    annulus_lm_min_rad: float = DEFAULT_ANNULUS_LM_MIN_RAD
+    annulus_lm_max_rad: float = DEFAULT_ANNULUS_LM_MAX_RAD
 
     #: 3 days, raised from 1 day when multi-width injection landed.
     #: With len(dm_choices) x len(width_choices) = 24 buckets and ~24
@@ -440,6 +454,11 @@ class InjectBotConfig:
             k_family=str(k_family or ""),
             profile=str(d.get("profile", "gaussian")),
             lm_max_rad=float(d.get("lm_max_rad", DEFAULT_LM_MAX_RAD)),
+            annulus_frac=float(d.get("annulus_frac", 0.0) or 0.0),
+            annulus_lm_min_rad=float(d.get("annulus_lm_min_rad",
+                                           DEFAULT_ANNULUS_LM_MIN_RAD)),
+            annulus_lm_max_rad=float(d.get("annulus_lm_max_rad",
+                                           DEFAULT_ANNULUS_LM_MAX_RAD)),
             k_max_age_s=float(d.get("k_max_age_s", 86400.0)),
             k_dec_tol_deg=float(d.get("k_dec_tol_deg", 0.5)),
             k_recal_max_change_factor=float(
@@ -510,6 +529,20 @@ def _parse_snr_distribution(value: Any) -> str:
             f"inject_bot.target_snr_distribution={value!r}: "
             f"expected one of {SNR_DISTRIBUTIONS}")
     return v
+
+
+def sample_annulus_lm(rng: random.Random, lm_min: float, lm_max: float,
+                      max_tries: int = 10000) -> Tuple[float, float]:
+    """``(l, m)`` uniform over the disc ``l^2 + m^2 <= lm_max^2`` with
+    ``max(|l|, |m|) > lm_min`` (outside the imaged box; gridkern R6)."""
+    if not 0.0 <= lm_min < lm_max:
+        raise ValueError(f"annulus lm range ({lm_min}, {lm_max}) is empty")
+    for _ in range(int(max_tries)):
+        l = rng.uniform(-lm_max, lm_max)
+        m = rng.uniform(-lm_max, lm_max)
+        if l * l + m * m <= lm_max * lm_max and max(abs(l), abs(m)) > lm_min:
+            return l, m
+    raise ValueError(f"annulus lm range ({lm_min}, {lm_max}): no draw in {max_tries}")
 
 
 def sample_target_snr(rng: random.Random, lo: float, hi: float,
@@ -980,8 +1013,9 @@ class InjectBot:
         state["dm_width_rr_index"] = (idx + 1) % len(grid)
         self._save_state()
         # l, m uniform over the inner disc-ish box, both axes bounded
-        # well inside the dashboard's 0.0279 rad limit.
-        return {
+        # well inside the dashboard's 0.0279 rad limit -- or, for a
+        # fraction ``annulus_frac`` of shots, in the annulus (R6/R8).
+        out = {
             "dm_pc_cm3": dm,
             "target_snr": round(sample_target_snr(
                 r, cfg.target_snr_min, cfg.target_snr_max,
@@ -993,6 +1027,10 @@ class InjectBot:
                 search_samples(width, cfg.native_per_search_sample), 3),
             "profile": cfg.profile,
         }
+        if cfg.annulus_frac > 0.0 and r.random() < cfg.annulus_frac:
+            l, m = sample_annulus_lm(r, cfg.annulus_lm_min_rad, cfg.annulus_lm_max_rad)
+            out.update(l_rad=round(l, 6), m_rad=round(m, 6), annulus=True)
+        return out
 
     def _make_inj_id(self, dm: float) -> str:
         """Short, readable, unique at one shot/hour:
@@ -1151,6 +1189,8 @@ class InjectBot:
             "width_samples": params["width_samples"],
             "profile": params["profile"],
         }
+        if params.get("annulus"):
+            inject_fields["annulus"] = "1"           # dashboard's wider lm bound
         if len(live_chgroups) < len(ALL_CHGROUPS):
             # Scope the shot to the live chgroups: injecting into a dead
             # one is a guaranteed partial fan-out and reads as a miss.

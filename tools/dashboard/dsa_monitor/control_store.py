@@ -676,6 +676,16 @@ DEFAULT_INJECT_MARGIN_BLOCKS: int = 32
 #: stay within |l|,|m| <= 0.02 rad in practice.
 INJECT_LM_MAX_RAD: float = 0.0279
 
+#: gridkern R6/R8: per-axis bound for an injection the operator (or the
+#: inject bot) marks as an ANNULUS shot (``annulus`` form field). The 2x
+#: annulus search (fan beams outside the imaged box, out to the ~10 %
+#: primary-beam point, ~2.9 deg) finds such a source at its TRUE
+#: position; the box image still aliases it (the KB taper attenuates the
+#: alias), so use this only with the annulus in shadow / emit mode.
+#: 0.052 rad = 2.98 deg per axis; the corr-side injector itself only
+#: requires l^2 + m^2 < 1 (exact per-antenna geometric phases).
+INJECT_LM_MAX_ANNULUS_RAD: float = 0.052
+
 #: Local copy of ``corr_fast_integration.NPACKETS_PER_BLOCK``. Pinned
 #: here so the dashboard doesn't need to import torch via dsart.
 #: Drift would be caught by the
@@ -894,7 +904,8 @@ _INJECT_REQUIRED_KEYS: tuple[str, ...] = (
 )
 
 
-def _validate_inject_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def _validate_inject_payload(payload: dict[str, Any], *,
+                             lm_max_rad: float = INJECT_LM_MAX_RAD) -> dict[str, Any]:
     """Validate the shape and values of an injection payload.
 
     Mirrors :meth:`dsart.inject.online.InjectionConfig.__post_init__`
@@ -938,9 +949,9 @@ def _validate_inject_payload(payload: dict[str, Any]) -> dict[str, Any]:
             f"l_rad={l_rad}, m_rad={m_rad}: l² + m² = {n2:.6f} ≥ 1.0 "
             f"(n would be imaginary)"
         )
-    if abs(l_rad) > INJECT_LM_MAX_RAD or abs(m_rad) > INJECT_LM_MAX_RAD:
+    if abs(l_rad) > lm_max_rad or abs(m_rad) > lm_max_rad:
         raise ValueError(
-            f"l_rad/m_rad must be within +/-{INJECT_LM_MAX_RAD} rad "
+            f"l_rad/m_rad must be within +/-{lm_max_rad} rad "
             f"(imaged half-FoV); beyond that the source aliases to the "
             f"wrong sky position. Recommended |l|,|m| <= 0.02 rad "
             f"(primary-beam half-power ~0.025 rad)."
@@ -1015,6 +1026,7 @@ def send_inject(
     apply_at_specnum: int,
     chgroups: Iterable[int] = DEFAULT_INJECT_CHGROUPS,
     user: str | None = None,
+    lm_max_rad: float = INJECT_LM_MAX_RAD,
 ) -> dict[str, Any]:
     """Push an injection to every requested chgroup.
 
@@ -1049,7 +1061,7 @@ def send_inject(
         "profile": str(profile),
         "apply_at_specnum": int(apply_at_specnum),
     }
-    cfg = _validate_inject_payload(raw_cfg)
+    cfg = _validate_inject_payload(raw_cfg, lm_max_rad=lm_max_rad)
 
     payload = {"cmd": "inject", "val": cfg}
     cg_list = [int(c) for c in chgroups]
@@ -1098,6 +1110,7 @@ def control_inject_pulse(
     publish_active_registry: bool = True,
     inject_label_ttl_s: float = 180.0,
     target_snr: float | None = None,
+    lm_max_rad: float = INJECT_LM_MAX_RAD,
 ) -> dict[str, Any]:
     """High-level helper for the Control tab.
 
@@ -1165,6 +1178,7 @@ def control_inject_pulse(
         apply_at_specnum=derived_specnum,
         chgroups=chgroups,
         user=user,
+        lm_max_rad=lm_max_rad,
     )
     out["arm_info"] = info
     out["auto_arm"] = apply_at_specnum is None

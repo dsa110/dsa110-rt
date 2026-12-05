@@ -26,7 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .candidates import Candidate2x
+from .candidates import ANNULUS_FLAG, Candidate2x
 
 __all__ = ["C1CycleConfig", "C1CyclePool", "TIER_PERIOD_US"]
 
@@ -48,6 +48,11 @@ class C1CycleConfig:
     max_candidates_per_cycle: Optional[int] = 8
     snr_protected_slots: int = 2
     dm_index_mode: str = "global"
+    #: gridkern R6: at most this many fan-beam ANNULUS candidates (ANNULUS_FLAG) per
+    #: cycle enter the pooled width-cap / metering step (brightest first), so a
+    #: flood of 1-D fan-beam detections -- 1.7x the box's area, weaker sidelobe and
+    #: RFI rejection -- can never take the box's metering slots. None = no cap.
+    max_annulus_per_cycle: Optional[int] = 2
 
     @classmethod
     def today_1x(cls) -> "C1CycleConfig":
@@ -64,7 +69,8 @@ class C1CyclePool:
         self.gov = WideEscapeGovernor(cfg.escape_per_block, cfg.escape_burst,
                                       cfg.escape_refill_s)
         self.counters = dict(dropped_color=0, dropped_dmfloor=0, dropped_width=0,
-                             width_escaped=0, escape_throttled=0, dropped_meter=0, cycles=0)
+                             width_escaped=0, escape_throttled=0, dropped_meter=0, cycles=0,
+                             annulus_in=0, dropped_annulus_cap=0)
 
     def _tier_us(self, c: Candidate2x) -> float:
         return TIER_PERIOD_US.get(c.tier, self.cfg.ext_period_us)
@@ -110,6 +116,18 @@ class C1CyclePool:
                                        t_search_us=self._tier_us(c))]
             cnt["dropped_dmfloor"] += len(cands) - len(kept)
             cands = kept
+        # 2b. annulus cap (gridkern R6): brightest max_annulus_per_cycle fan-beam
+        # candidates go on; box candidates are untouched
+        ann = [c for c in cands if int(c.flags) & ANNULUS_FLAG]
+        if ann:
+            cnt["annulus_in"] += len(ann)
+            cap = cfg.max_annulus_per_cycle
+            if cap is not None and len(ann) > int(cap):
+                keep_ids = {id(c) for c in sorted(ann, key=lambda c: -float(c.snr))[:int(cap)]}
+                n0 = len(cands)
+                cands = [c for c in cands
+                         if not (int(c.flags) & ANNULUS_FLAG) or id(c) in keep_ids]
+                cnt["dropped_annulus_cap"] += n0 - len(cands)
         # 3-4. width cap + brightness escape + governor + metering, ONCE per
         # cycle over the half's per-DM cubes: WS-D's D9 ``pool_cycle`` with
         # today's chain on the legacy rows that will be shipped

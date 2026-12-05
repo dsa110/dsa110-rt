@@ -100,6 +100,16 @@ def _missing_note(job) -> str:
     return f" · missing {', '.join(sorted(miss))}" if miss else ""
 
 
+def _status_detail(cut) -> Dict[str, Any]:
+    """The cutout's ``status_json`` (re-imaging metadata: owner kernel,
+    annulus ``centre_pix`` / ``req_l_pix`` / ``req_m_pix``); {} if absent."""
+    try:
+        d = json.loads(str(cut.scalar("status_json")) or "{}")
+    except (KeyError, ValueError, TypeError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
 def assemble_dm_time(
     planes: Sequence[PeakPlane], t_peak_ext: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[Tuple[int, int, int]]]:
@@ -276,11 +286,25 @@ def render_cutout_plots(job, products: EventProducts) -> List[Path]:
         cb = fig.colorbar(im, cax=cax, label="amplitude")
         cb.ax.tick_params(labelsize=P._TICK_FONTSIZE)
         cb.set_label(cb.ax.get_ylabel(), fontsize=P._AXIS_LABEL_FONTSIZE)
-        if lp >= 0 and mp >= 0:
+        # gridkern R6: an annulus candidate's pixel may lie outside the image
+        # (< 0 or >= N; a reticle there would rescale the axes). Its cutout is
+        # normally RE-CENTRED on it: l/m_pix_req = N/2 and status_json carries
+        # the candidate's own pixel (req_l_pix / req_m_pix) and centre_pix.
+        det = _status_detail(cut)
+        recentred = det.get("centre_pix") is not None
+        in_img = 0 <= lp < img2.shape[0] and 0 <= mp < img2.shape[1]
+        if in_img:
             ax.axhline(lp, color=P._RETICLE, lw=0.8, ls="--", alpha=0.8)
             ax.axvline(mp, color=P._RETICLE, lw=0.8, ls="--", alpha=0.8)
             ax.add_patch(plt.Circle((mp, lp), radius=8.0, fill=False,
                                     edgecolor=P._RETICLE, lw=1.8))
+        if recentred:
+            where = (f"annulus candidate pixel (l,m)=({det.get('req_l_pix')},"
+                     f"{det.get('req_m_pix')}) re-centred to ({lp},{mp})")
+        elif in_img or (lp, mp) == (-1, -1):
+            where = f"detected pixel (l,m)=({lp},{mp})"
+        else:
+            where = f"detected pixel (l,m)=({lp},{mp}) outside the image"
         ax.set_xlabel("m (pix)", fontsize=P._AXIS_LABEL_FONTSIZE)
         ax.set_ylabel("l (pix)", fontsize=P._AXIS_LABEL_FONTSIZE)
         t_us = float(cut.scalar("t_ext_us"))
@@ -288,8 +312,7 @@ def render_cutout_plots(job, products: EventProducts) -> List[Path]:
         ax.set_title(
             f"image at (DM={dm_req:.1f}, mean of {wreq * t_us / 1000:.2f} ms) — {name}",
             fontsize=P._TITLE_FONTSIZE, pad=P._TITLE_PAD)
-        P._fit_title_line(fig, ax, f"detected pixel (l,m)=({lp},{mp}) · "
-                                   f"s{cut.sid}g{cut.gpu_half}" + note)
+        P._fit_title_line(fig, ax, f"{where} · s{cut.sid}g{cut.gpu_half}" + note)
         fig.text(P._CAPTION_X, P._CAPTION_Y,
                  "red circle = burst position reported by the detector",
                  ha="center", va="baseline", fontsize=P._LEGEND_FONTSIZE, color="#3b4252")

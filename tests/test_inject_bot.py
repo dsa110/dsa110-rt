@@ -1380,3 +1380,42 @@ def test_healthy_fleet_omits_chgroups_on_the_recal_probe(tmp_path):
     usable, _ = s.ensure_k_fresh(2000.0, live_chgroups=tuple(range(16)))
     assert usable
     assert "chgroups" not in dash.calibrate_calls[0]
+
+
+# ---------------------------------------------------------------------------
+# gridkern R6/R8: annulus shots
+# ---------------------------------------------------------------------------
+
+
+def test_annulus_shots_land_outside_the_box_inside_the_disc(tmp_path):
+    from dsart.inject.bot import sample_annulus_lm
+
+    r = random.Random(3)
+    for _ in range(500):
+        l, m = sample_annulus_lm(r, 0.0279, 0.045)
+        assert max(abs(l), abs(m)) > 0.0279 and l * l + m * m <= 0.045 ** 2
+    with pytest.raises(ValueError):
+        sample_annulus_lm(r, 0.05, 0.045)
+    cfg = make_config(tmp_path, annulus_frac=0.5)
+    s = InjectBot(cfg, store=FakeStore(), notifier=FakeNotifier(),
+                  http_post_form=lambda *a: (200, {"ok": True}),
+                  http_get=lambda *a: (200, {"ok": True, "entries": []}),
+                  rng=random.Random(7))
+    picks = [s._pick_params() for _ in range(400)]
+    ann = [p for p in picks if p.get("annulus")]
+    assert 120 < len(ann) < 280
+    for p in ann:
+        assert max(abs(p["l_rad"]), abs(p["m_rad"])) > cfg.annulus_lm_min_rad
+        assert abs(p["l_rad"]) <= 0.052 and abs(p["m_rad"]) <= 0.052
+    for p in picks:
+        if not p.get("annulus"):
+            assert abs(p["l_rad"]) <= cfg.lm_max_rad and abs(p["m_rad"]) <= cfg.lm_max_rad
+
+
+def test_annulus_shot_posts_the_dashboard_annulus_flag(tmp_path):
+    now = time.time()
+    rec, dash, _ = _fire_once(tmp_path, healthy_docs(now), annulus_frac=1.0)
+    assert rec.get("annulus") is True
+    assert dash.inject_calls[0]["annulus"] == "1"
+    rec, dash, _ = _fire_once(tmp_path / "b", healthy_docs(now))
+    assert "annulus" not in dash.inject_calls[0] and "annulus" not in rec

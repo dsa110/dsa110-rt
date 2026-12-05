@@ -250,7 +250,7 @@ class GpuBackend:
 
     # ------------------------------------------------------------------
     def _image_batch(self, st, x, r0: int, n: int, stream, ring: torch.Tensor,
-                     ring_rows: int) -> None:
+                     ring_rows: int, uv_hook=None) -> None:
         from .kernels_triton import k1_combine
         from .kernels_cuda import get_module
         from .fft import image_from_uv_torch
@@ -278,6 +278,10 @@ class GpuBackend:
             if timed:
                 eb = self._ev(stream)
                 self._mark(st.spec.d, "k1", ea, eb)
+            if uv_hook is not None:              # re-centred cutouts (recentre.py): None = K1 only
+                uv = uv_hook(uv)
+                if uv is None:
+                    return
             B = F * n
             A = int(x.csr["n_act"])
             if cfg.fft_mode in ("pruned", "irfft2"):
@@ -515,7 +519,8 @@ class GpuBackend:
                 for i in range(n):
                     img[i] = (img[i].float() / sig_t[i, :, None]).half()
             peak, pix = torch.max(img, dim=2)               # first max, as np.argmax
-            lc = (img[:, :, l_pix * N + m_pix] if l_pix >= 0 and m_pix >= 0 else None)
+            # an annulus request pixel (gridkern R6) may lie outside the image: no lc
+            lc = (img[:, :, l_pix * N + m_pix] if 0 <= l_pix < N and 0 <= m_pix < N else None)
             host = img.cpu()
             peak, pix = peak.float().cpu(), pix.to(torch.int32).cpu()
             lc = lc.float().cpu() if lc is not None else None
@@ -524,11 +529,60 @@ class GpuBackend:
                lc.numpy() if lc is not None else np.zeros((0, F), dtype=np.float32))
         return host.numpy().reshape(n, F, N, N), red
 
+    def _recentred_dev(self, st, x, priv, centre_pix, value_uv) -> tuple:
+        """The three K1 problems of :mod:`.recentre` as private copies of the DM's
+        device state over the SAME code ring: ``(priv_a, priv_d, priv_c)`` --
+        ``c_v Re P`` with every entry, ``c_v Im P`` with the direct / the mirror
+        entries -- and the DC-restored pixel table on ``priv_a``. Same kernels,
+        same staged geometry (the shifts do not change); the live state is
+        untouched."""
+        from .kernels_triton import csr_tensors
+        from .recentre import dc_restored, recentred_inputs
+
+        N = self.eng.cfg.n_grid
+        rc = recentred_inputs(st.inp.c_v, st.inp.csr, value_uv, centre_pix, N)
+        out = []
+        with _OnStream(self.low):
+            for c_key, csr in (("c_a", None), ("c_b", rc["csr_d"]), ("c_b", rc["csr_c"])):
+                p = _DmDev()
+                p.__dict__.update(priv.__dict__)
+                p.c_v = torch.as_tensor(rc[c_key], device=self.dev)
+                if csr is not None:
+                    p.csr = csr_tensors(csr, self.dev)
+                    p.csr["smax"] = x.csr["smax"]
+                    p.k1passes = []
+                    for f0, f1, sh, g, c in x.k1passes:
+                        cc = dict(p.csr)
+                        cc["smax"] = c["smax"]
+                        p.k1passes.append((f0, f1, sh, g, cc))
+                out.append(p)
+            ms = dc_restored(st.mask_scaled)
+            out[0].mask_scaled = torch.as_tensor(ms, device=self.dev)
+            out[0].pix = torch.as_tensor((ms.astype(np.float64) / (N * N)).astype(np.float32),
+                                         device=self.dev)
+            out[0].k23 = None                    # the fused K2/K3a tables carry the pixel table
+        return tuple(out)
+
+    def _recentred_batch(self, st, privs, r0: int, n: int, ring) -> None:
+        """One re-centred batch: K1 of the direct / mirror parts (kept), then
+        the full K1 with ``uv_a + i (uv_d - uv_c)`` before today's FFT."""
+        from .recentre import combine_uv
+
+        got = {}
+        self._image_batch(st, privs[1], r0, n, self.low, ring, n,
+                          uv_hook=lambda u: got.__setitem__("d", u))
+        self._image_batch(st, privs[2], r0, n, self.low, ring, n,
+                          uv_hook=lambda u: got.__setitem__("c", u))
+        self._image_batch(st, privs[0], r0, n, self.low, ring, n,
+                          uv_hook=lambda u: combine_uv(u, got["d"], got["c"]))
+
     def reimage_iter(self, st, t_lo, t_hi, raw, valid, s_lo, batch_rows, normalise,
-                     reduce_pix=None):
+                     reduce_pix=None, centre_pix=None, value_uv=None):
         """Re-imaging on the LOW-priority stream into private buffers. With
         ``reduce_pix`` the normalisation and the ``reduce_images`` reductions
-        run on the GPU and only float16 images cross to the host."""
+        run on the GPU and only float16 images cross to the host. With
+        ``centre_pix`` / ``value_uv`` the values are re-centred on that pixel
+        (annulus cutouts, :mod:`.recentre`)."""
         from .kernels_cuda import get_module
 
         spec = st.spec
@@ -560,11 +614,16 @@ class GpuBackend:
                         (self._ptr(draw), self._ptr(dval), self._ptr(codes), self._ptr(vld),
                          np.int32(S), np.int32(n_rows), np.int32(rb), np.int32(codes.shape[1]),
                          np.int32(R), np.int64(s_lo)))
+        privs = (self._recentred_dev(st, x, priv, centre_pix, value_uv)
+                 if centre_pix is not None else None)
         for r0 in range(t_lo, t_hi, batch_rows):
             n = min(batch_rows, t_hi - r0)
             ring = torch.zeros((n, spec.n_fdm, N * N), dtype=torch.float16, device=self.dev)
             # a private n-row ring: row r lands in slot r % n; roll back to row order
-            self._image_batch(st, priv, r0, n, self.low, ring, n)
+            if privs is None:
+                self._image_batch(st, priv, r0, n, self.low, ring, n)
+            else:
+                self._recentred_batch(st, privs, r0, n, ring)
             with _OnStream(self.low):
                 if r0 % n:
                     ring = torch.roll(ring, -(r0 % n), dims=0)

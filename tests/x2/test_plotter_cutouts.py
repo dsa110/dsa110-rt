@@ -34,7 +34,7 @@ def _plan():
 
 
 def _write_half(ev: Path, h: int, fine_global_peak: int, peak_dm: float,
-                ivf: float = 1.0) -> None:
+                ivf: float = 1.0, pix=(10, 14), status=None) -> None:
     plan = _plan()
     ax = S.fine_axis_for_half(plan, h, t_ext_native=16)
     n_f = len(ax["fine_dm_pc_cc"])
@@ -45,7 +45,7 @@ def _write_half(ev: Path, h: int, fine_global_peak: int, peak_dm: float,
         imgs[32:34, hit[0], 10, 14] += 30.0
     req = CutoutRequest(
         event_name=NAME, request_id=1, t_peak_ext=10_032, t0_ext=10_000,
-        n_t=NT, width_ext=2, dm_peak_pc_cc=peak_dm, l_pix=10, m_pix=14,
+        n_t=NT, width_ext=2, dm_peak_pc_cc=peak_dm, l_pix=pix[0], m_pix=pix[1],
         fine_global_peak=fine_global_peak,
         coarse_global_peak=int(plan.fine_to_coarse[fine_global_peak]),
         stamp_half_px=4, n_stamp_t=8, stamp_dm_halfwidth_pc_cc=20.0,
@@ -59,17 +59,17 @@ def _write_half(ev: Path, h: int, fine_global_peak: int, peak_dm: float,
         identity=dict(search_node_id=SIDS[h // 2], gpu_half=h % 2,
                       half_index=h, plan_id=plan.plan_id),
         clock=dict(t_ext_us=524.288, native_per_ext=16),
-        geometry=dict(n_grid=N))
+        geometry=dict(n_grid=N), status_detail=status)
     S.write_cutout(ev / "cutouts", fields)
 
 
-def _event(tmp: Path, halves) -> Path:
+def _event(tmp: Path, halves, **half_kw) -> Path:
     plan = _plan()
     fg = int(plan.fines_of_half(3)[7])
     dm = float(plan.fine_dm[fg])
     ev = tmp / NAME
     for h in halves:
-        _write_half(ev, h, fg, dm)
+        _write_half(ev, h, fg, dm, **half_kw)
     (ev / "Level2").mkdir(parents=True, exist_ok=True)
     row = {k: 0 for k in C1_WINDOW_CSV_FIELDS}
     row.update(dict(mjd=61335.0, event_specnum=10_032, snr=25.0, dm_pc_cc=dm,
@@ -153,3 +153,32 @@ def test_cube_events_never_enter_the_cutout_path(tmp_path: Path, monkeypatch) ->
     paths = PL.render_event_plots(PL.PlotJob(event_name="260801cube",
                                              archive_root=tmp_path))
     assert len(paths) == 4                                 # placeholders
+
+
+@pytest.mark.parametrize("pix,status,want", [
+    ((N // 2, N // 2), {"centre_pix": [-40, 300], "req_l_pix": -40, "req_m_pix": 300},
+     "annulus candidate pixel (l,m)=(-40,300) re-centred to (12,12)"),
+    ((300, 5), None, "detected pixel (l,m)=(300,5) outside the image"),
+])
+def test_image_panel_of_an_annulus_cutout(tmp_path: Path, monkeypatch, pix, status, want) -> None:
+    """gridkern R6/R8: a re-centred annulus cutout names the candidate's own
+    pixel; a pixel outside the image draws no reticle (which would rescale
+    the axes) and never raises."""
+    import matplotlib.figure as MF
+    seen = {}
+    orig = MF.Figure.savefig
+
+    def spy(self, fname, *a, **k):
+        if "image_peak" in str(fname):
+            ax = self.axes[0]
+            seen.update(xlim=ax.get_xlim(), ylim=ax.get_ylim(),
+                        text=" ".join(t.get_text() for a in [self] + self.axes for t in a.texts))
+        return orig(self, fname, *a, **k)
+
+    monkeypatch.setattr(MF.Figure, "savefig", spy)
+    _event(tmp_path, [0, 1, 3, 4, 5, 6, 7], pix=pix, status=status)
+    paths = PL.render_event_plots(PL.PlotJob(event_name=NAME, archive_root=tmp_path))
+    assert any(p.name == f"image_peak_{NAME}.png" for p in paths)
+    assert seen["xlim"] == pytest.approx((-0.5, N - 0.5))
+    assert seen["ylim"] == pytest.approx((-0.5, N - 0.5))
+    assert want in seen["text"]

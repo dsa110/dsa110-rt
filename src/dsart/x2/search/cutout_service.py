@@ -48,6 +48,7 @@ _LOG = logging.getLogger(__name__)
 __all__ = [
     "REQ_STRUCT", "STATUS_STRUCT", "CutoutRequest", "decode_request", "encode_status",
     "CutoutImages", "CutoutProducer", "CutoutListener", "make_uploaders", "fine_axis_for_owner",
+    "owner_meta",
     "ACCEPTED", "DONE", "PARTIAL", "FAILED",
 ]
 
@@ -146,6 +147,31 @@ def validate_request(req: CutoutRequest, *, plan_id: int, t_ext_us: float) -> in
     return R_OK
 
 
+def owner_meta(inp, kernel=None) -> dict:
+    """The owner-side gridding of a DM's inputs (gridkern PLAN K1/K6) for the
+    cutout / raw-window metadata: ``owner_kernel`` label (``"nearest"`` for
+    today's single-cell CSR), ``owner_id`` (``OwnerCsr.owner_id``, else the
+    CSR's ``pattern_id``), and the KB support / beta / norm when known (the
+    kernel is ``kernel`` -- the service's EFFECTIVE owner kernel -- else
+    ``DmInputs.owner_kernel`` / ``OwnerCsr.owner_kernel``; a weighted CSR
+    with none of these is labelled ``"weighted"`` and the offline re-imager
+    then needs ``--owner-kernel``)."""
+    csr = inp.csr
+    kern = kernel or getattr(inp, "owner_kernel", None) or getattr(csr, "owner_kernel", None)
+    weighted = getattr(csr, "ent_weight", None) is not None
+    if kern is not None and hasattr(kern, "label"):
+        label = str(kern.label())
+    else:
+        label = "weighted" if weighted else "nearest"
+    out = dict(owner_kernel=label,
+               owner_id=str(getattr(csr, "owner_id", None) or getattr(csr, "pattern_id", "")))
+    if kern is not None and not getattr(kern, "is_nearest", True):
+        bu, bv = kern.betas()
+        out.update(owner_wu=float(kern.wu), owner_wv=float(kern.wv), owner_beta_u=float(bu),
+                   owner_beta_v=float(bv), owner_norm=str(getattr(kern, "norm", "int") or "int"))
+    return out
+
+
 def fine_axis_for_owner(oplan, plan=None, *, t_ext_native: int) -> Dict[str, np.ndarray]:
     """The cutout's fine axis + D-axis CSR (WS-D ``schema.fine_axis_for_half``
     keys and dtypes) for the coarse DMs the ENGINE owns -- ``oplan.dms`` in
@@ -207,11 +233,19 @@ class CutoutImages:
 
     def __init__(self, engine, *, t0_ext: int, n_t: int,
                  raw: Optional[Dict[int, tuple]] = None, pix: tuple = (-1, -1),
-                 batch_rows: int = 32, batch_pause_s: float = 0.0) -> None:
+                 batch_rows: int = 32, batch_pause_s: float = 0.0,
+                 centre_pix: Optional[tuple] = None, value_uv=None) -> None:
         self.eng = engine
         self.t0 = int(t0_ext)
         self.n_t = int(n_t)
         self.raw = raw or {}
+        # annulus re-centring (gridkern R6): the source is imaged at the centre
+        self.centre_pix = None if centre_pix is None else (int(centre_pix[0]),
+                                                           int(centre_pix[1]))
+        self.value_uv = value_uv
+        if self.centre_pix is not None:
+            h = engine.cfg.n_grid // 2
+            pix = (h, h)
         self.pix = (int(pix[0]), int(pix[1]))
         self.cache: "Dict[int, dict]" = {}
         self.batch_rows = int(batch_rows)
@@ -229,13 +263,16 @@ class CutoutImages:
         tlo, thi = int(t_rows[0]), int(t_rows[-1]) + 1
         snap = self.raw.get(spec.d)
         kw = {} if snap is None else dict(raw=snap[0], valid=snap[1], raw_row0=int(snap[2]))
+        if self.centre_pix is not None:
+            vuv = self.value_uv.get(spec.d) if isinstance(self.value_uv, dict) else self.value_uv
+            kw.update(centre_pix=self.centre_pix, value_uv=vuv)
         N = self.eng.cfg.n_grid
         F = spec.n_fdm
         tier_img = np.empty((thi - tlo, F, N, N), dtype=np.float16)
         peak = np.empty((thi - tlo, F), dtype=np.float32)
         ppix = np.empty((thi - tlo, F), dtype=np.int32)
-        lc = np.empty((thi - tlo if self.pix[0] >= 0 and self.pix[1] >= 0 else 0, F),
-                      dtype=np.float32)
+        in_img = 0 <= self.pix[0] < N and 0 <= self.pix[1] < N      # annulus: may be outside
+        lc = np.empty((thi - tlo if in_img else 0, F), dtype=np.float32)
         sig, vf = [], []
         for rows, img, v, red in self.eng.reimage_iter(
                 spec.d, tlo, thi, batch_rows=self.batch_rows, normalise=True,
@@ -301,8 +338,17 @@ class CutoutProducer:
     def __init__(self, engine, *, search_node_id: int, gpu_half: int, out_root: Path,
                  plan=None, plan_id: int = 0, code_version: str = "", queue_depth: int = 8,
                  geometry: Optional[dict] = None, clock_mjd=None,
-                 batch_pause_s: float = 0.0) -> None:
+                 batch_pause_s: float = 0.0, value_uv=None, value_map=None,
+                 recentre_annulus: bool = True, owner_kernel=None) -> None:
         self.eng = engine
+        #: the service's effective owner kernel (``OwnerKernel``) for the
+        #: cutout / raw metadata (gridkern K6); None = inferred from the CSR
+        self.owner_kernel = owner_kernel
+        # exact value positions for annulus re-centring (gridkern R6): given, or
+        # from the value map on first use (search2x_ref.value_uv_cells)
+        self._value_uv = value_uv
+        self._value_map = value_map
+        self.recentre_annulus = bool(recentre_annulus)
         self.sid = int(search_node_id)
         self.g = int(gpu_half)
         self.out_root = Path(out_root)
@@ -329,6 +375,57 @@ class CutoutProducer:
     @property
     def t_ext_us(self) -> float:
         return float(self.eng.plan.ext_period_us)
+
+    @property
+    def value_uv(self):
+        if self._value_uv is None and self._value_map is not None:
+            from ..ref.search2x_ref import value_uv_cells
+            self._value_uv = value_uv_cells(self._value_map)
+        return self._value_uv
+
+    def centre_of(self, req: CutoutRequest) -> Optional[tuple]:
+        """The re-centring pixel of an ANNULUS request -- a non-MANUAL request
+        whose pixel lies outside the searched box on either axis (gridkern R6:
+        annulus candidates carry such pixels, box candidates never do) -- or
+        None (box request: today's cutout). Without exact value positions the
+        annulus cutout is built un-centred (logged)."""
+        from .recentre import box_contains
+
+        if not self.recentre_annulus or req.is_manual:
+            return None
+        if box_contains(int(req.l_pix), int(req.m_pix), self.eng.cfg.n_grid):
+            return None
+        if self.value_uv is None:
+            _LOG.warning("cutout %s: annulus pixel (%d, %d) but no value positions -- "
+                         "not re-centred", req.event_name, req.l_pix, req.m_pix)
+            return None
+        return int(req.l_pix), int(req.m_pix)
+
+    def reimage_meta(self, req: CutoutRequest) -> dict:
+        """What re-imaging this request needs beyond the raw codes: the owner
+        kernel / owner id (gridkern K6) and an annulus request's re-centring
+        pixel with its sky offset (R6) -- in the cutout's ``status_json`` and
+        the raw window's ``meta.json``."""
+        specs = sorted(self.eng.plan.dms, key=lambda s: s.d)
+        out = owner_meta(self.eng.states[specs[0].d].inp, self.owner_kernel) if specs else {}
+        c = self.centre_of(req)
+        out["centre_pix"] = None if c is None else [int(c[0]), int(c[1])]
+        out["req_l_pix"], out["req_m_pix"] = int(req.l_pix), int(req.m_pix)
+        l0, m0 = self._centre_offset_rad(c)
+        out["l0_rad"], out["m0_rad"] = l0, m0
+        return out
+
+    def _centre_offset_rad(self, c: Optional[tuple]) -> tuple:
+        """Sky offset of the cutout's centre pixel: today's ``l0/m0``, plus the
+        re-centring pixel's offset (row = sky m, col = sky l, as
+        ``c1_rows_for_cycle``)."""
+        g = self.geometry
+        l0, m0 = float(g.get("l0_rad", 0.0)), float(g.get("m0_rad", 0.0))
+        if c is None:
+            return l0, m0
+        h = self.eng.cfg.n_grid // 2
+        return (l0 + float(g.get("cell_l_rad", 0.0)) * (int(c[1]) - h),
+                m0 + float(g.get("cell_m_rad", 0.0)) * (int(c[0]) - h))
 
     def offer(self, buf: bytes, *, hold: bool = False) -> Optional[tuple]:
         """Packet in -> ``(request, state, reason)`` to report, or None.
@@ -453,6 +550,7 @@ class CutoutProducer:
                          n_grid=np.int32(self.eng.cfg.n_grid))
             if inp.pattern_id is not None:
                 extra["pattern_id"] = np.uint64(int(inp.pattern_id))
+            extra.update(owner_meta(inp, self.owner_kernel))    # K6: maps are not pattern-only
             write_raw_slab(out_dir, codes=codes,
                            valid=np.asarray(valid[:, a:a + n]).astype(np.uint8), row0=int(s_lo),
                            t_native=int(spec.t_native), d=int(spec.d), shifts=spec.shifts,
@@ -461,7 +559,8 @@ class CutoutProducer:
         Path(out_dir).mkdir(parents=True, exist_ok=True)
         write_raw_meta(out_dir, req, identity=dict(
             search_node_id=self.sid, gpu_half=self.g, half_index=self.eng.plan.half,
-            opoint=self.eng.plan.opoint, plan_id=self.plan_id), too_late=too_late)
+            opoint=self.eng.plan.opoint, plan_id=self.plan_id), too_late=too_late,
+            reimage=self.reimage_meta(req))
         mark_raw_ok(out_dir)
         return n_bytes
 
@@ -476,9 +575,21 @@ class CutoutProducer:
         """``(arrays dict, status)`` via WS-D's ``assemble_cutout``."""
         from ..cutout.schema import assemble_cutout
 
+        from dataclasses import replace as _replace
+
         t0 = int(req.t0_ext)
+        centre = self.centre_of(req)
         src = CutoutImages(self.eng, t0_ext=t0, n_t=int(req.n_t), raw=snaps or {},
-                           pix=(int(req.l_pix), int(req.m_pix)), batch_pause_s=self.batch_pause_s)
+                           pix=(int(req.l_pix), int(req.m_pix)), batch_pause_s=self.batch_pause_s,
+                           centre_pix=centre, value_uv=self.value_uv if centre else None)
+        meta = self.reimage_meta(req)
+        geometry = dict(self.geometry)
+        req_a = req
+        if centre is not None:
+            # re-centred: the candidate is the centre pixel, the centre's sky offset l0/m0
+            h = self.eng.cfg.n_grid // 2
+            req_a = _replace(req, l_pix=h, m_pix=h)
+            geometry["l0_rad"], geometry["m0_rad"] = meta["l0_rad"], meta["m0_rad"]
         # the engine's own DMs (not the whole half's: an engine may own a subset)
         axis = fine_axis_for_owner(self.eng.plan, self.plan,
                                    t_ext_native=self.eng.plan.ext_native)
@@ -487,13 +598,13 @@ class CutoutProducer:
         mjd = self.clock_mjd(t0) if self.clock_mjd is not None else 0.0
         arrays = assemble_cutout(
             axis=axis, images=src, n_t=int(req.n_t), sigma_applied=src.sigma_applied(),
-            row_valid=rv, input_valid_frac=ivf, request=req,
+            row_valid=rv, input_valid_frac=ivf, request=req_a, status_detail=meta,
             identity=dict(search_node_id=self.sid, gpu_half=self.g, half_index=self.eng.plan.half,
                           opoint=self.eng.plan.opoint, plan_id=self.plan_id,
                           pattern_id=0, code_version=self.code_version),
             clock=dict(t_ext_us=self.t_ext_us, native_per_ext=self.eng.plan.ext_native,
                        mjd_t0=mjd, mjd_clock="capture_epoch+native" if self.clock_mjd else ""),
-            geometry=self.geometry, status=status,
+            geometry=geometry, status=status,
             kernel_ids=self.eng.bank.kernel_ids(),
             sigma_k=np.stack([self.eng.states[s.d].layer2._s_k.detach().cpu().numpy()
                               for s in sorted(self.eng.plan.dms, key=lambda s: s.d)]))

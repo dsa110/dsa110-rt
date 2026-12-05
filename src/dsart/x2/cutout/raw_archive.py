@@ -22,11 +22,22 @@ d                  i32 ()                  global coarse DM index
 shifts             i32 [n_fdm, n_stream]   stage-2 shifts of d's fines (search reads t - shift)
 fine_global        i32 [n_fdm]             plan-global fine indices of d
 (optional) step_main / step_heavy f32 [n_stream, n], bits_main, bits_heavy,
-n_values, n_heavy, value_kind, n_sub, n_grid, pattern_id (u64)
+n_values, n_heavy, value_kind, n_sub, n_grid, pattern_id (u64),
+owner_kernel (str label), owner_id (str), owner_wu / owner_wv /
+owner_beta_u / owner_beta_v (f64), owner_norm (str "int" | "sum")
 =================  ======================  ==========================================
 
-The value maps are NOT archived per event: they are a deterministic
-function of ``pattern_id`` (SPEC §3), uploaded once per pattern.
+The value maps are NOT archived per event: the WIRE value map is a
+deterministic function of ``pattern_id`` (SPEC §3), uploaded once per
+pattern. The OWNER side is not: since gridkern Phase K the search owner
+grids each value with a runtime kernel (``nearest`` = the wire cell, or KB
+x x x over the cells near the value's exact uv), so re-imaging needs the
+wire ``pattern_id`` AND the owner kernel -- recorded per slab as
+``owner_kernel`` / ``owner_id`` / support / beta (absent = nearest: windows
+archived before the change), and in ``meta.json`` (``reimage``). An annulus
+candidate's cutout is re-centred on its pixel (gridkern R6): ``meta.json``
+``reimage.centre_pix`` / ``l0_rad`` / ``m0_rad`` carry that shift (the raw
+codes themselves are never shifted).
 
 This module also defines the small ring interface the producer uses
 (:class:`RingWindowSource`; WS-T's ring v4 ``wait_window``) and a
@@ -69,7 +80,9 @@ REQUIRED_KEYS: Tuple[str, ...] = (
     "codes", "valid", "row0", "t_native", "d", "shifts", "fine_global")
 _OPTIONAL_KEYS: Tuple[str, ...] = (
     "step_main", "step_heavy", "bits_main", "bits_heavy", "n_values",
-    "n_heavy", "value_kind", "n_sub", "n_grid", "pattern_id")
+    "n_heavy", "value_kind", "n_sub", "n_grid", "pattern_id",
+    "owner_kernel", "owner_id", "owner_wu", "owner_wv", "owner_beta_u", "owner_beta_v",
+    "owner_norm")
 
 
 class RawArchiveError(ValueError):
@@ -198,8 +211,11 @@ def write_raw_slab(
 
 
 def write_raw_meta(out_dir: Path, request: Any, *, identity: Mapping[str, Any],
-                   too_late: Iterable[int] = ()) -> Path:
-    """``meta.json``: request echo, identity, every slab with size + digest."""
+                   too_late: Iterable[int] = (),
+                   reimage: Optional[Mapping[str, Any]] = None) -> Path:
+    """``meta.json``: request echo, identity, every slab with size + digest,
+    and ``reimage`` (owner kernel / owner id, annulus ``centre_pix`` /
+    ``l0_rad`` / ``m0_rad``) when given."""
     out_dir = Path(out_dir)
     files = {}
     for p in sorted(out_dir.glob("raw_d*.npz")):
@@ -207,12 +223,16 @@ def write_raw_meta(out_dir: Path, request: Any, *, identity: Mapping[str, Any],
     req = {}
     if request is not None:
         for f in ("event_name", "request_id", "t_peak_ext", "t0_ext", "n_t",
-                  "raw_pre_ext", "raw_post_ext", "flags", "plan_id"):
+                  "raw_pre_ext", "raw_post_ext", "flags", "plan_id", "l_pix", "m_pix"):
             if hasattr(request, f):
                 req[f] = int(getattr(request, f)) if f != "event_name" else str(getattr(request, f))
+        for f in ("l_rad", "m_rad"):
+            if hasattr(request, f):
+                req[f] = float(getattr(request, f))
     meta = {"schema": RAW_SCHEMA, "schema_version": RAW_SCHEMA_VERSION,
             "request": req, "identity": dict(identity), "files": files,
             "too_late_coarse": sorted(int(d) for d in too_late),
+            "reimage": dict(reimage or {}),
             "bytes_total": int(sum(v["bytes"] for v in files.values())),
             "t_written_unix": time.time()}
     path = out_dir / "meta.json"
