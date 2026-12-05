@@ -60,7 +60,10 @@ threshold / merge-radius rules (:func:`.candidates.decode_topk`).
 R5 modes (``EngineConfig.annulus_mode``): ``shadow`` detects, logs (node log + JSONL under
 ``EngineConfig.annulus_dir``) and counts (:meth:`AnnulusEngine.status`), never emitting;
 ``emit`` also appends the candidates to the DM's cycle result (C1; the engine merges the
-box and annulus groups separately, ``engine.merge_c1_split``). Host-time caps for RFI
+box and annulus groups separately, ``engine.merge_c1_split``). Cross ghosts of bright
+box sources (:func:`annulus_ghosts`: an annulus candidate in the column / row of a much
+brighter box candidate of the same DM-cycle) are logged with ``ghost_of`` and never
+emitted. Host-time caps for RFI
 storms: 32 decoded entries per DM-cycle, 32 JSONL records and 3 node-log lines per cycle.
 
 Peak S/N of the co-add at a beam centre = ``sqrt(a^2 + b^2) / sqrt(sum n)`` = 0.710 of the
@@ -1192,6 +1195,38 @@ def decode_annulus(vals, idx, pk, beste, *, shape: tuple, ann: AnnulusInputs, c_
     return out, comp
 
 
+#: Cross ghosts. A box source of image S/N I lights EW fan beam = its column (arm S/N
+#: ~0.57 I) and NS fan beam = its row (~0.42 I), so every annulus pixel in that column
+#: scores ~aw * 0.57 I = 0.46 I and in that row ~bw * 0.42 I = 0.25 I. An annulus
+#: candidate within the merge radii (t, fine DM) of a box candidate, within GHOST_PIX of
+#: its column (row) and at most GHOST_COL (GHOST_ROW) times its S/N is such a ghost (the
+#: margins cover the max over the other arm's ~200 noise beams: a column ghost at the
+#: 9.55 threshold is ~0.59 of its box source).
+GHOST_COL = 0.75
+GHOST_ROW = 0.5
+GHOST_PIX = 1
+
+
+def annulus_ghosts(cands: List[Candidate2x], box: List[Candidate2x], *, radius_t: int,
+                   radius_f: int) -> list:
+    """Per annulus candidate: ``None`` or ``(l, m, snr)`` of the box candidate (same
+    DM-cycle; ``ANNULUS_FLAG`` ones are ignored) it is a cross ghost of (the brightest)."""
+    box = [b for b in box if not (int(b.flags) & ANNULUS_FLAG)]
+    out = []
+    for c in cands:
+        best = None
+        for b in box:
+            if abs(int(c.t_tier) - int(b.t_tier)) > radius_t or \
+                    abs(int(c.fdm_local) - int(b.fdm_local)) > radius_f:
+                continue
+            col = abs(int(c.m) - int(b.m)) <= GHOST_PIX and c.snr <= GHOST_COL * b.snr
+            row = abs(int(c.l) - int(b.l)) <= GHOST_PIX and c.snr <= GHOST_ROW * b.snr
+            if (col or row) and (best is None or b.snr > best[2]):
+                best = (int(b.l), int(b.m), round(float(b.snr), 2))
+        out.append(best)
+    return out
+
+
 # ---------------------------------------------------------------------------------------
 # R3 + R5: the engine-side runner
 # ---------------------------------------------------------------------------------------
@@ -1288,8 +1323,8 @@ class AnnulusEngine:
         self.dir = getattr(cfg, "annulus_dir", None) or next(
             (x.ann.out_dir for x in self.dm.values() if x.ann.out_dir), None)
         self.cycle = None
-        self.c_cycle = dict(cands=0, logged=0, max_snr=0.0, ms=0.0)
-        self.totals = dict(cands=0, logged=0, errors=0, cycles=0)
+        self.c_cycle = dict(cands=0, logged=0, ghosts=0, max_snr=0.0, ms=0.0)
+        self.totals = dict(cands=0, logged=0, ghosts=0, errors=0, cycles=0)
         self.last_error: Optional[str] = None
         self.warming = True
         self._gpu = None
@@ -1307,7 +1342,7 @@ class AnnulusEngine:
     def _new_cycle(self, k: int) -> None:
         if self.cycle != k:
             self.cycle = k
-            self.c_cycle = dict(cands=0, logged=0, max_snr=0.0, ms=0.0)
+            self.c_cycle = dict(cands=0, logged=0, ghosts=0, max_snr=0.0, ms=0.0)
             self.totals["cycles"] += 1
 
     def _err(self, where: str, d: int) -> None:
@@ -1319,15 +1354,17 @@ class AnnulusEngine:
 
     def status(self) -> dict:
         """Counters for the mon payload (OPS wires it): mode, last cycle's candidate count
-        above threshold / logged / max S/N, totals, warm-up, per-arm Layer-1 sigma
-        medians, errors."""
+        above threshold / logged / cross ghosts / max S/N (ghosts excluded), totals,
+        warm-up, per-arm Layer-1 sigma medians, errors."""
         sig = [x.sigma_last for x in self.dm.values() if x.sigma_last is not None]
         any_ann = next(iter(self.dm.values())).ann if self.dm else None
         return dict(
             mode=self.mode, n_dm=len(self.dm), cycle=self.cycle,
             cands_cycle=int(self.c_cycle["cands"]), logged_cycle=int(self.c_cycle["logged"]),
+            ghosts_cycle=int(self.c_cycle["ghosts"]),
             max_snr_cycle=float(self.c_cycle["max_snr"]), host_ms_cycle=float(self.c_cycle["ms"]),
             cands_total=int(self.totals["cands"]), logged_total=int(self.totals["logged"]),
+            ghosts_total=int(self.totals["ghosts"]),
             cycles=int(self.totals["cycles"]), errors=int(self.totals["errors"]),
             last_error=self.last_error, warming=bool(self.warming),
             sigma_l1_med=([float(np.median([s[:, a] for s in sig])) for a in (0, 1)]
@@ -1342,30 +1379,39 @@ class AnnulusEngine:
             return None
         return str(Path(self.dir) / f"annulus_half{int(self.eng.plan.half)}.jsonl")
 
-    def _record(self, st, k: int, cands: List[Candidate2x], comp: dict, res) -> None:
+    def _record(self, st, k: int, cands: List[Candidate2x], comp: dict, res,
+                ghost: Optional[list] = None) -> None:
         if not cands:
             return
+        ghost = ghost if ghost is not None else [None] * len(cands)
+        n_g = sum(g is not None for g in ghost)
         self.c_cycle["cands"] += len(cands)
         self.totals["cands"] += len(cands)
-        self.c_cycle["max_snr"] = max(self.c_cycle["max_snr"], max(c.snr for c in cands))
+        self.c_cycle["ghosts"] += n_g
+        self.totals["ghosts"] += n_g
+        real = [c.snr for c, g in zip(cands, ghost) if g is None]
+        if real:
+            self.c_cycle["max_snr"] = max(self.c_cycle["max_snr"], max(real))
         room = self.MAX_LOG_PER_CYCLE - self.c_cycle["logged"]
-        keep = sorted(cands, key=lambda c: -c.snr)[:max(0, room)]
+        order = sorted(range(len(cands)), key=lambda i: (ghost[i] is not None, -cands[i].snr))
+        keep = [(cands[i], ghost[i]) for i in order[:max(0, room)]]
         if not keep:
             return
         self.c_cycle["logged"] += len(keep)
         self.totals["logged"] += len(keep)
         lines = []
         n_node = self.MAX_NODE_LOG_PER_CYCLE - (self.c_cycle["logged"] - len(keep))
-        for ic, c in enumerate(keep):
+        for ic, (c, g) in enumerate(keep):
             e, n = comp.get((c.t_tier, c.fdm_local, c.l, c.m), (None, None))
             rec = dict(utc=time.time(), mode=self.mode, half=int(c.half), cycle=int(k), d=int(c.d),
                        tier=c.tier, fdm_local=int(c.fdm_local), fine_global=int(c.fine_global),
                        dm=float(c.dm), l=int(c.l), m=int(c.m), t_tier=int(c.t_tier),
                        event_specnum=int(c.event_specnum), width_ext=int(c.width_ext),
                        filt=c.filt, snr=round(float(c.snr), 3), snr_ew=e, snr_ns=n,
-                       flags=int(c.flags), valid_fraction=float(res.valid_fraction))
+                       flags=int(c.flags), valid_fraction=float(res.valid_fraction),
+                       ghost_of=(list(g) if g is not None else None))
             lines.append(json.dumps(rec, separators=(",", ":")))
-            if ic < n_node:
+            if ic < n_node and g is None:
                 _LOG.info("annulus cand d=%d f=%d l=%d m=%d t=%d %s snr=%.2f (ew %.2f ns %.2f) "
                           "flags=%#x", c.d, c.fdm_local, c.l, c.m, c.t_tier, c.filt, c.snr,
                           e if e is not None else float("nan"),
@@ -1396,9 +1442,11 @@ class AnnulusEngine:
             spec=spec, half=eng.plan.half, ext_factor=eng.plan.ext_factor(spec),
             radius_t=cfg.radius_t, radius_f=cfg.radius_f, radius_lm=cfg.radius_lm,
             flags=self._flags(warming, res.valid_fraction), max_entries=self.MAX_DECODE_PER_DM)
-        self._record(st, k, cands, comp, res)
+        ghost = annulus_ghosts(cands, res.candidates, radius_t=cfg.radius_t,
+                               radius_f=cfg.radius_f) if cands else []
+        self._record(st, k, cands, comp, res, ghost)
         if self.mode == "emit" and cands:
-            res.candidates.extend(cands)
+            res.candidates.extend(c for c, g in zip(cands, ghost) if g is None)
         return cands
 
     # ------------------------------------------------------------------ CPU path

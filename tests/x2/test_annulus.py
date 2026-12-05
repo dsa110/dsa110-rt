@@ -159,6 +159,47 @@ def _cand(l_, m_, snr, flags, t=1000, f=0):
                        snr=snr, flags=flags)
 
 
+def test_annulus_ghosts_rule():
+    """Cross ghosts: same column (+-1) at <= 0.75x, or same row at <= 0.5x, of a box
+    candidate within the merge radii; annulus-flagged entries of the box list ignored."""
+    from dsart.x2.search.annulus import annulus_ghosts
+    from dsart.x2.search.candidates import ANNULUS_FLAG as A
+    box = [_cand(100, 50, 30.0, 0), _cand(330, 50, 99.0, A)]
+    cands = [_cand(330, 50, 12.0, A),                      # column ghost
+             _cand(330, 51, 22.0, A),                      # column +-1, 22 <= 22.5
+             _cand(100, 300, 14.0, A),                     # row ghost, 14 <= 15
+             _cand(330, 50, 23.0, A),                      # too bright for a column ghost
+             _cand(100, 300, 16.0, A),                     # too bright for a row ghost
+             _cand(330, 52, 12.0, A),                      # another column
+             _cand(330, 50, 12.0, A, t=1000 + 129),        # outside radius_t
+             _cand(330, 50, 12.0, A, f=6)]                 # outside radius_f
+    g = annulus_ghosts(cands, box, radius_t=128, radius_f=5)
+    assert g == [(100, 50, 30.0)] * 3 + [None] * 5
+    assert annulus_ghosts(cands[:1], [], radius_t=128, radius_f=5) == [None]
+
+
+@pytest.mark.slow
+def test_engine_bright_box_burst_ghosts_never_emitted(tmp_path):
+    """A 37-sigma box burst lights its EW (column) and NS (row) fan beams: ~10 annulus
+    pixels in its column / row cross threshold (measured 0.51x / 0.35x of the box S/N).
+    All are marked ``ghost_of`` the box candidate, counted, and none reaches C1."""
+    from dsart.x2.search.candidates import ANNULUS_FLAG
+    col, row = 100, 150
+    eng, _spec = _engine("emit", tmp_path, burst=(col, row, 2 * 384 + 150, 0.008))
+    outs = [eng.process_cycle(k) for k in (1, 2, 3)]
+    c1 = [c for o in outs for c in o.candidates]
+    assert not any(c.flags & ANNULUS_FLAG for c in c1)
+    top = max(c1, key=lambda c: c.snr)
+    assert (top.l, top.m) == (row, col) and top.snr > 30, top
+    lines = [json.loads(s) for s in (tmp_path / "annulus_half0.jsonl").read_text().splitlines()]
+    assert len(lines) >= 5
+    for r in lines:
+        assert r["ghost_of"] is not None and r["ghost_of"][:2] == [row, col], r
+        assert abs(r["m"] - col) <= 1 or abs(r["l"] - row) <= 1, r
+    st = eng.annulus_status()
+    assert st["ghosts_total"] == st["cands_total"] == len(lines) and st["errors"] == 0, st
+
+
 def test_merge_c1_keeps_box_and_annulus_groups_apart():
     """merge_c1's OR-cross rule (same row OR same column) must not let a box candidate
     swallow an annulus candidate sharing its column (or vice versa)."""

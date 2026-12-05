@@ -109,7 +109,7 @@ def test_gpu_engine_matches_cpu_engine(tmp_path):
 @_gpu
 @pytest.mark.slow
 def test_gpu_shadow_under_overlap_settings(tmp_path):
-    """Phase O settings (chunked / prefetched copies, ready order, device Layer-1): the
+    """Phase O settings (chunked / prefetched copies, ready order, 12 fetch threads): the
     annulus hooks run inside the restructured phased cycle with no error, the box
     candidates equal annulus-off under the same settings, and the annulus candidates
     equal those of the default settings. Skipped on trees without Phase O."""
@@ -117,7 +117,7 @@ def test_gpu_shadow_under_overlap_settings(tmp_path):
     import json
 
     from dsart.x2.search.engine import EngineConfig
-    ovl = dict(fetch_chunks=4, prefetch_next=True, dm_order="ready", layer1_device=True)
+    ovl = dict(fetch_chunks=4, prefetch_next=True, dm_order="ready", fetch_threads=12)
     if not set(ovl) <= {f.name for f in dataclasses.fields(EngineConfig)}:
         pytest.skip("no Phase O settings in this tree")
     col, row = 128 - 171, 128 + 132
