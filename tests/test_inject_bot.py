@@ -998,6 +998,53 @@ def test_recal_guard_rejects_anomalous_probe(tmp_path):
     assert restored["last_calibrated_at_unix"] >= now
 
 
+def _reject_then_restore(tmp_path, now, first_k):
+    """First recal of a stale dm2000 K=76282 bucket reports ``first_k``; the guard rejects it.
+    Returns (bot, dash, store, bucket) with the restored entry back in the fake dashboard and
+    aged stale again, as etcd would serve it at the next recal."""
+    cfg = make_config(tmp_path)
+    b, entry = fresh_entry(now, 2000.0, k=76282.0, age_s=90000.0)
+    dash = FakeDash(now, {b: entry})
+    dash.calibrate_k = first_k
+    store = FakeStore(healthy_docs(now))
+    s, _ = make_bot(cfg, store, dash, now=now)
+    usable, info = s.ensure_k_fresh(2000.0)
+    assert usable and info["recal_anomalous"] is True
+    restored = store.put_calls[-1][1]
+    assert restored["K"] == 76282.0 and restored["rejected_K"] == first_k
+    dash.k_entries[b] = dict(restored, last_calibrated_at_unix=now - 90000.0)
+    return s, dash, store, b
+
+
+def test_recal_guard_accepts_a_repeat_of_the_rejected_k(tmp_path):
+    """2026-12-04 dm0500@w0064: the guard kept a poisoned K (178k) and rejected the correct one
+    (783k) on every recal. A repeat probe that reproduces the rejected K must be accepted."""
+    now = time.time()
+    s, dash, store, b = _reject_then_restore(tmp_path, now, 645815.0)
+    n_puts = len(store.put_calls)
+    dash.calibrate_k = 700000.0        # within 25 % of the rejected 645815
+    usable, info = s.ensure_k_fresh(2000.0)
+    assert usable
+    assert info.get("recal_confirmed_repeat") is True
+    assert "recal_anomalous" not in info
+    assert info["K"] == 700000.0       # the probe's own entry stands
+    assert len(store.put_calls) == n_puts   # nothing restored over it
+    assert "rejected_K" not in dash.k_entries[b]
+
+
+def test_recal_guard_rejects_a_second_unrelated_jump(tmp_path):
+    now = time.time()
+    s, dash, store, b = _reject_then_restore(tmp_path, now, 645815.0)
+    dash.calibrate_k = 2000000.0       # neither near 76282 nor near 645815
+    usable, info = s.ensure_k_fresh(2000.0)
+    assert usable
+    assert info["recal_anomalous"] is True
+    assert info["K"] == 76282.0
+    restored = store.put_calls[-1][1]
+    assert restored["K"] == 76282.0
+    assert restored["rejected_K"] == 2000000.0   # the newest rejection is remembered
+
+
 def test_recal_guard_accepts_normal_shift(tmp_path):
     now = time.time()
     cfg = make_config(tmp_path)

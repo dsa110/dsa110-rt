@@ -162,6 +162,10 @@ SEARCH_HALVES: Tuple[Tuple[int, int], ...] = (
     (1, 0), (1, 1), (2, 0), (2, 1), (9, 0), (9, 1), (13, 0), (13, 1),
 )
 
+#: Recal guard: a probe whose K lies within this fraction of the K the guard
+#: rejected last time confirms it (probe-to-probe scatter is ~20 %).
+K_RECAL_CONFIRM_TOL = 0.25
+
 #: Heartbeat staleness bounds (inject_calibration.DEFAULT_CORR_FAST_MAX_AGE_S
 #: / DEFAULT_SEARCH_MAX_AGE_S).
 CORR_FAST_MAX_AGE_S = 30.0
@@ -947,8 +951,25 @@ class InjectBot:
             entry = self._get_calibration_entry(dm, width)
             new_k = float((entry or {}).get("K") or 0)
             factor = cfg.k_recal_max_change_factor
+            # A jump that REPRODUCES the K this guard rejected last time is a
+            # real change (or the previous K was the poisoned one), not a
+            # one-off railed probe: accept it. Without this the guard anchors
+            # on a bad K forever -- 2026-12-04 dm0500@w0064 kept K 178k and
+            # rejected the correct 783k, so its science shots fired 2.7-4.1x
+            # brighter than their target S/N.
+            pending_k = float((prev_entry or {}).get("rejected_K") or 0)
+            confirmed = (
+                pending_k > 0 and new_k > 0
+                and abs(new_k / pending_k - 1.0) <= K_RECAL_CONFIRM_TOL
+            )
+            if confirmed and info["recalibrated"]:
+                LOG.warning(
+                    "K recal for %s ACCEPTED on repeat: K %.0f -> %.0f "
+                    "reproduces the previously rejected %.0f",
+                    bucket, prev_k, new_k, pending_k)
+                info["recal_confirmed_repeat"] = True
             if (
-                info["recalibrated"] and factor > 0
+                info["recalibrated"] and factor > 0 and not confirmed
                 and prev_entry is not None and prev_k > 0 and new_k > 0
                 and (new_k > prev_k * factor or new_k < prev_k / factor)
             ):
@@ -965,6 +986,9 @@ class InjectBot:
                 restored = dict(prev_entry)
                 restored["last_calibrated_at_unix"] = now
                 restored["actor"] = "inject_bot_recal_guard"
+                # remembered so a repeat probe that agrees can be accepted
+                restored["rejected_K"] = new_k
+                restored["rejected_at_unix"] = now
                 try:
                     self._get_store().put_dict(
                         SNR_CALIBRATION_PREFIX + bucket, restored)
