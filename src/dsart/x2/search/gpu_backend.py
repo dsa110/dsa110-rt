@@ -591,6 +591,13 @@ class GpuBackend:
                         cc = dict(p.csr)
                         cc["smax"] = c["smax"]
                         p.k1passes.append((f0, f1, sh, g, cc))
+                else:
+                    # private pass dicts: the KB K1 caches its packed per-entry table in the
+                    # dict keyed by c_v's data_ptr (k1_staged.kb_meta); c_a must neither
+                    # overwrite the LIVE dicts' table nor hit a stale one at a reused address
+                    p.csr = {k: v for k, v in x.csr.items() if k != "_kb_meta"}
+                    p.k1passes = [(f0, f1, sh, g, {k: v for k, v in c.items() if k != "_kb_meta"})
+                                  for f0, f1, sh, g, c in x.k1passes]
                 out.append(p)
             ms = dc_restored(st.mask_scaled)
             out[0].mask_scaled = torch.as_tensor(ms, device=self.dev)
@@ -625,13 +632,18 @@ class GpuBackend:
         x = self.dm[spec.d]
         S, n_rows, rb = raw.shape
         R = n_rows + 1
-        codes = torch.zeros((S, int(x.codes.shape[1]), R, 2), dtype=torch.int8, device=self.dev)
-        vld = torch.zeros((S, R), dtype=torch.uint8, device=self.dev)
-        nod = torch.zeros((S,), dtype=torch.int64, device=self.dev)
+        N = self.eng.cfg.n_grid
+        with _OnStream(self.low):
+            # allocate + zero ON the low stream: torch pool streams are non-blocking, so a
+            # zero-fill on the caller's (default) stream is unordered with the k0 / image
+            # kernels below and a reused block could be zeroed after they write it
+            codes = torch.zeros((S, int(x.codes.shape[1]), R, 2), dtype=torch.int8,
+                                device=self.dev)
+            vld = torch.zeros((S, R), dtype=torch.uint8, device=self.dev)
+            nod = torch.zeros((S,), dtype=torch.int64, device=self.dev)
         priv = _DmDev()
         priv.__dict__.update(x.__dict__)
         priv.codes = codes
-        N = self.eng.cfg.n_grid
         with _OnStream(self.low):
             draw = torch.from_numpy(np.ascontiguousarray(raw)).to(self.dev)
             dval = torch.from_numpy(np.ascontiguousarray(valid, dtype=np.uint8)).to(self.dev)
@@ -654,7 +666,8 @@ class GpuBackend:
                  if centre_pix is not None else None)
         for r0 in range(t_lo, t_hi, batch_rows):
             n = min(batch_rows, t_hi - r0)
-            ring = torch.zeros((n, spec.n_fdm, N * N), dtype=torch.float16, device=self.dev)
+            with _OnStream(self.low):            # (see codes above: same stream as the writes)
+                ring = torch.zeros((n, spec.n_fdm, N * N), dtype=torch.float16, device=self.dev)
             # a private n-row ring: row r lands in slot r % n; roll back to row order
             if privs is None:
                 self._image_batch(st, priv, r0, n, self.low, ring, n)

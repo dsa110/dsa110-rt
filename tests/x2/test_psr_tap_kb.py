@@ -466,7 +466,13 @@ def test_kb_psrtap_cpu_rows_match_float64_reference(tmp_path, kname):
     assert meta["n_slots"] == tap.n_slots and meta["owner_id"] == "kbtest-owner"
     dec = sky.decoded_block(0, 0, 3 * spec.hop, spec.n_stream, V)
     P = ref_phasor(pos, kern, [(r, c)], N)[:, :, 0]                   # [S, V]
-    scale = eng.states[0].image_scale
+    # a weighted CSR gives the engine a per-pixel noise-flattening scale (K4-MAP:
+    # mask_scaled = mask * pix); the tap uses it at the job pixel (bilinear), and
+    # test_kb_tap_sum_reproduces_engine_image pins that against the engine image
+    from dsart.x2.psr.tap import DmTapGeom
+    g = DmTapGeom.build(eng.states[0])
+    rat = g.ratio_at(np.array([[r, c]]))
+    scale = g.image_scale * (1.0 if rat is None else float(rat[0]))
     for s in (0, 9, 31, 63):
         ref = (dec[s] * P[s][None, :]).real.sum(axis=1) * scale / N ** 2
         np.testing.assert_allclose(fil[:, s], ref, rtol=1e-4, atol=2e-5 * np.abs(ref).max())

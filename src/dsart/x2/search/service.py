@@ -1030,6 +1030,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             emitter.stop()
         if retention is not None:
             retention.stop()
+        try:
+            eng.close()                  # drain prefetch / streaming jobs + copy pool (PLAN §2 O2)
+        except Exception:  # noqa: BLE001 - shutdown path
+            _LOG.exception("x2 half %d: engine close", half)
     return 0
 
 
