@@ -451,11 +451,13 @@ def test_search_args_match_the_yaml_blocks(env):
             assert ha == hn
             toks = shlex.split(ha)
             assert toks[:2] == want, host
-            # a per-node gridkern A/B (RESULTS §6) may append kernel / annulus flags only
+            # a per-node gridkern A/B (RESULTS §6) may append kernel / annulus / host-timing
+            # flags only
             extra = toks[2:]
             assert len(extra) % 2 == 0 and all(
                 f in ("--owner-kernel", "--owner-kernel-support", "--owner-kernel-beta",
-                      "--annulus") for f in extra[0::2]), (host, extra)
+                      "--annulus", "--gil-switch-ms", "--stream-poll-ms",
+                      "--stream-max-sleep-ms") for f in extra[0::2]), (host, extra)
     rx = next(r for r in sr["routines"] if r["name"] == "search_rx")
     cf = next(r for r in env["rendered"]["pipeline_rt"]["routines"] if r["name"] == "corr_fast")
     assert opr.routine_arg(sr, "search_rx", "--port-base") == \

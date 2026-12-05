@@ -62,9 +62,21 @@ def test_defaults_are_todays_search(monkeypatch):
     assert xs.owner_kernel_from_args(ns) is NEAREST
     assert ns.annulus == "off" and ns.annulus_dir == xs.DEFAULT_ANNULUS_DIR
     for f in ("fetch_threads", "fetch_chunks", "prefetch_next", "dm_order", "layer1_device",
+              "stream_poll_ms", "stream_max_sleep_ms", "gil_switch_ms",
               "annulus_n1", "annulus_r_px"):
         assert getattr(ns, f) is None, f                 # unset: the dataclass default stands
     assert xs.engine_config_from_args(ns) == EngineConfig()
+    assert (EngineConfig().stream_poll_ms, EngineConfig().stream_max_sleep_ms) == (1.0, 4.0)
+
+
+def test_gil_and_stream_poll_flags(monkeypatch):
+    """RESULTS §6.3: the copy threads' numpy under the GIL stalls the cycle thread; the
+    poll cadence and the switch interval are per-host knobs (hostargs)."""
+    ns = _parse(REQ + ["--stream-poll-ms", "4", "--stream-max-sleep-ms", "16",
+                       "--gil-switch-ms", "0.5"], monkeypatch)
+    cfg = xs.engine_config_from_args(ns)
+    assert (cfg.stream_poll_ms, cfg.stream_max_sleep_ms) == (4.0, 16.0)
+    assert ns.gil_switch_ms == 0.5                       # applied by main, not EngineConfig
 
 
 def test_flags_fill_engine_config(monkeypatch):
@@ -96,7 +108,9 @@ def test_flags_fill_engine_config(monkeypatch):
 
 @pytest.mark.parametrize("bad", [["--fetch-chunks", "0"], ["--fetch-threads", "x"],
                                  ["--annulus-r-px", "-3"], ["--owner-kernel", "gauss"],
-                                 ["--dm-order", "random"], ["--annulus", "on"]])
+                                 ["--dm-order", "random"], ["--annulus", "on"],
+                                 ["--gil-switch-ms", "0"], ["--stream-poll-ms", "-1"],
+                                 ["--stream-max-sleep-ms", "nan"]])
 def test_bad_flags_exit_2(bad, monkeypatch):
     with pytest.raises(SystemExit) as e:
         _parse(REQ + bad, monkeypatch)

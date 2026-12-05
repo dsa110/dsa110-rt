@@ -142,6 +142,11 @@ class EngineConfig:
     prefetch_next: bool = False              # O2: copy cycle k+1's rows while cycle k runs
     dm_order: str = "tier"                   # O3: "tier" (tier A first) | "ready" (copy landed first)
     layer1_device: bool = False              # O4: Layer-1 update on the device (no A->B D2H)
+    # O2 streaming prefetch: the lead chunk's ring-poll sleep bounds (ms). Every poll and
+    # copy increment is numpy under the GIL, which the cycle thread then waits for
+    # (RESULTS §6.3); slower polling = fewer, larger increments, same bytes.
+    stream_poll_ms: float = 1.0
+    stream_max_sleep_ms: float = 4.0
     # ---- Phase R (gridkern/PLAN.md §4): fan-beam annulus outside the box
     annulus_mode: str = "off"                # "off" | "shadow" (detect + log) | "emit" (to C1)
     annulus_n1: int = 2048                   # 1-D grid cells at 45" output sampling
@@ -572,9 +577,8 @@ class OwnerEngine:
             job.futs.append(pool.submit(self._copy_chunk, job, s0, s1, ranged))
         return job
 
-    # streaming prefetch: polling cadence bounds, smallest increment, give-up bound
-    STREAM_POLL_S = 0.001
-    STREAM_MAX_SLEEP_S = 0.004
+    # streaming prefetch: smallest increment, give-up bound (polling cadence: EngineConfig
+    # stream_poll_ms / stream_max_sleep_ms)
     STREAM_MIN_FRAC = 1.0 / 16.0
     STREAM_GIVE_UP_S = 10.0
 
@@ -701,7 +705,8 @@ class OwnerEngine:
                 w = (sdone < n) & (av_all < n)
                 need = (int((np.minimum(n, sdone + self._stream_step(sdone, n)) - av_all)[w].min())
                         if w.any() else 1)
-                time.sleep(min(max(self.STREAM_POLL_S, need * row_s), self.STREAM_MAX_SLEEP_S))
+                time.sleep(min(max(1e-3 * self.cfg.stream_poll_ms, need * row_s),
+                               1e-3 * self.cfg.stream_max_sleep_ms))
             else:
                 with cond:
                     if job.avail is not None and np.array_equal(job.avail[s0:s1], av) \
@@ -985,6 +990,8 @@ class OwnerEngine:
         out = dict(fetch_threads=int(cfg.fetch_threads), fetch_chunks=int(cfg.fetch_chunks),
                    prefetch_next=bool(cfg.prefetch_next), dm_order=str(cfg.dm_order),
                    layer1_device=bool(cfg.layer1_device),
+                   stream_poll_ms=float(cfg.stream_poll_ms),
+                   stream_max_sleep_ms=float(cfg.stream_max_sleep_ms),
                    ring_stream_ranges=self._ring_streams(),
                    prefetch_streaming=bool(cfg.prefetch_next and self._can_stream()),
                    prefetch_pending=len(self._pending))

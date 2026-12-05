@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -484,7 +485,8 @@ def _kbring_mon(svc: OwnerService) -> dict:
                    fetch_chunks=int(getattr(cfg, "fetch_chunks", 1)),
                    prefetch_next=bool(getattr(cfg, "prefetch_next", False)),
                    dm_order=str(getattr(cfg, "dm_order", "tier")),
-                   layer1_device=bool(getattr(cfg, "layer1_device", False)))
+                   layer1_device=bool(getattr(cfg, "layer1_device", False)),
+                   gil_switch_ms=round(1e3 * sys.getswitchinterval(), 3))
     overlap.update(_status_call(eng, "overlap_status"))
     annulus = dict(mode=str(getattr(cfg, "annulus_mode", "off")))
     req = getattr(svc, "annulus_requested", None)
@@ -620,6 +622,16 @@ def _positive_int(v: str) -> int:
     return x
 
 
+def _positive_float(v: str) -> float:
+    try:
+        x = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{v!r} is not a number") from None
+    if not (np.isfinite(x) and x > 0):
+        raise argparse.ArgumentTypeError(f"{x} must be > 0")
+    return x
+
+
 def _r_px_arg(v: str) -> Optional[float]:
     """``auto`` (None: the 10 % primary-beam point) or a radius > 0 in pixels."""
     s = str(v).strip().lower()
@@ -662,6 +674,16 @@ def add_kbring_arguments(p: argparse.ArgumentParser) -> None:
                         "(O3; unset = tier)")
     o.add_argument("--layer1-device", action=argparse.BooleanOptionalAction, default=None,
                    help="Layer-1 update on the device, no A->B D2H (O4; unset = off)")
+    o.add_argument("--stream-poll-ms", type=_positive_float, default=None,
+                   help="streaming prefetch: the lead chunk's shortest ring-poll sleep "
+                        "(unset = EngineConfig, 1 ms)")
+    o.add_argument("--stream-max-sleep-ms", type=_positive_float, default=None,
+                   help="streaming prefetch: the lead chunk's longest ring-poll sleep "
+                        "(unset = EngineConfig, 4 ms)")
+    o.add_argument("--gil-switch-ms", type=_positive_float, default=None,
+                   help="sys.setswitchinterval for this process: bounds how long the cycle "
+                        "thread waits for the GIL behind the copy threads (unset = Python's "
+                        "5 ms)")
     r = p.add_argument_group("fan-beam annulus (gridkern/PLAN.md Phase R)")
     r.add_argument("--annulus", default="off", choices=ANNULUS_MODES,
                    help="off (today); shadow = detect + log (node log, JSONL under "
@@ -687,7 +709,8 @@ def owner_kernel_from_args(a):
 
 #: EngineConfig fields set from the Phase O / R flags when given (unset = the dataclass default).
 _ENGINE_FLAG_FIELDS = ("fetch_threads", "fetch_chunks", "prefetch_next", "dm_order",
-                       "layer1_device", "annulus_n1", "annulus_r_px")
+                       "layer1_device", "stream_poll_ms", "stream_max_sleep_ms",
+                       "annulus_n1", "annulus_r_px")
 
 
 def engine_config_from_args(a, **base):
@@ -1014,6 +1037,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         _LOG.info("x2 half %d: gc not frozen (%s=%r); collector pauses timed in mon 'gc'",
                   half, FREEZE_ENV, os.environ.get(FREEZE_ENV, ""))
+    if a.gil_switch_ms is not None:
+        sys.setswitchinterval(1e-3 * a.gil_switch_ms)
+    _LOG.info("x2 half %d: GIL switch interval %.2f ms (%s); stream poll %.1f-%.1f ms", half,
+              1e3 * sys.getswitchinterval(),
+              "--gil-switch-ms" if a.gil_switch_ms is not None else "Python default",
+              cfg.stream_poll_ms, cfg.stream_max_sleep_ms)
     mon = MonThread(svc, opoint=a.opoint, put=_etcd_put(), interval_s=a.mon_interval_s)
     mon.start()
     tap, tap_link = (start_psr_tap(svc, a, node=node, geom=geom, clock=clock)
