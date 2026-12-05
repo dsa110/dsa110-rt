@@ -33,6 +33,12 @@ class _DmDev:
     pass
 
 
+def _alloc_pinned(nbytes: int) -> tuple:
+    """``StagingSlots`` allocator: a pinned uint8 tensor and its numpy view."""
+    t = torch.empty(int(nbytes), dtype=torch.uint8, pin_memory=True)
+    return t, t.numpy()
+
+
 class _OnStream:
     """``torch.cuda.stream(s)`` without its per-entry ``torch.cuda.is_available()``
     (a device-count query, ~0.1 ms: hundreds per cycle)."""
@@ -78,14 +84,13 @@ class GpuBackend:
 
         cfg = self.eng.cfg
         # pinned staging at its largest (the first cycle's window, R_s - 1 rows):
-        # cudaHostAlloc of ~100 MB per DM took ~1 s inside cycle 0
-        rb = getattr(self.eng.ring, "row_bytes", None)
-        if rb:
+        # cudaHostAlloc of ~100 MB per DM took ~1 s inside cycle 0. With
+        # prefetch_next (PLAN §2 O2) a second slot of one hop (the steady-state
+        # window; a reload after a gap takes the big slot)
+        if getattr(self.eng.ring, "wait_window_into", None) is not None:
             for d, x in self.dm.items():
-                st = self.eng.states[d]
-                size = st.spec.n_stream * int(st.R_s) * int(rb)
-                if x.pinned is None or x.pinned.numel() < size:
-                    x.pinned = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+                for i, nb in enumerate(self.eng.staging_sizes(self.eng.states[d])[:x.stage.n]):
+                    x.stage.ensure(i, nb)
         m = get_module()
         for name in ("k0_f2_tile2", "k0_f2_valid", "k0_unpack_cint8", "k23v2p_256",
                      "k23v2_256", "k23_fused_256", "l1_clipstd", "clipstd_rows"):
@@ -161,7 +166,11 @@ class GpuBackend:
         x.bits = torch.as_tensor([getattr(f, "bits", 8) for f in fm.per_stream],
                                  dtype=torch.int32, device=self.dev)
         x.row_bytes = fm.row_bytes
-        x.pinned: Optional[torch.Tensor] = None
+        x.pinned: Optional[torch.Tensor] = None       # k0's own copy (rings without *_into)
+        x.pinned_ev = None
+        # ring -> pinned staging slots (PLAN §2 O2: two with prefetch_next)
+        from .overlap import StagingSlots
+        x.stage = StagingSlots(_alloc_pinned, n_slots=2 if cfg.prefetch_next else 1)
         x.tap = torch.as_tensor(st.tap_pixels, dtype=torch.long, device=self.dev)
         return x
 
@@ -188,46 +197,72 @@ class GpuBackend:
         return _ptr(t)
 
     # ------------------------------------------------------------------
+    def staging_slots(self, st):
+        """The DM's pinned staging slots (:class:`~dsart.x2.search.overlap.StagingSlots`):
+        the ring copies straight into a slot (``RingV4Source.wait_window_into``), :meth:`k0`
+        H2Ds from it without a copy and returns the event the slot's next writer waits for."""
+        return self.dm[st.spec.d].stage
+
     def staging(self, st, n: int, row_bytes: int) -> np.ndarray:
-        """The DM's pinned host staging as ``uint8 [S, n, row_bytes]`` (after
-        the previous H2D from it finished): the ring copies straight into it
-        (``RingV4Source.wait_window_into``) and :meth:`k0` skips its copy."""
-        x = self.dm[st.spec.d]
+        """Slot 0 as ``uint8 [S, n, row_bytes]`` after its last H2D finished (the
+        pre-Phase-O single-buffer API; the engine uses :meth:`staging_slots`)."""
         S = st.spec.n_stream
         size = S * int(n) * int(row_bytes)
-        if getattr(x, "pinned_ev", None) is not None:
-            x.pinned_ev.synchronize()
-            x.pinned_ev = None
-        if x.pinned is None or x.pinned.numel() < size:
-            x.pinned = torch.empty(size, dtype=torch.uint8, pin_memory=True)
-        return x.pinned[:size].numpy().reshape(S, int(n), int(row_bytes))
+        return self.dm[st.spec.d].stage.view(0, size).reshape(S, int(n), int(row_bytes))
 
-    def k0(self, st, raw: np.ndarray, valid: np.ndarray, start: int) -> None:
-        """H2D (copy stream, pinned) + K0 unpack into the device code ring."""
-        from .kernels_cuda import get_module
-
+    def h2d_ahead(self, st, raw: np.ndarray, valid: np.ndarray):
+        """PLAN §2 O2: enqueue the H2D of a window that already landed in a staging slot
+        NOW (copy stream; e.g. cycle k + 1's prefetched rows while cycle k decodes), so
+        :meth:`k0` (``pre=``) launches K0 without waiting for it. Returns the handle
+        ``(draw, dval, start event, end event)`` (None when ``raw`` is not a staging
+        slot). Device buffers come from the copy stream's cached blocks (the previous
+        cycle's H2D buffers, free by then)."""
         x = self.dm[st.spec.d]
         S, n, rb = raw.shape
-        staged = (x.pinned is not None and raw.flags["C_CONTIGUOUS"]
-                  and raw.ctypes.data == x.pinned.data_ptr())
-        if getattr(x, "pinned_ev", None) is not None:
-            x.pinned_ev.synchronize()                 # previous H2D done with the buffer
-        if staged:
-            hraw = x.pinned[:raw.size].view(S, n, rb)     # the ring copied into it already
-        else:
-            if x.pinned is None or x.pinned.numel() < raw.size:
-                x.pinned = torch.empty(raw.size, dtype=torch.uint8, pin_memory=True)
-            hraw = x.pinned[:raw.size].view(S, n, rb)
-            hraw.copy_(torch.from_numpy(np.ascontiguousarray(raw)))
-        hval = torch.from_numpy(np.ascontiguousarray(valid, dtype=np.uint8))
+        slot = x.stage.slot_of(raw.ctypes.data) if raw.flags["C_CONTIGUOUS"] else None
+        if slot is None:
+            return None
+        hraw = x.stage.bufs[slot][0][:raw.size].view(S, n, rb)
+        return self._h2d(hraw, valid)
+
+    def _h2d(self, hraw: torch.Tensor, valid: np.ndarray) -> tuple:
+        # validity pinned too: a pageable H2D may serialise the host with the copy stream
+        hval = torch.from_numpy(np.ascontiguousarray(valid, dtype=np.uint8)).pin_memory()
         with _OnStream(self.copy):
             h0 = self._ev(self.copy)
             draw = hraw.to(self.dev, non_blocking=True)
             dval = hval.to(self.dev, non_blocking=True)
             ev = torch.cuda.Event(enable_timing=True)
             ev.record(self.copy)
+        return draw, dval, h0, ev
+
+    def k0(self, st, raw: np.ndarray, valid: np.ndarray, start: int, pre=None):
+        """H2D (copy stream, pinned) + K0 unpack into the device code ring. Returns the
+        H2D's end event: a staging slot ``raw`` came from may be rewritten after it.
+        ``pre``: the :meth:`h2d_ahead` handle of exactly this ``raw`` (H2D already
+        enqueued)."""
+        from .kernels_cuda import get_module
+
+        x = self.dm[st.spec.d]
+        S, n, rb = raw.shape
+        slot = x.stage.slot_of(raw.ctypes.data) if raw.flags["C_CONTIGUOUS"] else None
+        if pre is not None:
+            draw, dval, h0, ev = pre
+        else:
+            if slot is not None:
+                hraw = x.stage.bufs[slot][0][:raw.size].view(S, n, rb)   # the ring copied into it
+            else:
+                if x.pinned_ev is not None:
+                    x.pinned_ev.synchronize()             # previous H2D done with the buffer
+                    x.pinned_ev = None
+                if x.pinned is None or x.pinned.numel() < raw.size:
+                    x.pinned = torch.empty(raw.size, dtype=torch.uint8, pin_memory=True)
+                hraw = x.pinned[:raw.size].view(S, n, rb)
+                hraw.copy_(torch.from_numpy(np.ascontiguousarray(raw)))
+            draw, dval, h0, ev = self._h2d(hraw, valid)
+            if slot is None:
+                x.pinned_ev = ev
         self._mark(st.spec.d, "h2d", h0, ev)
-        x.pinned_ev = ev
         self.compute.wait_event(ev)
         mod = get_module()
         # torch work (K0's scratch zero-fill) must be on the compute stream too
@@ -247,6 +282,7 @@ class GpuBackend:
         self._mark(st.spec.d, "k0", k0a, self._ev(self.compute))
         draw.record_stream(self.compute)
         dval.record_stream(self.compute)
+        return ev
 
     # ------------------------------------------------------------------
     def _image_batch(self, st, x, r0: int, n: int, stream, ring: torch.Tensor,

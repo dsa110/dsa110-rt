@@ -82,6 +82,20 @@ class CycleScheduler:
             return None
         return int(min((wp(s.d) - s.max_neg) // s.hop for s in self.plan.dms)) - 1
 
+    def peek_next(self, k_done: int) -> int:
+        """Non-blocking, no side effects: the cycle :meth:`next_cycle` would hand out
+        after ``k_done`` were its rows released now -- ``k_done + 1``, or the target of
+        a lag-recovery seek / start-up re-anchor when the newest released cycle is more
+        than ``max_lag_cycles`` ahead. The engine's cross-cycle prefetch (PLAN §2 O2)
+        copies ahead only when this is ``k_done + 1``."""
+        nxt = int(k_done) + 1
+        if self.k is None or int(k_done) != self.k:
+            return nxt
+        ready = self._ready_cycle()
+        if ready is not None and ready - nxt > self.max_lag:
+            return int(ready)
+        return nxt
+
     def next_cycle(self, *, poll_s: float = 0.002, timeout_s: Optional[float] = None) -> int:
         t_end = None if timeout_s is None else time.monotonic() + float(timeout_s)
         while True:
@@ -159,14 +173,17 @@ class PrimeRing:
     def wait_window(self, d, t_first, n_rows, timeout_s=None):
         return self.wait_window_into(d, t_first, n_rows, out=None, timeout_s=timeout_s)
 
-    def wait_window_into(self, d, t_first, n_rows, *, out=None, timeout_s=None):
+    supports_stream_ranges = True                 # PLAN §2 O1 chunked copies
+
+    def wait_window_into(self, d, t_first, n_rows, *, out=None, timeout_s=None, streams=None):
         pool = self.pool[d]
         S, n_pool, rb = pool.shape
+        s0, s1 = (0, S) if streams is None else (int(streams[0]), int(streams[1]))
         if out is None:
-            out = np.empty((S, n_rows, self.row_bytes), np.uint8)
+            out = np.empty((s1 - s0, n_rows, self.row_bytes), np.uint8)
         idx = (int(t_first) + np.arange(int(n_rows))) % n_pool
-        out[:, :n_rows, :rb] = pool[:, idx]
-        return out, np.ones((S, n_rows), bool)
+        out[:, :n_rows, :rb] = pool[s0:s1, idx]
+        return out, np.ones((s1 - s0, n_rows), bool)
 
     def counters(self):
         return {}
@@ -193,6 +210,8 @@ def prime_engine(oplan, inputs, cfg, *, cycles: int = 2) -> dict:
         walls.append(round(1e3 * (time.monotonic() - t), 1))
     if twin._gpu is not None:
         twin._gpu.pop_gpu_ms()
+    if hasattr(twin, "close"):
+        twin.close()                     # its prefetched copies + copy pool (PLAN §2 O2)
     del twin
     gc.collect()
     try:
@@ -368,6 +387,10 @@ class OwnerService:
         self.sid = int(search_node_id)
         self.g = int(gpu_half)
         self.sched = CycleScheduler(engine.plan, engine.ring, max_lag_cycles=max_lag_cycles)
+        # PLAN §2 O2: the engine prefetches cycle k + 1 only when the scheduler
+        # would hand out exactly k + 1 (not a seek target)
+        if hasattr(engine, "next_cycle_hint"):
+            engine.next_cycle_hint = self.sched.peek_next
         self.c1 = c1_pool
         self.emit = emit
         self.cutout = cutout
