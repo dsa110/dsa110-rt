@@ -38,6 +38,12 @@ __all__ = [
     "ref_filter_bank",
     "ref_decode",
     "ref_grid_dedispersed",
+    "value_uv_cells",
+    "ref_kb_entries",
+    "kb_entries_from_uv",
+    "ref_owner_csr",
+    "full_plane_entries",
+    "ref_noise_map",
     "ref_image",
     "ref_edge_mask",
     "ref_sigma_clipped_std",
@@ -117,9 +123,26 @@ def ref_decode(re: np.ndarray, im: np.ndarray, c_v: np.ndarray, offset: float) -
             + 1j * (np.asarray(im, np.float64) + offset) * c)
 
 
+def _as_entries(cells_s) -> tuple:
+    """One stream's gridding entries ``(value idx [E], full-plane cell [E],
+    weight [E] float64 | None)`` from either a ``[V]`` cell map (one cell per
+    value, ``-1`` = unused; weight None = 1) or an ``(vidx, cell, weight)``
+    tuple (multi-cell owner kernels, gridkern PLAN K6)."""
+    if isinstance(cells_s, tuple):
+        vidx, cel, wt = cells_s
+        vidx = np.asarray(vidx, dtype=np.int64)
+        cel = np.asarray(cel, dtype=np.int64)
+        wt = None if wt is None else np.asarray(wt, dtype=np.float64)
+        ok = cel >= 0
+        return vidx[ok], cel[ok], (None if wt is None else wt[ok])
+    cel = np.asarray(cells_s, dtype=np.int64)
+    use = np.nonzero(cel >= 0)[0]
+    return use, cel[use], None
+
+
 def ref_grid_dedispersed(
     values: Sequence[np.ndarray],
-    cells: Sequence[np.ndarray],
+    cells: Sequence,
     shifts: np.ndarray,
     *,
     row0: int,
@@ -131,8 +154,11 @@ def ref_grid_dedispersed(
     Args:
         values: per stream ``[T_s, V_s]`` complex decoded values; row ``i``
             is absolute stream row ``row0 + i``.
-        cells: per stream ``[V_s]`` full-plane linear cell (``u*N + w``),
-            ``-1`` = unused.
+        cells: per stream either ``[V_s]`` full-plane linear cell
+            (``u*N + w``, ``-1`` = unused; today's one cell per value) or an
+            entry tuple ``(vidx [E], cell [E], weight [E] | None)``: value
+            ``vidx[e]`` is added at ``cell[e]`` times ``weight[e]`` (an owner
+            kernel's footprint, e.g. :func:`ref_kb_entries`).
         shifts: ``[F, S]``; out row ``t`` of fine DM ``f`` reads stream ``s``
             at absolute row ``t - shifts[f, s]`` (zero outside the data).
         out_rows: absolute output rows.
@@ -142,26 +168,243 @@ def ref_grid_dedispersed(
     G = np.zeros((F, out_rows.size, n_grid * n_grid), dtype=np.complex128)
     for s in range(S):
         val = np.asarray(values[s])
-        cel = np.asarray(cells[s], dtype=np.int64)
-        use = np.nonzero(cel >= 0)[0]
+        use, cel, wt = _as_entries(cells[s])
         for f in range(F):
             src = out_rows - int(shifts[f, s]) - int(row0)
             ok = (src >= 0) & (src < val.shape[0])
             ti = np.nonzero(ok)[0]
             if ti.size == 0 or use.size == 0:
                 continue
-            blk = val[src[ti]][:, use]                              # [nt, nv]
+            blk = val[src[ti]][:, use]                              # [nt, ne]
+            if wt is not None:
+                blk = blk * wt[None, :]
             tt = np.repeat(ti, use.size)
-            cc = np.tile(cel[use], ti.size)
+            cc = np.tile(cel, ti.size)
             np.add.at(G[f], (tt, cc), blk.reshape(-1))
     return G.reshape(F, out_rows.size, n_grid, n_grid)
 
 
-def ref_edge_mask(n_grid: int, kernel_support: int = 1) -> np.ndarray:
-    """Today's multiplicative edge mask (float64, carries the sign flip)."""
+# ---------------------------------------------------------------------------
+# owner kernels (gridkern PLAN K1/K6): exact uv, KB footprints, the half-plane
+# fold, the exact noise map -- float64 references, independent of owner_kernel.py
+# ---------------------------------------------------------------------------
+
+
+def value_uv_cells(vm) -> List[tuple]:
+    """Per stream ``(row_f [V], col_f [V])`` float64: the EXACT grid position of
+    each value in array-index cells (uv = 0 at ``N // 2``), the
+    ``grid.baseline_grid._cells`` arithmetic without ``np.rint`` (F20
+    negation, class-mean E/N, sub-band centre frequency). ``np.rint`` of it is
+    the wire map's ``cell_row`` / ``cell_col``. Baselines value maps only (a
+    gridded value is already a cell: returned as integers)."""
+    N = int(vm.n_grid)
+    half = N // 2
+    out = []
+    if getattr(vm, "value_uv", None) is not None:                 # precomputed / synthetic maps
+        return [(np.asarray(r, np.float64), np.asarray(c, np.float64)) for r, c in vm.value_uv]
+    if getattr(vm, "kind", "baselines") == "gridded" or getattr(vm, "classes", None) is None:
+        for sv in vm.streams:
+            out.append((np.asarray(sv.cell_row, np.float64), np.asarray(sv.cell_col, np.float64)))
+        return out
+    from ...grid.baseline_grid import _chgroup_nu_GHz
+    from ...grid.sparsity_pattern import SPEED_OF_LIGHT_M_PER_S
+
+    cu = np.asarray(vm.classes.class_uvw_m[:, 0], np.float64)
+    cv = np.asarray(vm.classes.class_uvw_m[:, 1], np.float64)
+    for sv in vm.streams:
+        nu = _chgroup_nu_GHz(int(sv.chgroup), int(vm.chan_sum_factor))
+        per = nu.size // int(vm.n_sub)
+        s = int(sv.sub_band)
+        nu_c = float(nu[s * per:(s + 1) * per].mean())
+        lam = SPEED_OF_LIGHT_M_PER_S / (nu_c * 1e9)
+        cid = np.asarray(sv.class_id, np.int64)
+        col = -cu[cid] / lam / float(vm.cell_lambda) + half
+        row = -cv[cid] / lam / float(vm.cell_lambda) + half
+        out.append((row, col))
+    return out
+
+
+def _kb_axis(x: np.ndarray, width: float, beta: float) -> tuple:
+    """Per value: the integer cells within ``width / 2`` of ``x`` and their KB
+    weights ``I0(beta sqrt(1 - (2 d / W)^2))`` normalised to sum 1 ->
+    ``(cells [V, K], w [V, K])`` (unused slots w = 0, cell = -1)."""
+    x = np.asarray(x, np.float64)
+    h = 0.5 * float(width)
+    K = int(np.ceil(float(width))) + 1
+    c0 = np.floor(x - h).astype(np.int64)                         # first candidate cell
+    cells = c0[:, None] + np.arange(K + 1)[None, :]
+    d = np.abs(cells - x[:, None])
+    inside = d < h
+    arg = np.clip(1.0 - (d / h) ** 2, 0.0, None)
+    w = np.where(inside, np.i0(float(beta) * np.sqrt(arg)), 0.0)
+    w = w / w.sum(axis=1, keepdims=True)
+    return np.where(inside, cells, -1), w
+
+
+def ref_kb_entries(vm, kernel=None, *, uv: Optional[List[tuple]] = None) -> List[tuple]:
+    """Per stream the owner gridding entries ``(vidx, full-plane cell, weight)``
+    of ``kernel`` (``owner_kernel.OwnerKernel``; None / nearest = the wire
+    map's own cell, weight None): separable KB over the cells within W/2 of the
+    exact position (:func:`value_uv_cells`), ``w_u * w_v``, each axis summing
+    to 1; cells off the grid are dropped (none for the DSA-110 core).
+    Feed to :func:`ref_grid_dedispersed` / :func:`ref_owner_csr`."""
+    N = int(vm.n_grid)
+    if kernel is None or getattr(kernel, "is_nearest", True):
+        out = []
+        for sv in vm.streams:
+            r = np.asarray(sv.cell_row, np.int64)
+            c = np.asarray(sv.cell_col, np.int64)
+            out.append((np.arange(r.size), r * N + c, None))
+        return out
+    return kb_entries_from_uv(uv if uv is not None else value_uv_cells(vm), kernel, n_grid=N)
+
+
+def kb_entries_from_uv(uv: Sequence[tuple], kernel, *, n_grid: int) -> List[tuple]:
+    """:func:`ref_kb_entries` from explicit per-stream exact positions
+    ``(row_f [V], col_f [V])`` (array-index cells; NaN = unused value)."""
+    N = int(n_grid)
+    bu, bv = kernel.betas()
+    out = []
+    for row_f, col_f in uv:
+        row_f = np.asarray(row_f, np.float64)
+        col_f = np.asarray(col_f, np.float64)
+        bad = ~(np.isfinite(row_f) & np.isfinite(col_f))
+        row_f = np.where(bad, -1e6, row_f)                         # -> off-grid, dropped
+        col_f = np.where(bad, -1e6, col_f)
+        cr, wr = _kb_axis(row_f, kernel.wv, bv)                   # rows = v axis
+        cc, wc = _kb_axis(col_f, kernel.wu, bu)                   # cols = u axis
+        V = row_f.size
+        vidx = np.repeat(np.arange(V), cr.shape[1] * cc.shape[1])
+        rr = np.repeat(cr, cc.shape[1], axis=1).reshape(-1)
+        ccc = np.tile(cc, (1, cr.shape[1])).reshape(-1)
+        ww = (wr[:, :, None] * wc[:, None, :]).reshape(-1)
+        ok = (rr >= 0) & (ccc >= 0) & (rr < N) & (ccc < N) & (ww > 0)
+        out.append((vidx[ok], rr[ok] * N + ccc[ok], ww[ok]))
+    return out
+
+
+def ref_owner_csr(entries: Sequence[tuple], *, n_grid: int, fold: str = "col",
+                  weighted: bool = True, extra_id: str = ""):
+    """Half-plane owner CSR (``x2.search.csr.OwnerCsr``) from full-plane
+    weighted entries: a value at full-plane cell ``p`` (weight ``w``) enters
+    half-cell ``p`` directly when ``p`` is in the half plane and ``conj`` at the
+    mirror ``(-p) mod N`` when that is (``csr_from_value_cells`` / WS-P
+    ``build_owner_csr`` rule, applied per footprint cell); cells line-major,
+    entries ``(stream, conj, value)``. ``ent_weight`` carries ``w``
+    (float32), or None when ``weighted`` is False (nearest: today's CSR)."""
+    from ..search.csr import OwnerCsr, _pid
+
+    N = int(n_grid)
+    us, ws, ss, vs, cs, wts = [], [], [], [], [], []
+    for s, ent in enumerate(entries):
+        vidx, cel, wt = _as_entries(ent)
+        wt = np.ones(cel.size) if wt is None else wt
+        u, w = cel // N, cel % N
+        mu, mw = (N - u) % N, (N - w) % N
+        d = (w <= N // 2) if fold == "col" else (u <= N // 2)
+        m = (mw <= N // 2) if fold == "col" else (mu <= N // 2)
+        for sel, uu, ww_, cj in ((d, u, w, 0), (m, mu, mw, 1)):
+            us.append(uu[sel]); ws.append(ww_[sel]); vs.append(vidx[sel]); wts.append(wt[sel])
+            ss.append(np.full(int(sel.sum()), s)); cs.append(np.full(int(sel.sum()), cj))
+    u = np.concatenate(us).astype(np.int64)
+    w = np.concatenate(ws).astype(np.int64)
+    s = np.concatenate(ss).astype(np.int64)
+    v = np.concatenate(vs).astype(np.int64)
+    c = np.concatenate(cs).astype(np.int64)
+    wt = np.concatenate(wts).astype(np.float64)
+    line, pos = (w, u) if fold == "col" else (u, w)
+    order = np.lexsort((v, c, s, pos, line))
+    u, w, s, v, c, wt = u[order], w[order], s[order], v[order], c[order], wt[order]
+    line, pos = (w, u) if fold == "col" else (u, w)
+    key = line * N + pos
+    starts = np.concatenate([[0], np.nonzero(np.diff(key))[0] + 1])
+    n_values = np.array([int(np.max(_as_entries(e)[0], initial=-1)) + 1 for e in entries],
+                        dtype=np.int32)
+    ew = wt.astype(np.float32) if weighted else None
+    pid = _pid(N, fold, u, w, s, v, c, wt if weighted else 0, extra_id)
+    return OwnerCsr(n_grid=N, n_stream=len(entries), n_values=n_values,
+                    cell_u=u[starts].astype(np.int32), cell_w=w[starts].astype(np.int32),
+                    cell_ptr=np.concatenate([starts, [key.size]]).astype(np.int32),
+                    ent_stream=s.astype(np.int32), ent_value=v.astype(np.int32),
+                    ent_conj=c.astype(np.int8), pattern_id=pid, fold=fold, ent_weight=ew,
+                    owner_id=pid if weighted else None)
+
+
+def full_plane_entries(csr) -> List[tuple]:
+    """Inverse of the Hermitian fold: per stream ``(vidx, full-plane cell,
+    weight | None)`` of a half-plane ``OwnerCsr`` (direct entries at their
+    cell, conj entries at the mirror; a footprint cell reached both ways --
+    the self-mirror lines -- counted once). ``Re(ifft2)`` of the result's grid
+    equals the CSR's half-plane image exactly."""
+    N = int(csr.n_grid)
+    ne = np.diff(np.asarray(csr.cell_ptr, np.int64))
+    u = np.repeat(np.asarray(csr.cell_u, np.int64), ne)
+    w = np.repeat(np.asarray(csr.cell_w, np.int64), ne)
+    cj = np.asarray(csr.ent_conj).astype(bool)
+    pu = np.where(cj, (N - u) % N, u)
+    pw = np.where(cj, (N - w) % N, w)
+    cel = pu * N + pw
+    s = np.asarray(csr.ent_stream, np.int64)
+    v = np.asarray(csr.ent_value, np.int64)
+    ew = getattr(csr, "ent_weight", None)
+    wt = None if ew is None else np.asarray(ew, np.float64)
+    key = (s * (int(np.max(v, initial=0)) + 1) + v) * (N * N) + cel
+    _k, first = np.unique(key, return_index=True)
+    out = []
+    for st in range(int(csr.n_stream)):
+        sel = first[s[first] == st]
+        sel = sel[np.lexsort((cel[sel], v[sel]))]
+        out.append((v[sel], cel[sel], None if wt is None else wt[sel]))
+    return out
+
+
+def ref_noise_map(entries: Sequence, value_sigma: Sequence[np.ndarray], *,
+                  n_grid: int) -> np.ndarray:
+    """Exact per-pixel std ``[N, N]`` of ``fftshift(Re(ifft2(G)))`` for
+    independent value noise (per-component std ``value_sigma[s][v]``):
+    ``V(p) = N^-4 sum_D C_D exp(2 pi i D . (p - N/2) / N)`` with ``C_D`` the
+    sum over values of ``sigma_v^2 w_e w_e'`` over its entry pairs at cell
+    offset ``D`` (gridkern PLAN K4). Nearest: the constant
+    ``sqrt(sum sigma^2) / N^2`` (``csr.expected_image_sigma``)."""
+    N = int(n_grid)
+    C: dict = {}
+    for s, ent in enumerate(entries):
+        vidx, cel, wt = _as_entries(ent)
+        wt = np.ones(cel.size) if wt is None else wt
+        sig2 = np.asarray(value_sigma[s], np.float64)[vidx] ** 2
+        o = np.argsort(vidx, kind="stable")
+        vidx, cel, wt, sig2 = vidx[o], cel[o], wt[o], sig2[o]
+        starts = np.concatenate([[0], np.nonzero(np.diff(vidx))[0] + 1, [vidx.size]])
+        cnt = np.diff(starts)
+        for k in np.unique(cnt):
+            grp = np.nonzero(cnt == k)[0]
+            idx = starts[grp][:, None] + np.arange(k)[None, :]          # [G, k]
+            cu, cw, ww = cel[idx] // N, cel[idx] % N, wt[idx]
+            du = cu[:, :, None] - cu[:, None, :]
+            dw = cw[:, :, None] - cw[:, None, :]
+            prod = (sig2[idx[:, 0]][:, None, None] * ww[:, :, None] * ww[:, None, :])
+            keys = ((du + N) * (2 * N) + (dw + N)).reshape(-1)
+            vals = prod.reshape(-1)
+            uk, inv = np.unique(keys, return_inverse=True)
+            acc = np.bincount(inv, weights=vals)
+            for kk, a in zip(uk.tolist(), acc.tolist()):
+                C[kk] = C.get(kk, 0.0) + a
+    y = (np.arange(N) - N // 2).astype(np.float64)
+    V = np.zeros((N, N))
+    for kk, a in C.items():
+        du, dw = divmod(int(kk), 2 * N)
+        du, dw = du - N, dw - N
+        V += a * np.cos(2 * np.pi * (du * y[:, None] + dw * y[None, :]) / N)
+    return np.sqrt(np.maximum(V, 0.0)) / (N * N)
+
+
+def ref_edge_mask(n_grid: int, kernel_support: int = 1, drop_dc: bool = True) -> np.ndarray:
+    """Today's multiplicative edge mask (float64, carries the sign flip).
+    ``drop_dc=False`` keeps the centre pixel (re-centred annulus cutouts:
+    the candidate sits there, not the phase centre's DC residual)."""
     from ...image.imager import compute_edge_mask
     return compute_edge_mask(n_grid=n_grid, kernel_support=kernel_support,
-                             dtype=np.float64)
+                             dtype=np.float64, drop_dc=bool(drop_dc))
 
 
 def ref_image(G: np.ndarray, mask: np.ndarray, scale: float) -> np.ndarray:
@@ -496,8 +739,10 @@ _S_HEAVY = {2: 0.0773, 4: 0.0547}
 
 def reimage_from_raw(slab, fine_local: int, t0_ext: int, n_t: int, *, ext_factor: int,
                      value_map=None, s_main: Optional[float] = None,
-                     s_heavy: Optional[float] = None, image_scale: Optional[float] = None,
-                     sigma=None, kernel_support: int = 1) -> np.ndarray:
+                     s_heavy: Optional[float] = None, image_scale=None,
+                     sigma=None, kernel_support: int = 1, owner_kernel=None,
+                     entries: Optional[Sequence[tuple]] = None, csr=None,
+                     centre_pix: Optional[tuple] = None) -> np.ndarray:
     """Images ``[n_t, N, N]`` (float64) of fine ``fine_local`` of one archived
     coarse-DM slab (``x2.cutout.raw_archive.RawSlab``) over external rows
     ``[t0_ext, t0_ext + n_t)``; a tier-B tier sample fills ext rows 2k and
@@ -511,6 +756,24 @@ def reimage_from_raw(slab, fine_local: int, t0_ext: int, n_t: int, *, ext_factor
     image scale ``N^2 / sqrt(sum n)`` (raw image in sigma; Phase 0 option B)
     unless ``image_scale`` is given; divided by ``sigma`` (the Layer-1 sigma
     applied at detection: scalar or ``[n_t]``) when given.
+
+    Owner kernel (gridkern PLAN K6): the gridding entries are, in order of
+    precedence, ``entries`` (per stream ``(vidx, cell, weight)``), the
+    unfolded half-plane ``csr`` (:func:`full_plane_entries`; e.g. the
+    engine's ``DmInputs.csr`` with ``ent_weight``), ``owner_kernel``
+    (:func:`ref_kb_entries` from the value map; an ``OwnerKernel`` or the
+    slab's recorded ``owner_kernel`` label is NOT parsed here -- pass the
+    object), else the wire map's single cell per value (today, bit for bit).
+    With weighted entries the default scale is the exact per-pixel noise map
+    (:func:`ref_noise_map`: ``1 / std(p)``, raw image in sigma at every
+    pixel); ``image_scale`` may be a scalar or an ``[N, N]`` array.
+
+    ``centre_pix=(l_pix, m_pix)`` (R6 annulus cutouts): every value is first
+    phase-rotated by ``exp(+2 pi i (U_f y0 + W_f x0) / N)`` (exact uv in cells
+    from :func:`value_uv_cells`, ``(y0, x0) = (l_pix, m_pix) - N/2`` on the
+    (row, col) axes) so a source at that pixel -- which may lie outside the
+    image -- images at ``(N/2, N/2)`` with every baseline; the mask then
+    keeps the centre pixel (today's mask drops it as the DC residual).
     """
     from ..search.codec import RowFormat, unpack_cint8_rows, unpack_frame2_rows
 
@@ -529,7 +792,7 @@ def reimage_from_raw(slab, fine_local: int, t0_ext: int, n_t: int, *, ext_factor
     n_sub = len(vm.streams) // 16 if len(vm.streams) >= 16 else 1
     sm = float(np.float32(s_main if s_main is not None else _S_MAIN.get(bits_c, 1.0)))
     shv = float(np.float32(s_heavy if s_heavy is not None else _S_HEAVY.get(n_sub, 0.1)))
-    vals, cells, sig2 = [], [], 0.0
+    vals, cells, vsig, sig2 = [], [], [], 0.0
     lo = int(out_rows[0] - sh.max())
     hi = int(out_rows[-1] - sh.min()) + 1
     for s, sv in enumerate(vm.streams):
@@ -555,13 +818,35 @@ def reimage_from_raw(slab, fine_local: int, t0_ext: int, n_t: int, *, ext_factor
         v[nd] = 0.0
         v[np.asarray(valid) == 0] = 0.0
         vals.append(v)
+        vsig.append(w)
         cel = np.asarray(sv.cell_row, np.int64) * N + np.asarray(sv.cell_col, np.int64)
         cel = np.where(np.asarray(sv.cell_row, np.int64) < 0, -1, cel)   # unused values
         cells.append(cel)
         sig2 += float(np.sum(w[cel >= 0] ** 2))
+    if centre_pix is not None:
+        uv = value_uv_cells(vm)
+        y0, x0 = float(centre_pix[0]) - N // 2, float(centre_pix[1]) - N // 2
+        for s, (row_f, col_f) in enumerate(uv):
+            ph = np.exp(2j * np.pi * ((row_f - N // 2) * y0 + (col_f - N // 2) * x0) / N)
+            vals[s] = vals[s] * ph[None, :]
+    weighted = False
+    if entries is not None:
+        cells, weighted = list(entries), True
+    elif csr is not None:
+        cells = full_plane_entries(csr)
+        weighted = getattr(csr, "ent_weight", None) is not None
+    elif owner_kernel is not None and not getattr(owner_kernel, "is_nearest", True):
+        cells, weighted = ref_kb_entries(vm, owner_kernel), True
     G = ref_grid_dedispersed(vals, cells, sh[None, :], row0=lo, out_rows=out_rows, n_grid=N)
-    scale = float(image_scale) if image_scale is not None else N * N / np.sqrt(sig2)
-    img = ref_image(G, ref_edge_mask(N, kernel_support), scale)[0]        # [T_tier, N, N]
+    if image_scale is not None:
+        scale = np.asarray(image_scale, dtype=np.float64)
+        scale = float(scale) if scale.ndim == 0 else scale
+    elif weighted:
+        scale = 1.0 / ref_noise_map(cells, vsig, n_grid=N)
+    else:
+        scale = N * N / np.sqrt(sig2)
+    mask = ref_edge_mask(N, kernel_support, drop_dc=centre_pix is None)
+    img = ref_image(G, mask, 1.0)[0] * scale                            # [T_tier, N, N]
     out = img[t_rows - out_rows[0]]
     if sigma is not None:
         sg = np.asarray(sigma, dtype=np.float64)

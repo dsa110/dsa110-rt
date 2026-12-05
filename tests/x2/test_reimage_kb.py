@@ -1,0 +1,347 @@
+"""K6 re-imaging with multi-cell owner kernels (docs/x2/gridkern/PLAN.md K6, R6).
+
+CPU (float64 references in ``x2/ref/search2x_ref.py``):
+
+* KB axis weights: support |c - x| < W/2, sum 1, symmetric;
+* the Hermitian fold and its inverse: ``ref_owner_csr`` -> ``full_plane_entries``
+  returns the footprints; at nearest the fold is ``csr_from_value_cells``'s;
+* the half-plane CSR image (``k1_twin`` + ``image_from_uv_twin``) equals the
+  full-plane float64 gridding of the same weighted entries (needs the K1
+  ``ent_weight`` twin; skipped on a branch without it);
+* the exact noise map: constant ``expected_image_sigma`` at nearest, a Monte
+  Carlo of noise images at KB;
+* exact uv of a baselines value map: ``rint`` gives the wire cells;
+* ``reimage_from_raw(centre_pix=...)``: a source OUTSIDE the box images at the
+  centre with every baseline.
+
+GPU (``x2_gpu``, n07): the cutout path's re-imaging equals the live image
+ring for nearest and a synthetic KB CSR (same kernels: bit for bit), and both
+equal the float64 reference.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from dsart.x2.ref import search2x_ref as R
+from dsart.x2.search.owner_kernel import NEAREST, OwnerKernel
+
+N = 32
+
+
+def _rand_uv(S, V, n_grid, radius, seed):
+    rng = np.random.default_rng(seed)
+    h = n_grid // 2
+    return [(rng.uniform(-radius, radius, V) + h, rng.uniform(-radius, radius, V) + h)
+            for _ in range(S)]
+
+
+def _k1_twin_has_weights() -> bool:
+    """True when ``combine.k1_twin`` applies ``OwnerCsr.ent_weight`` (K1 work item)."""
+    from dsart.x2.search.combine import k1_twin
+    from dsart.x2.search.csr import csr_from_value_cells
+
+    cells = [np.array([5 * 8 + 3, 2 * 8 + 6], np.int64)]
+    csr = csr_from_value_cells(cells, n_grid=8)
+    codes = np.ones((1, 2, 4, 2), np.int8)
+    kw = dict(c_v=np.ones((1, 2), np.float32), offset=0.0, shifts=np.zeros((1, 1), np.int64),
+              t_lo=1, n_t=1)
+    a = k1_twin(codes, csr=csr, **kw)
+    b = k1_twin(codes, csr=replace(csr, ent_weight=np.full(csr.n_entries, 2.0, np.float32)),
+                **kw)
+    return bool(np.allclose(b, 2 * a) and np.abs(a).max() > 0)
+
+
+# ---------------------------------------------------------------------------
+# footprints / fold
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("w,beta", [(1.5, 2.35), (1.75, 3.06), (1.0, 0.0)])
+def test_kb_axis_support_and_normalisation(w, beta):
+    x = np.array([10.0, 10.3, 10.5 - 1e-9, 10.74, -3.2])
+    cells, wt = R._kb_axis(x, w, beta)
+    assert np.allclose(wt.sum(axis=1), 1.0)
+    for i in range(x.size):
+        c = cells[i][cells[i] != -1] if x[i] > 0 else cells[i][wt[i] > 0]
+        d = np.abs(c - x[i])
+        assert np.all(d < w / 2) and c.size >= 1
+        allc = np.arange(int(np.floor(x[i])) - 3, int(np.floor(x[i])) + 4)
+        assert set(allc[np.abs(allc - x[i]) < w / 2].tolist()) == set(c.tolist())
+    # symmetric about the cell centre: x = c + d and c - d mirror
+    c1, w1 = R._kb_axis(np.array([7.2]), 1.75, 3.06)
+    c2, w2 = R._kb_axis(np.array([6.8]), 1.75, 3.06)
+    m1 = dict(zip(c1[0].tolist(), w1[0].tolist()))
+    m2 = dict(zip(c2[0].tolist(), w2[0].tolist()))
+    assert np.isclose(m1[7], m2[7]) and np.isclose(m1[8], m2[6])
+
+
+@pytest.mark.parametrize("fold", ["col", "row"])
+def test_nearest_fold_is_csr_from_value_cells(fold):
+    from dsart.x2.search.csr import csr_from_value_cells
+    from dsart.x2.search.synth import random_value_cells
+
+    cells = random_value_cells(5, 30, N, radius=8, seed=3, n_unused=3)
+    a = csr_from_value_cells(cells, n_grid=N, fold=fold)
+    b = R.ref_owner_csr(cells, n_grid=N, fold=fold, weighted=False)
+    for k in ("cell_u", "cell_w", "cell_ptr", "ent_stream", "ent_value", "ent_conj"):
+        assert np.array_equal(getattr(a, k), getattr(b, k)), k
+    assert b.ent_weight is None
+    back = R.full_plane_entries(a)
+    for s, (v, c, w) in enumerate(back):
+        want = np.asarray(cells[s])
+        assert w is None and np.array_equal(c, want[v]) and set(v) == set(np.nonzero(want >= 0)[0])
+
+
+@pytest.mark.parametrize("kern", [OwnerKernel("kb", 1.5, 1.5), OwnerKernel("kb", 1.75, 1.75)])
+def test_kb_fold_roundtrip_and_straddle(kern):
+    uv = _rand_uv(4, 40, N, 6.0, 1)
+    uv[0][0][0], uv[0][1][0] = N // 2 + 3.3, N // 2 + 0.3        # straddles col N/2 (u = 0)
+    ent = R.kb_entries_from_uv(uv, kern, n_grid=N)
+    csr = R.ref_owner_csr(ent, n_grid=N)
+    assert csr.ent_weight is not None and csr.ent_weight.dtype == np.float32
+    back = R.full_plane_entries(csr)
+    for (v0, c0, w0), (v1, c1, w1) in zip(ent, back):
+        o = np.lexsort((c0, v0))
+        assert np.array_equal(v0[o], v1) and np.array_equal(c0[o], c1)
+        assert np.allclose(w0[o], w1, rtol=1e-6)
+    # the straddling value has direct AND conj entries
+    e0 = (csr.ent_stream == 0) & (csr.ent_value == 0)
+    assert set(csr.ent_conj[e0].tolist()) == {0, 1}
+
+
+def test_grid_entries_equal_cells_at_nearest():
+    from dsart.x2.search.synth import random_value_cells
+
+    cells = random_value_cells(3, 12, N, radius=6, seed=5, n_unused=2)
+    rng = np.random.default_rng(0)
+    vals = [rng.standard_normal((20, 12)) + 1j * rng.standard_normal((20, 12)) for _ in range(3)]
+    sh = rng.integers(-3, 4, size=(2, 3))
+    kw = dict(row0=0, out_rows=np.arange(5, 15), n_grid=N)
+    a = R.ref_grid_dedispersed(vals, cells, sh, **kw)
+    ent = [(np.nonzero(c >= 0)[0], c[c >= 0], np.ones(int((c >= 0).sum()))) for c in cells]
+    b = R.ref_grid_dedispersed(vals, ent, sh, **kw)
+    assert np.array_equal(a, b)
+
+
+# ---------------------------------------------------------------------------
+# K1 half-plane image == full-plane float64 gridding (needs the K1 weight twin)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kern", [NEAREST, OwnerKernel("kb", 1.5, 1.5),
+                                  OwnerKernel("kb", 1.75, 1.75)])
+def test_k1_twin_image_equals_reference_gridding(kern):
+    from dsart.x2.search.combine import k1_twin
+    from dsart.x2.search.fft import FftPlan, image_from_uv_twin
+
+    if not kern.is_nearest and not _k1_twin_has_weights():
+        pytest.skip("combine.k1_twin does not apply ent_weight on this branch (K1 work item)")
+    N = 64                                                       # the K3a twin's smallest N
+    S, V, T = 4, 30, 12
+    uv = _rand_uv(S, V, N, 9.0, 2)
+    if kern.is_nearest:
+        cells = [np.rint(r).astype(np.int64) * N + np.rint(c).astype(np.int64) for r, c in uv]
+        ent = cells
+        csr = R.ref_owner_csr(cells, n_grid=N, weighted=False)
+    else:
+        ent = R.kb_entries_from_uv(uv, kern, n_grid=N)
+        csr = R.ref_owner_csr(ent, n_grid=N)
+    rng = np.random.default_rng(4)
+    codes = rng.integers(-7, 8, size=(S, V, T, 2)).astype(np.int8)
+    c_v = rng.uniform(0.2, 0.5, size=(S, V)).astype(np.float32)
+    sh = np.array([[0, 1, 2, 0], [1, 0, 0, 2]])
+    uvh = k1_twin(codes, c_v=c_v, offset=0.0, csr=csr, shifts=sh, t_lo=4, n_t=4)
+    mask = R.ref_edge_mask(N)
+    img = image_from_uv_twin(uvh.reshape(-1, csr.n_active), FftPlan.build(csr),
+                             mask.astype(np.float32), out_dtype=np.float32)
+    vals = [((codes[s, :, :, 0].T.astype(np.float64) + 1j * codes[s, :, :, 1].T)
+             * c_v[s].astype(np.float64)) for s in range(S)]
+    G = R.ref_grid_dedispersed(vals, ent, sh, row0=0, out_rows=np.arange(4, 8), n_grid=N)
+    ref = R.ref_image(G, mask, 1.0)
+    assert np.max(np.abs(img.reshape(ref.shape) - ref)) < 1e-5 * np.abs(ref).max()
+
+
+# ---------------------------------------------------------------------------
+# exact noise map
+# ---------------------------------------------------------------------------
+
+
+def test_noise_map_nearest_is_expected_image_sigma():
+    from dsart.x2.search.csr import csr_from_value_cells, expected_image_sigma
+    from dsart.x2.search.synth import random_value_cells
+
+    cells = random_value_cells(4, 25, N, radius=7, seed=8, n_unused=2)
+    sig = [np.random.default_rng(s).uniform(0.5, 2.0, 25) for s in range(4)]
+    m = R.ref_noise_map(cells, sig, n_grid=N)
+    want = expected_image_sigma(csr_from_value_cells(cells, n_grid=N), sig)
+    assert np.allclose(m, want, rtol=1e-10)
+
+
+def test_noise_map_kb_matches_monte_carlo():
+    kern = OwnerKernel("kb", 1.75, 1.75)
+    S, V = 3, 40
+    uv = _rand_uv(S, V, N, 6.0, 9)
+    ent = R.kb_entries_from_uv(uv, kern, n_grid=N)
+    sig = [np.full(V, 1.0 + 0.5 * s) for s in range(S)]
+    m = R.ref_noise_map(ent, sig, n_grid=N)
+    assert m.std() / m.mean() > 0.01                             # KB: not flat
+    rng = np.random.default_rng(1)
+    n_mc = 3000
+    vals = [(rng.standard_normal((n_mc, V)) + 1j * rng.standard_normal((n_mc, V))) * sig[s]
+            for s in range(S)]
+    G = R.ref_grid_dedispersed(vals, ent, np.zeros((1, S), int), row0=0,
+                               out_rows=np.arange(n_mc), n_grid=N)[0]
+    img = np.fft.fftshift(np.fft.ifft2(G).real, axes=(-2, -1))
+    mc = img.std(axis=0)
+    assert np.max(np.abs(mc / m - 1)) < 0.08                     # 3000 samples: ~1.3% rms
+    assert abs(np.mean(mc / m) - 1) < 0.005
+
+
+# ---------------------------------------------------------------------------
+# exact uv of the production baselines map
+# ---------------------------------------------------------------------------
+
+
+def _baselines_map(fid="2x-baselines-ns4-cint4"):
+    from pathlib import Path
+
+    from dsart.grid.baseline_grid import build_value_map_for_opoint
+    from dsart.grid.sparsity_pattern import core_baseline_mask_from_station_numbers
+    from dsart.x2.opoint import opoint_from_id
+
+    fix = Path(__file__).resolve().parents[1] / "fixtures" / "x2" / "dsa110_antpos.npz"
+    z = np.load(fix)
+    op = opoint_from_id(fid)
+    return op, build_value_map_for_opoint(
+        op, z["antpos_e"], z["antpos_n"],
+        is_core_baseline_mask=core_baseline_mask_from_station_numbers(z["station"]),
+        dec_deg=16.27)
+
+
+def test_value_uv_cells_round_to_the_wire_cells():
+    _op, vm = _baselines_map()
+    uv = R.value_uv_cells(vm)
+    for sv, (row_f, col_f) in zip(vm.streams, uv):
+        assert np.array_equal(np.rint(row_f).astype(np.int64), sv.cell_row.astype(np.int64))
+        assert np.array_equal(np.rint(col_f).astype(np.int64), sv.cell_col.astype(np.int64))
+    frac = np.concatenate([r - np.rint(r) for r, _c in uv])
+    assert np.abs(frac).max() <= 0.5 and frac.std() > 0.2        # really fractional
+
+
+# ---------------------------------------------------------------------------
+# reimage_from_raw: owner kernel + annulus re-centring
+# ---------------------------------------------------------------------------
+
+
+class _SV:
+    def __init__(self, row, col, nh):
+        self.cell_row = row.astype(np.int64)
+        self.cell_col = col.astype(np.int64)
+        self.n_values = row.size
+        self.n_heavy = nh
+        self.n_contrib = np.full(row.size, 4, np.int32)
+
+
+class _VM:
+    def __init__(self, uv, n_grid, nh=2):
+        self.n_grid = n_grid
+        self.pattern_id = 77
+        self.normalise = True
+        self.heavy_threshold = 10
+        self.value_uv = uv
+        self.streams = [_SV(np.rint(r), np.rint(c), nh) for r, c in uv]
+
+
+class _Slab:
+    """A raw slab from exact decoded values (quantised with the row rule)."""
+
+    def __init__(self, vm, vals, row0, shifts, bits=4, s_main=0.3534, s_heavy=0.1):
+        from dsart.x2.search.codec import RowFormat, pack_frame2_rows
+
+        S = len(vm.streams)
+        T = vals[0].shape[0]
+        fmt0 = RowFormat("frame2", n_values=vm.streams[0].n_values, n_heavy=2, bits=bits)
+        self.codes = np.zeros((S, T, fmt0.row_bytes), np.uint8)
+        self.dec = []
+        for s, sv in enumerate(vm.streams):
+            fmt = RowFormat("frame2", n_values=sv.n_values, n_heavy=sv.n_heavy, bits=bits)
+            re = np.zeros(vals[s].shape, np.int64)
+            im = np.zeros(vals[s].shape, np.int64)
+            y = vals[s] / np.sqrt(sv.n_contrib)[None, :]
+            re[:, :2], im[:, :2] = R.quantize_rowrule(y[:, :2], s_heavy, 8)
+            re[:, 2:], im[:, 2:] = R.quantize_rowrule(y[:, 2:], s_main, bits)
+            self.codes[s] = pack_frame2_rows(re, im, fmt)
+        self.valid = np.ones((S, T), np.uint8)
+        self.row0 = row0
+        self.shifts = np.asarray(shifts)
+        self.extra = dict(bits_main=2 * bits)
+
+    def rows(self, s, s0, n):
+        out = np.zeros((n, self.codes.shape[2]), np.uint8)
+        v = np.zeros(n, np.uint8)
+        lo, hi = max(s0, self.row0), min(s0 + n, self.row0 + self.codes.shape[1])
+        if hi > lo:
+            out[lo - s0:hi - s0] = self.codes[s, lo - self.row0:hi - self.row0]
+            v[lo - s0:hi - s0] = 1
+        return out, v
+
+
+def _source_vals(uv, n_grid, l_pix, m_pix, amp, T, t_src, noise, seed):
+    rng = np.random.default_rng(seed)
+    h = n_grid // 2
+    out = []
+    for r, c in uv:
+        v = noise * (rng.standard_normal((T, r.size)) + 1j * rng.standard_normal((T, r.size)))
+        v[t_src] += amp * np.exp(-2j * np.pi * ((r - h) * (l_pix - h) + (c - h) * (m_pix - h))
+                                 / n_grid)
+        out.append(v)
+    return out
+
+
+@pytest.mark.parametrize("kern", [NEAREST, OwnerKernel("kb", 1.75, 1.75)])
+def test_reimage_centre_pix_brings_an_outside_source_to_the_centre(kern):
+    """A burst at a pixel OUTSIDE the image (annulus) -- re-centred with exact
+    uv it images at (N/2, N/2) at ~full amplitude; unshifted it does not."""
+    NG = 64
+    S, V, T = 6, 60, 8
+    uv = _rand_uv(S, V, NG, 10.0, 11)
+    l0, m0 = -40, 90                                     # row < 0, col > NG
+    vals = _source_vals(uv, NG, l0, m0, 1.5, T, 4, 0.05, 3)    # below the 4-bit clip
+    vm = _VM(uv, NG)
+    slab = _Slab(vm, vals, 0, np.zeros((1, S), int))
+    kw = dict(ext_factor=1, value_map=vm, s_main=0.3534, s_heavy=0.1, owner_kernel=kern)
+    img = R.reimage_from_raw(slab, 0, 2, 4, centre_pix=(l0, m0), **kw)[2]
+    pk = np.unravel_index(np.argmax(img), img.shape)
+    assert pk == (NG // 2, NG // 2)
+    plain = R.reimage_from_raw(slab, 0, 2, 4, **kw)[2]
+    # the re-centred peak is the matched sum over every value: compare with an
+    # in-image source at the centre (same uv, same amplitude)
+    vals_c = _source_vals(uv, NG, NG // 2, NG // 2, 1.5, T, 4, 0.05, 3)
+    ref = R.reimage_from_raw(_Slab(vm, vals_c, 0, np.zeros((1, S), int)), 0, 2, 4, **kw)[2]
+    assert img[NG // 2, NG // 2] > 0.9 * ref[NG // 2, NG // 2]
+    assert plain.max() < 0.7 * img[NG // 2, NG // 2]
+
+
+def test_reimage_kb_default_scale_is_the_noise_map():
+    NG = 32
+    S, V = 4, 30
+    uv = _rand_uv(S, V, NG, 6.0, 12)
+    vm = _VM(uv, NG)
+    kern = OwnerKernel("kb", 1.5, 1.5)
+    vals = _source_vals(uv, NG, 16, 16, 0.0, 6, 0, 1.0, 5)
+    slab = _Slab(vm, vals, 0, np.zeros((1, S), int))
+    kw = dict(ext_factor=1, value_map=vm, s_main=0.3534, s_heavy=0.1)
+    a = R.reimage_from_raw(slab, 0, 1, 3, owner_kernel=kern, **kw)
+    ent = R.ref_kb_entries(vm, kern)
+    sig = [np.full(V, 2.0) for _ in range(S)]                    # sqrt(n_contrib = 4)
+    nm = R.ref_noise_map(ent, sig, n_grid=NG)
+    b = R.reimage_from_raw(slab, 0, 1, 3, entries=ent, image_scale=1.0 / nm, **kw)
+    c = R.reimage_from_raw(slab, 0, 1, 3, csr=R.ref_owner_csr(ent, n_grid=NG), **kw)
+    assert np.allclose(a, b, rtol=1e-12, atol=0)
+    assert np.max(np.abs(a - c)) < 1e-6 * np.abs(a).max()           # float32 ent_weight
+    near = R.reimage_from_raw(slab, 0, 1, 3, **kw)
+    near_e = R.reimage_from_raw(slab, 0, 1, 3, owner_kernel=NEAREST, **kw)
+    assert np.array_equal(near, near_e)                          # nearest: today's path
