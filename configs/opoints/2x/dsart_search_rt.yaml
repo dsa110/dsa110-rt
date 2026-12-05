@@ -192,9 +192,11 @@ routines:
   #     baselines only; emit needs the h23 side).
   # 2026-12-05 on-sky test set (PLAN.md §8 step 4: both supports pass the Phase B gates,
   # 1.75^2 runs first; the user picks the support from RESULTS.md): KB 1.75^2, overlap on
-  # (OVL's recommended fetch_threads 12 / chunks 1 / prefetch / ready). Rollback to today's
-  # engine: --owner-kernel nearest --fetch-threads 3 --no-prefetch-next --dm-order tier
-  # (same code), or the gridded op-point. Both halves must carry the same values
+  # (OVL's recommended fetch_threads 12 / chunks 1 / prefetch / ready), fan-beam annulus in
+  # SHADOW (logged to --annulus-dir JSONL + mon, never emitted; emit needs the h23 pull).
+  # Rollback to today's engine: --owner-kernel nearest --fetch-threads 3 --no-prefetch-next
+  # --dm-order tier --annulus off (same code), or the gridded op-point. Both halves must
+  # carry the same values
   # (tests/x2/test_g2_wiring.py). These flags need node code from x2/kbring or later
   # (the 2x parser is strict): update the nodes before a Start with this set.
   - name: search_compute_0
@@ -227,7 +229,7 @@ routines:
       --prefetch-next
       --dm-order ready
       --no-layer1-device
-      --annulus off
+      --annulus shadow
       --annulus-dir /home/ubuntu/data/psrtrack/annulus
       --annulus-n1 2048
       --annulus-r-px auto
@@ -296,7 +298,7 @@ routines:
       --prefetch-next
       --dm-order ready
       --no-layer1-device
-      --annulus off
+      --annulus shadow
       --annulus-dir /home/ubuntu/data/psrtrack/annulus
       --annulus-n1 2048
       --annulus-r-px auto
