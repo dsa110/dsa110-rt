@@ -327,8 +327,12 @@ class OwnerEngine:
 
     # ------------------------------------------------------------------
     def annulus_status(self) -> dict:
-        """Annulus counters for the mon payload (``AnnulusEngine.status``)."""
-        return self.annulus.status() if self.annulus is not None else dict(mode="off")
+        """Annulus counters for the mon payload (``AnnulusEngine.status``); off with
+        ``error`` when its set-up failed (the box search runs alone)."""
+        if self.annulus is not None:
+            return self.annulus.status()
+        err = getattr(self, "annulus_error", None)
+        return dict(mode="off", error=err) if err else dict(mode="off")
 
     def status(self) -> dict:
         """Published at start (plan "Fail loudly"): per-DM pattern/CSR build."""

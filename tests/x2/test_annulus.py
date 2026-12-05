@@ -512,6 +512,26 @@ def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, bur
     return OwnerEngine(plan, {spec.d: inp}, ring, cfg), spec
 
 
+def test_annulus_setup_failure_keeps_the_box_search(tmp_path, monkeypatch):
+    """A failing annulus set-up (e.g. device memory) leaves the engine running without it:
+    annulus None, ``annulus_status`` = off + error, box candidates as with the annulus off."""
+    from dsart.x2.search import annulus as ann_mod
+
+    def boom(self, eng):
+        raise MemoryError("no room for the beam ring")
+    burst = (100, 150, 2 * 384 + 150, 0.004)
+    off, _spec = _engine("off", None, n_cycles=2, burst=burst)
+    monkeypatch.setattr(ann_mod.AnnulusEngine, "__init__", boom)
+    eng, _spec = _engine("shadow", tmp_path, n_cycles=2, burst=burst)
+    assert eng.annulus is None
+    st = eng.annulus_status()
+    assert st["mode"] == "off" and "no room for the beam ring" in st["error"], st
+    for k in (1, 2):
+        a, b = off.process_cycle(k), eng.process_cycle(k)
+        assert a.candidates == b.candidates
+    assert off.annulus_status() == {"mode": "off"}
+
+
 def test_engine_jsonl_dir_from_inputs(tmp_path):
     """OPS passes --annulus-dir to the builder (AnnulusInputs.out_dir), not EngineConfig."""
     eng, _spec = _engine("shadow", None, n_cycles=1, ann_out_dir=str(tmp_path / "ann"))

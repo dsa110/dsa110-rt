@@ -1333,10 +1333,19 @@ class AnnulusEngine:
 
     @classmethod
     def maybe(cls, eng) -> Optional["AnnulusEngine"]:
+        """The runner, or None when off / no DM carries AnnulusInputs. A set-up failure
+        (device memory, NVRTC, a bad table) never stops the box search: it is logged,
+        kept in ``eng.annulus_error`` (published by ``annulus_status``) and the engine runs
+        without the annulus."""
         if eng.cfg.annulus_mode == "off" or not any(
                 st.inp.annulus is not None for st in eng.states.values()):
             return None
-        return cls(eng)
+        try:
+            return cls(eng)
+        except Exception as exc:                            # noqa: BLE001 -- box search first
+            _LOG.exception("annulus set-up failed: the box search runs without the annulus")
+            eng.annulus_error = f"set-up failed: {exc!r}"[:300]
+            return None
 
     # ------------------------------------------------------------------ bookkeeping
     def _new_cycle(self, k: int) -> None:
