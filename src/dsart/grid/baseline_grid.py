@@ -82,6 +82,7 @@ __all__ = [
     "build_value_map_for_opoint",
     "heavy_threshold",
     "kept_core_baselines",
+    "owner_value_uv",
     "redundancy_classes",
     "value_map_pattern_id",
 ]
@@ -434,6 +435,47 @@ def _cells(du_m, dv_m, nu_GHz, cell_lambda, n_grid):
     col = np.rint(u_lam / cell_lambda).astype(np.int64) + half
     row = np.rint(v_lam / cell_lambda).astype(np.int64) + half
     return row, col
+
+
+def _cells_exact(du_m, dv_m, nu_GHz, cell_lambda):
+    """``(row_off, col_off)`` float64 of each (baseline, frequency): the exact cell
+    offsets from the grid centre that :func:`_cells` rounds (same arithmetic, F20
+    negation; ``_cells == rint(off) + n_grid // 2``)."""
+    wavelength_m = SPEED_OF_LIGHT_M_PER_S / (np.asarray(nu_GHz, dtype=np.float64) * 1e9)
+    u_lam = du_m[:, None] / wavelength_m[None, :]
+    v_lam = dv_m[:, None] / wavelength_m[None, :]
+    u_lam = -u_lam
+    v_lam = -v_lam
+    return v_lam / cell_lambda, u_lam / cell_lambda
+
+
+def owner_value_uv(vm: "ValueMap") -> list:
+    """Owner side (gridkern/PLAN.md K1): per stream ``(row_off, col_off)`` float64
+    ``(n_values,)`` -- the EXACT uv position of each value in cells from the grid
+    centre (full-grid coordinate = off + n_grid // 2): the value's class-mean (E, N)
+    vector at the sub-band centre frequency, ``_cells`` convention without
+    ``np.rint``. Baselines kind only (a gridded value has no position finer than its
+    cell). Raises if ``rint`` of it is not the wire cell (geometry drift)."""
+    if vm.kind != "baselines" or vm.classes is None:
+        raise ValueError(f"owner_value_uv: baselines value maps only (kind={vm.kind!r})")
+    per = vm.nchan_eff // vm.n_sub
+    half = vm.n_grid // 2
+    cu, cv = vm.classes.class_uvw_m[:, 0], vm.classes.class_uvw_m[:, 1]
+    out = []
+    for st in vm.streams:
+        nu = _chgroup_nu_GHz(st.chgroup, vm.chan_sum_factor)
+        s = st.sub_band
+        nu_c = np.array([nu[s * per:(s + 1) * per].mean()])
+        cid = np.asarray(st.class_id, dtype=np.int64)
+        roff, coff = _cells_exact(cu[cid], cv[cid], nu_c, vm.cell_lambda)
+        roff, coff = roff[:, 0], coff[:, 0]
+        if not (np.array_equal(np.rint(roff).astype(np.int64) + half, st.cell_row.astype(np.int64))
+                and np.array_equal(np.rint(coff).astype(np.int64) + half,
+                                   st.cell_col.astype(np.int64))):
+            raise RuntimeError(f"stream {st.stream}: exact owner positions do not round to the "
+                               "wire cells (geometry drift)")
+        out.append((roff, coff))
+    return out
 
 
 def _keys(row, col):

@@ -16,7 +16,12 @@ into the engine's :class:`~dsart.x2.search.engine.DmInputs`:
   a value's direct and mirror entries share it (checked against
   ``ent_weight``); 1x: ``c_v = w_v = 1`` (codes summed raw, today);
 * ``value_sigma = sqrt(n_v)``: decoded per-component noise in sigma_hat
-  units, for the 2x image scale.
+  units, for the 2x image scale (and the K4 noise map).
+
+Owner kernel (gridkern/PLAN.md K1/K2): ``owner_kernel=NEAREST`` is today's CSR,
+bit-identical; a KB kernel (``owner_kernel.build_kb_csr``) gives multi-cell
+footprints with the kernel product in ``csr.ent_weight`` (per entry) while
+``w_v`` stays the per-value f32(sqrt(n)) and ``c_v`` the codec step.
 
 A value map built for a different pattern than the ring's frames is a
 PLAN/PATTERN mismatch the engine must refuse (SPEC §7 "fail loudly"):
@@ -27,13 +32,14 @@ from __future__ import annotations
 import numpy as np
 
 from .codec import RowFormat, StreamFormats, decode_constants
-from .csr import choose_fold, csr_from_owner, csr_from_value_cells
+from .owner_kernel import NEAREST, OwnerKernel, owner_csr
 
 __all__ = ["dm_inputs_from_value_map", "check_pattern"]
 
 
 def dm_inputs_from_value_map(vmap, *, s_main: float = 1.0, s_heavy: float = 1.0,
-                             bits_main: int = 8, midrise: bool = False, fold: str = "auto"):
+                             bits_main: int = 8, midrise: bool = False, fold: str = "auto",
+                             owner_kernel: OwnerKernel = NEAREST):
     """``ValueMap`` -> ``DmInputs`` (one per DM; the map is DM-independent).
 
     Args:
@@ -44,19 +50,13 @@ def dm_inputs_from_value_map(vmap, *, s_main: float = 1.0, s_heavy: float = 1.0,
             ``OwnerCsr`` verbatim (today's layout), ``"row"`` = rebuilt from
             the same value cells folded along rows, ``"auto"`` = the axis
             with fewer K2 lines (rows for the DSA-110 core: 57 vs 112).
+        owner_kernel: :data:`owner_kernel.NEAREST` (today, bit-identical) or a
+            KB :class:`owner_kernel.OwnerKernel` (baselines maps only):
+            ``csr.ent_weight`` = per-entry KB weight, ``csr.owner_id`` set.
     """
     from .engine import DmInputs
 
-    cells_all = [np.asarray(sv.cell_row, np.int64) * int(vmap.n_grid)
-                 + np.asarray(sv.cell_col, np.int64) for sv in vmap.streams]
-    if fold == "auto":
-        fold = choose_fold(cells_all, int(vmap.n_grid))
-    if fold == "col":
-        csr, w_ent = csr_from_owner(vmap.owner)
-    else:
-        csr = csr_from_value_cells(cells_all, n_grid=int(vmap.n_grid), fold=fold,
-                                   extra_id=f"{int(vmap.pattern_id):016x}")
-        w_ent = None
+    csr, w_ent = owner_csr(vmap, owner_kernel, fold=fold)
     S = len(vmap.streams)
     if csr.n_stream > S:
         raise ValueError(f"owner CSR references {csr.n_stream} streams, map has {S}")
@@ -86,7 +86,12 @@ def dm_inputs_from_value_map(vmap, *, s_main: float = 1.0, s_heavy: float = 1.0,
         c_v[s, :nv] = c
         w_v[s, :nv] = w
         fmts.append(f)
-    # the per-entry CSR weight must be the per-value static weight
+    # nearest: WS-P's per-entry CSR weight must be the per-value static weight
+    # (KB: the per-entry kernel product is csr.ent_weight; w_v stays per value)
+    if csr.ent_weight is not None:
+        ew = np.asarray(csr.ent_weight)
+        if ew.shape != (csr.n_entries,) or not np.all(np.isfinite(ew)) or np.any(ew <= 0):
+            raise ValueError("owner CSR ent_weight must be finite and > 0 per entry")
     if w_ent is not None:
         sv_w = np.array([np.sqrt(float(vmap.streams[s].n_contrib[v])) if vmap.normalise
                          else 1.0 for s, v in zip(csr.ent_stream, csr.ent_value)])
