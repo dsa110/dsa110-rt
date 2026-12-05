@@ -82,28 +82,27 @@ def rho(fmt: str, kern: OwnerKernel, p_px=P_PX, *, normalise=True) -> np.ndarray
     return num.real / np.sqrt(Ntot * den)
 
 
-def box_rate(fmt: str, kern: OwnerKernel) -> float:
-    """The study's Euclidean rate in the searched box (pixels -124..124) / PB in box."""
-    return S.rate(rho(fmt, kern, S.p))
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out-dir", default=str(OUT_DIR))
+    ap.add_argument("--raw", action="store_true",
+                    help="unnormalised KB (the study's kb: per-value weight sum_t C(t - f)) "
+                         "instead of the production sum C = 1 per axis")
     args = ap.parse_args(argv)
+    norm = not args.raw
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     c = len(P_PX) // 2
     for fmt, kern in CASES:
         t0 = time.time()
-        r = rho(fmt, kern)
+        r = rho(fmt, kern, normalise=norm)
         r_un = rho(fmt, kern, normalise=False) if not kern.is_nearest else r
-        rate = box_rate(fmt, kern)
+        rate = S.rate(rho(fmt, kern, S.p, normalise=norm))
         lab = kern.label()
         e124 = int(np.argmin(np.abs(P_PX - 124)))
         meta = dict(fmt=fmt, owner_kernel=lab, wu=kern.wu, wv=kern.wv, betas=list(kern.betas()),
-                    normalised=True, axes="rho[i_l, i_m]: first index l (image col), second m "
+                    normalised=norm, axes="rho[i_l, i_m]: first index l (image col), second m "
                     "(image row); offsets p_px in 45\" pixels from the image centre",
                     model="docs/x2/gridkern/study.py rho (real core uv, 82 antennas, 3321 "
                           "baselines; noise flattened per pixel)",

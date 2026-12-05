@@ -349,6 +349,13 @@ def _fill_inactive(r: np.ndarray, ok: np.ndarray) -> np.ndarray:
     return np.where(ok, r, 1.0)
 
 
+def _host(x):
+    """A torch tensor (any device) as numpy; anything else unchanged."""
+    if hasattr(x, "detach") and hasattr(x, "cpu"):
+        return x.detach().cpu().numpy()
+    return x
+
+
 def pixel_scale_map(st, n_grid: int):
     """``(scale_ref, ratio)`` of a DM state: the engine's per-pixel image scale is
     ``scale_ref * ratio[row, col]``. ``ratio`` is None when the map is uniform (today:
@@ -359,7 +366,7 @@ def pixel_scale_map(st, n_grid: int):
     Accepts the KB noise-flattening forms of gridkern PLAN.md K4: ``mask_scaled``
     ``[N, N]`` or flat ``[N*N]`` per pixel, ``image_scale`` scalar or per pixel."""
     N = int(n_grid)
-    isc = np.asarray(getattr(st, "image_scale", 1.0), dtype=np.float64)
+    isc = np.asarray(_host(getattr(st, "image_scale", 1.0)), dtype=np.float64)
     if isc.ndim > 0 and isc.size == N * N:
         m = isc.reshape(N, N)
         ok = np.isfinite(m) & (m > 0)
@@ -376,7 +383,7 @@ def pixel_scale_map(st, n_grid: int):
     ms = getattr(st, "mask_scaled", None)
     if ms is None:
         return ref, None
-    ms = np.asarray(ms, dtype=np.float32)
+    ms = np.asarray(_host(ms), dtype=np.float32)
     if ms.size != N * N:
         if ms.size == 1:
             return ref, None
@@ -413,12 +420,17 @@ class DmTapGeom:
         return 1 if self.U.ndim == 2 else int(self.U.shape[2])
 
     @classmethod
-    def build(cls, st) -> "DmTapGeom":
+    def build(cls, st, fp_cache: Optional[dict] = None) -> "DmTapGeom":
         inp = st.inp
         csr = inp.csr
         N = int(csr.n_grid)
         V = int(np.asarray(inp.c_v).shape[1])
-        fp = csr_footprints(csr, V)
+        key = (id(csr), V)
+        fp = fp_cache.get(key) if fp_cache is not None else None
+        if fp is None:
+            fp = csr_footprints(csr, V)
+            if fp_cache is not None:
+                fp_cache[key] = fp          # (a cache local to one set-up: csrs alive)
         cw = np.asarray(inp.c_v, np.float64) * np.asarray(inp.weights(), np.float64)
         # the engine decodes in fp32: ((code * f32(c)) * f32(w)); fold both into amp
         scale, ratio = pixel_scale_map(st, N)
@@ -611,9 +623,10 @@ class PsrTap:
         # static tables for every owned DM up front (and on the device: no H2D
         # of them, and no first-use sync, inside a cycle)
         gpu = getattr(engine, "_gpu", None)
+        fp_cache: dict = {}                       # DMs share one CSR: footprints once
         for d, st in engine.states.items():
             try:
-                self.geom[d] = DmTapGeom.build(st)
+                self.geom[d] = DmTapGeom.build(st, fp_cache=fp_cache)
                 if gpu is not None:
                     self.geom[d].gpu_tables(gpu.dev)
             except Exception as exc:                       # noqa: BLE001 -- loud, per DM

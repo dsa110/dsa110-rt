@@ -525,13 +525,8 @@ def test_failed_setup_is_loud_in_the_mon_payload(caplog):
     assert "set-up failed" in tap.status()["error"] and tap.status()["enabled"] is False
     assert any("FAILED" in r.getMessage() for r in caplog.records)
     tap.on_cycle(eng, 0)                                             # a no-op, never raises
-    try:
-        payloads = S.mon_payloads(svc, opoint="2x-test")
-    except Exception:                                                # noqa: BLE001
-        payloads = None
-    if payloads is not None:
-        ps = payloads["/mon/search_rt/13/compute/1"]["psrtrack"]
-        assert ps["enabled"] is False and "set-up failed" in ps["error"]
+    ps = S.mon_payloads(svc, opoint="2x-test")["/mon/search_rt/13/compute/1"]["psrtrack"]
+    assert ps["enabled"] is False and "set-up failed" in ps["error"]
 
 
 def test_dm_table_failure_fails_its_jobs_loudly(tmp_path):
@@ -628,3 +623,32 @@ def test_gpu_tap_kb_production_size_equals_cpu_and_fits_budget():
     print(f"\npsrtap GPU ms per call (S={S}, V={Vn}, hop={n}): "
           + ", ".join(f"{k}/{j}j {v}" for (k, j), v in report.items()), flush=True)
     assert max(report.values()) < 3.0
+
+
+@pytest.mark.parametrize("kname", ["nearest"] + sorted(KERNELS))
+def test_tap_phasors_equal_beam_ref_reference_beam(kname):
+    """The tap's per-value phasors == beam_ref's reference-beam phasors (the value map
+    with the CSR's footprints) at centre / edge / corner / fractional pixels."""
+    from dsart.x2.psr import beam_ref as B
+
+    pos = random_positions(8, V, N, radius=9, seed=41)
+    cells = [np.where(np.isfinite(P[:, 0]), np.rint(P[:, 0]) * N + np.rint(P[:, 1]), -1)
+             .astype(np.int64) for P in pos]
+    csr = (csr_from_value_cells(cells, n_grid=N, fold="col") if kname == "nearest"
+           else kb_csr(pos, N, KERNELS[kname], fold="col"))
+    streams = tuple(B.VMStream(cell_row=np.where(c >= 0, c // N, -1),
+                               cell_col=np.where(c >= 0, c % N, -1),
+                               n_contrib=np.ones(V, np.int64), n_heavy=2) for c in cells)
+    vm = B.VMLite(n_grid=N, cell_lambda=1.0, normalise=False, heavy_threshold=None,
+                  pattern_id=1, n_sub=4, streams=streams)
+    vmf = B.with_footprints(vm, csr)
+    geom = DmTapGeom.build(_st(csr, Vn=V))
+    U, W, amp = geom.tensors("cpu")
+    q = tap_phasors(U, W, amp, torch.tensor(PIXELS, dtype=torch.float64), N).numpy() * N ** 2
+    h = N // 2
+    for s in range(8):
+        fp = B.stream_footprint(vmf, s)
+        for j, (r, c) in enumerate(PIXELS):
+            ph = B._fp_phasor(fp, r - h, c - h, N)                     # [V]
+            np.testing.assert_allclose(q[s, j, :, 0], ph.real, atol=3e-6)
+            np.testing.assert_allclose(q[s, j, :, 1], -ph.imag, atol=3e-6)
