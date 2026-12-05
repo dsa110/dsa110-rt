@@ -108,6 +108,44 @@ def test_gpu_engine_matches_cpu_engine(tmp_path):
 
 @_gpu
 @pytest.mark.slow
+def test_gpu_shadow_under_overlap_settings(tmp_path):
+    """Phase O settings (chunked / prefetched copies, ready order, device Layer-1): the
+    annulus hooks run inside the restructured phased cycle with no error, the box
+    candidates equal annulus-off under the same settings, and the annulus candidates
+    equal those of the default settings. Skipped on trees without Phase O."""
+    import dataclasses
+    import json
+
+    from dsart.x2.search.engine import EngineConfig
+    ovl = dict(fetch_chunks=4, prefetch_next=True, dm_order="ready", layer1_device=True)
+    if not set(ovl) <= {f.name for f in dataclasses.fields(EngineConfig)}:
+        pytest.skip("no Phase O settings in this tree")
+    col, row = 128 - 171, 128 + 132
+    burst = (col, row, 2 * 384 + 210, 0.006)
+    runs = {}
+    for name, mode, kw in (("ref", "shadow", {}), ("ovl", "shadow", ovl), ("off", "off", ovl)):
+        eng, _spec = _engine(mode, tmp_path / name if mode != "off" else None, backend="gpu",
+                             burst=burst, cfg_kw=kw)
+        res = [eng.process_cycle(k) for k in (1, 2, 3)]
+        runs[name] = [[(c.l, c.m, c.t_tier, c.fdm_local, c.filt, round(float(c.snr), 4))
+                       for c in r.candidates] for r in res]
+        if mode != "off":
+            assert eng.annulus_status()["errors"] == 0, eng.annulus_status()
+        close = getattr(eng, "close", None)
+        if close is not None:
+            close()
+    assert runs["ovl"] == runs["off"]                       # box untouched by the annulus
+
+    def ann(name):
+        p = tmp_path / name / "annulus_half0.jsonl"
+        return sorted((r["cycle"], r["l"], r["m"], r["t_tier"], r["filt"], r["snr"])
+                      for r in map(json.loads, p.read_text().splitlines()))
+    a_ref, a_ovl = ann("ref"), ann("ovl")
+    assert a_ref and a_ref == a_ovl
+
+
+@_gpu
+@pytest.mark.slow
 def test_gpu_noise_only_no_false_alarms():
     eng, spec = _engine("shadow", None, backend="gpu", n_cycles=6, seed=17)
     mx = []
@@ -145,7 +183,6 @@ def test_gpu_cost_production_shapes():
     from dsart.x2.search.annulus import AnnulusEngine
     from dsart.x2.search.engine import EngineConfig
     from dsart.x2.search.filters import FilterBank
-    from dsart.x2.search.gpu_backend import _OnStream
 
     imgs, half, oplan = _half_specs()
     ann = _ann()
@@ -216,14 +253,12 @@ def test_gpu_cost_production_shapes():
         for d, st in eng.states.items():
             an.gpu_detect(st, k, b_dev)
         tb = time.perf_counter()
-        with _OnStream(gpu.compute):
-            hb = {kk: tuple(t.cpu() for t in v) for kk, v in b_dev.items()}
-        hb = {kk: tuple(t.numpy() for t in v) for kk, v in hb.items()}
+        gpu.compute.synchronize()                  # the engine's phase-B D2H wait
         tc = time.perf_counter()
         for d, st in eng.states.items():
             r = _Res()
             r.t0 = st.spec.cycle_rows(k)[0]
-            an.finish(st, k, hb, r)
+            an.finish(st, k, r)
         te = time.perf_counter()
         host.append(1e3 * (te - a))
         hooks.append((1e3 * (ta - a), 1e3 * (tb - ta), 1e3 * (tc - tb), 1e3 * (te - tc)))

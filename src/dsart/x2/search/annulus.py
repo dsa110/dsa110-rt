@@ -1233,6 +1233,8 @@ class _AnnDm:
         self.ring = (np.zeros((self.R, self.F, 2, NB), dtype=np.float16)
                      if cfg.backend == "cpu" else None)
         self.ok = False                       # this cycle's phases ran (GPU A -> B -> C)
+        self.h = None                         # GPU: phase B's pinned D2H (host tensors)
+        self.h_ev = None
         self.sigma_last = None
         self.s_k_last = None
 
@@ -1254,10 +1256,16 @@ class AnnulusEngine:
     ``inp.annulus is not None``; none raises into the cycle):
 
     * CPU / twin path: :meth:`cpu_dm` after the box's DM-cycle (``_process_dm``);
-    * GPU phased path: :meth:`gpu_image` (phase A, after the DM's image launches: K1 +
-      FFT into the beam ring + Layer-1 on the device), :meth:`gpu_detect` (phase B, after
-      K3b: detector + top-k + Layer-2 sigma, added to the phase-B D2H dict) and
-      :meth:`finish` (phase C: Layer-2 update, decode, log / emit).
+    * GPU phased path (``_process_cycle_phased``): :meth:`gpu_image` for every annulus
+      DM at the start of phase B, right after the Layer-1 D2H (K1 + beam GEMMs into the
+      beam ring + Layer-1 on the device: the GPU runs it while the host does the box's
+      Layer-1 updates), :meth:`gpu_detect` per DM after its K3b launch (detector + top-k +
+      Layer-2 sigma + their D2H into pinned memory, covered by the engine's phase-B wait),
+      and :meth:`finish_cycle` from ``process_cycle`` after the phased cycle, before the
+      C1 merge (Layer-2 update, decode, log / emit).
+
+    These positions leave every line that the Phase O rewrite of the phased cycle
+    (x2/kbring) changed untouched.
     """
 
     MAX_LOG_PER_CYCLE = 32           # JSONL records per cycle (all DMs)
@@ -1517,15 +1525,16 @@ class AnnulusEngine:
                 k1_module(-(-(f1 - f0) // 8) * 8).get_function("k1_staged")
 
     def gpu_image(self, st, k: int) -> None:
-        """Phase A (after the DM's box image launches): K1 with the annulus CSR + irfft
-        into the device beam ring for the cycle's new rows, then Layer-1 per (fine DM,
-        arm) on the device (no host round trip)."""
+        """Start of phase B (after the box's phase A): K1 with the annulus CSR + the beam
+        GEMMs into the device beam ring for the cycle's new rows, then Layer-1 per (fine
+        DM, arm) on the device (no host round trip)."""
         x = self.dm.get(st.spec.d)
         if x is None:
             return
         a = time.perf_counter()
         self._new_cycle(k)
         x.ok = False
+        x.h = None
         try:
             self._gpu_image(st, k, x)
             x.ok = True
@@ -1592,16 +1601,17 @@ class AnnulusEngine:
             x.sig_inv_dev = (1.0 / sig).view(x.F, 2).contiguous()
             gpu._mark(spec.d, "ann_img", ea, gpu._ev(stream))
 
-    def gpu_detect(self, st, k: int, b_dev: dict) -> None:
+    def gpu_detect(self, st, k: int, b_dev: Optional[dict] = None) -> None:
         """Phase B (after the DM's K3b launches): the detector + top-k + Layer-2 sigma on
-        the device; adds ``b_dev[("ann", d)]`` so the engine's ONE phase-B D2H brings
-        them back."""
+        the device, then their (small) D2H into pinned memory on the compute stream --
+        before the engine's phase-B D2H, whose one wait therefore covers it. ``b_dev``
+        (the engine's dict) is not touched."""
         x = self.dm.get(st.spec.d)
         if x is None or not x.ok:
             return
         a = time.perf_counter()
         try:
-            b_dev[("ann", st.spec.d)] = self._gpu_detect(st, k, x)
+            self._gpu_detect(st, k, x)
         except Exception:                                   # noqa: BLE001
             x.ok = False
             self._err("gpu_detect", st.spec.d)
@@ -1647,18 +1657,31 @@ class AnnulusEngine:
             _clipstd(work.view(K2 * sp, -1), l2s, stream=stream)
             l2 = torch.sqrt(torch.square(l2s).view(K2, sp).mean(dim=1))
             gpu._mark(spec.d, "ann_det", ea, gpu._ev(stream))
-        return (vals, idx, pks, es, l2, x.sig_dev)
+            x.h = tuple(v.to("cpu", non_blocking=True) for v in (vals, idx, pks, es, l2, x.sig_dev))
+            x.h_ev = torch.cuda.Event()
+            x.h_ev.record(stream)
 
-    def finish(self, st, k: int, b_host: dict, res) -> list:
+    def finish_cycle(self, k: int, per_dm: dict) -> list:
+        """After the phased cycle (``OwnerEngine.process_cycle``, before the C1 merge):
+        :meth:`finish` for every annulus DM with a result."""
+        out = []
+        for d in self.dm:
+            if d in per_dm:
+                out += self.finish(self.eng.states[d], k, per_dm[d])
+        return out
+
+    def finish(self, st, k: int, res) -> list:
         """Phase C: Layer-2 update (decode used the state before it), decode, log /
         emit. ``res`` is the DM's ``DmCycleResult`` (valid fraction; emit target)."""
         x = self.dm.get(st.spec.d)
-        key = ("ann", st.spec.d)
-        if x is None or not x.ok or key not in b_host:
+        if x is None or not x.ok or x.h is None:
             return []
         a = time.perf_counter()
         try:
-            out = self._finish(st, k, b_host[key], res, x)
+            x.h_ev.synchronize()                   # done: the engine's phase-B wait covered it
+            h = tuple(t.numpy() for t in x.h)
+            x.h = None
+            out = self._finish(st, k, h, res, x)
         except Exception:                                   # noqa: BLE001
             self._err("finish", st.spec.d)
             out = []

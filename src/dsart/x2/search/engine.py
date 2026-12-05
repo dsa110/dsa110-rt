@@ -60,8 +60,6 @@ from .geometry import CYCLE_NATIVE, DmSpec, OwnerPlan
 __all__ = ["EngineConfig", "DmInputs", "DmState", "DmCycleResult", "CycleResult",
            "OwnerEngine"]
 
-_LOG = logging.getLogger(__name__)
-
 
 def merge_c1_split(cands: List[Candidate2x], **kw) -> List[Candidate2x]:
     """``merge_c1`` run separately on the box candidates and the annulus candidates
@@ -73,6 +71,9 @@ def merge_c1_split(cands: List[Candidate2x], **kw) -> List[Candidate2x]:
         return merge_c1(cands, **kw)
     box = [c for c in cands if not c.flags & ANNULUS_FLAG]
     return (merge_c1(box, **kw) if box else []) + merge_c1(ann, **kw)
+
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -347,6 +348,8 @@ class OwnerEngine:
                                                   keep_maps=keep_maps)
         if self.psr_tap is not None:
             self._run_psr_tap(int(k), phase_ms)
+        if self.annulus is not None and self._gpu is not None:      # ANN hook C: decode
+            self.annulus.finish_cycle(int(k), per_dm)
         a = time.perf_counter()
         for spec in self.order_dms():
             cands.extend(per_dm[spec.d].candidates)
@@ -645,13 +648,15 @@ class OwnerEngine:
             t0, t1 = self._dm_image(st, k, tms[st.spec.d], copied=copies.get(st.spec.d))
             rows[st.spec.d] = (t0, t1)
             l1_dev[st.spec.d] = gpu.layer1_launch(st, t0)
-            if self.annulus is not None and st.inp.annulus is not None:  # ANN hook A
-                self.annulus.gpu_image(st, k)
         a = time.perf_counter()
         ph["a_host"] = 1e3 * (a - t_ph)
         l1_host = gpu.to_host(l1_dev)
         t_ph = time.perf_counter()
         sync_ms = ph["a_sync"] = 1e3 * (t_ph - a)
+        if self.annulus is not None:          # ANN hook A: the GPU images the beams while
+            for st in order:                  # the host runs the Layer-1 updates below
+                if st.inp.annulus is not None:
+                    self.annulus.gpu_image(st, k)
         sig, b_dev, shapes = {}, {}, {}
         for st in order:                                         # phase B
             d = st.spec.d
@@ -683,8 +688,6 @@ class OwnerEngine:
                                      (vals, idx, tkv, shapes[d]), None, None,
                                      sigma_new=sigma_new, sigma_applied=sigma_applied,
                                      s_k_applied=s_k_applied, keep_maps=keep_maps, tm=tms[d])
-            if self.annulus is not None and st.inp.annulus is not None:  # ANN hook C
-                self.annulus.finish(st, k, b_host, out[d])
         ph["c_host"] = 1e3 * (time.perf_counter() - t_ph)
         for key in ("k0_ms", "image_ms", "layer1_ms", "k3b_ms", "decode_ms"):
             ph[key] = float(sum(t.get(key, 0.0) for t in tms.values()))
