@@ -35,6 +35,25 @@ stream ``s`` contributed, BEFORE the stage-2 (inter-sub-band) shifts:
   reference frequency ``subband_ref_freqs_GHz(csf, n_sub)[g, s]`` and standard
   dedispersion with those channel frequencies reproduces the search's stage 2.
 
+RING (fan-beam) tap (x2/fu-psr; :class:`RingTapGeom`): outside the imaged box, the
+annulus's per-arm 1-D fan beams (``dsart.x2.search.annulus`` CSR, ``sigma_arm``
+normalisation) evaluated at the pulsar's fractional 1-D offsets (EW: column offset,
+NS: row offset), per stream, before stage 2, written as ONE channel per stream:
+``aw * EW + bw * NS`` (the annulus's own pair weights, ``aw^2 + bw^2 = 1``: the
+optimal linear combination of the two independent-noise arms, 0.711 of the box at a
+beam centre; one statistic keeps the beam.fil layout and the fold unchanged). Schema-2
+jobs carry ``segments`` (box / ring per time range): the source of a cycle is the
+segment at its mid time; beam.json records the per-row ``segments`` (box / ring / gap),
+``rows_by_src`` and ``seg_norm``.
+
+Host path (RESULTS 9.10): :class:`GpuTapLauncher` keeps the device / pinned buffers
+and raw kernel handles, so a DM's tap is one H2D copy, two kernel launches per 8 jobs
+(phasors with the output zeroing folded in, then the tap), one D2H and an event --
+instead of ~15 GIL-releasing torch / cupy calls, each of which can wait a GIL switch
+interval behind the engine's other threads. Phasors are bit-identical to the old
+path, the output equal to fp32 atomics order (tests/x2/test_psr_tap_launcher_gpu.py);
+the writer is vectorised over jobs (byte-identical files).
+
 Real time first: the tap runs at the END of the cycle (after the engine's
 last host<->device sync), on the engine's compute stream, as one batched
 matmul per DM (all its jobs); the device result goes to pinned host memory
@@ -67,14 +86,16 @@ import numpy as np
 
 from .filwriter import FilterbankWriter
 from .footprint import csr_footprints
-from .jobs import TrackJob, status_key
+from .jobs import SCHEMAS, SRC_GAP, TrackJob, status_key
 
-__all__ = ["TapConfig", "DmTapGeom", "PsrTap", "FailedTap", "tap_rows", "tap_phasors",
-           "TAP_CODE_VERSION"]
+__all__ = ["TapConfig", "DmTapGeom", "RingTapGeom", "PsrTap", "FailedTap", "tap_rows",
+           "tap_phasors", "ring_phasors", "ring_tables", "ring_offsets", "gpu_tap",
+           "GpuTapLauncher", "TAP_CODE_VERSION"]
 
 _LOG = logging.getLogger("dsart.x2.psr.tap")
 
-TAP_CODE_VERSION = "psrtap-2 (2026-12-05: multi-cell owner kernels, per-pixel scale)"
+TAP_CODE_VERSION = ("psrtap-3 (2026-12-05: launcher host path, ring fan-beam tap, "
+                    "box/ring segments)")
 NATIVE_S = 32.768e-6
 CYCLE_NATIVE = 6144
 
@@ -237,6 +258,84 @@ extern "C" __global__ void psr_tap(const char2* __restrict__ codes, const float2
     for (int j = 0; j < MAXJ; ++j)
         if (j < J) atomicAdd(out + ((long long)s * Jtot + j0 + j) * n + tt, acc[j]);
 }
+// --- launcher variants (x2/fu-psr): the psr_q / psr_qm bodies above, statement for
+// statement (bit-identical q), plus a grid-stride zero of the tap output ``zout[nz]``
+// (the old path's separate torch.zeros), so one launch replaces two
+extern "C" __global__ void psr_q_z(const float* __restrict__ ey, const float* __restrict__ ex,
+                                   const int* __restrict__ ui, const int* __restrict__ wi,
+                                   const float* __restrict__ amp, float* __restrict__ q,
+                                   int S, int V, int J, int N, float* __restrict__ zout,
+                                   long long nz)
+{
+    long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    long long tot = (long long)S * J * V;
+    for (long long z = i; z < nz; z += (long long)gridDim.x * blockDim.x) zout[z] = 0.f;
+    if (i >= tot) return;
+    int v = (int)(i % V);
+    long long r = i / V;
+    int j = (int)(r % J);
+    int s = (int)(r / J);
+    int sv = s * V + v;
+    float a = amp[sv];
+    const float* py = ey + ((long long)j * N + ui[sv]) * 2;
+    const float* px = ex + ((long long)j * N + wi[sv]) * 2;
+    float pr = py[0] * px[0] - py[1] * px[1];
+    float pim = py[0] * px[1] + py[1] * px[0];
+    q[i * 2] = a * pr;
+    q[i * 2 + 1] = -a * pim;
+}
+extern "C" __global__ void psr_qm_z(const float* __restrict__ ey, const float* __restrict__ ex,
+                                    const int* __restrict__ ui, const int* __restrict__ wi,
+                                    const float* __restrict__ amp, float* __restrict__ q,
+                                    int S, int V, int J, int N, int M, float* __restrict__ zout,
+                                    long long nz)
+{
+    long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    long long tot = (long long)S * J * V;
+    for (long long z = i; z < nz; z += (long long)gridDim.x * blockDim.x) zout[z] = 0.f;
+    if (i >= tot) return;
+    int v = (int)(i % V);
+    long long r = i / V;
+    int j = (int)(r % J);
+    int s = (int)(r / J);
+    long long svm = ((long long)s * V + v) * M;
+    const float* eyj = ey + (long long)j * N * 2;
+    const float* exj = ex + (long long)j * N * 2;
+    float qr = 0.f, qi = 0.f;
+    for (int m = 0; m < M; ++m) {
+        float a = amp[svm + m];
+        if (a == 0.f) continue;
+        const float* py = eyj + (long long)ui[svm + m] * 2;
+        const float* px = exj + (long long)wi[svm + m] * 2;
+        float pr = py[0] * px[0] - py[1] * px[1];
+        float pim = py[0] * px[1] + py[1] * px[0];
+        qr = fmaf(a, pr, qr);
+        qi = fmaf(a, pim, qi);
+    }
+    q[i * 2] = qr;
+    q[i * 2 + 1] = -qi;
+}
+// ring (fan-beam) tap: q[s, j, v] = amp[s, v] * (Re E, -Im E), E = et[j, ui[s, v]], the
+// per-job 1-D table [J, T] (both arms' k = -n1/2..n1/2, arm weight folded in)
+extern "C" __global__ void psr_q1_z(const float* __restrict__ et, const int* __restrict__ ui,
+                                    const float* __restrict__ amp, float* __restrict__ q,
+                                    int S, int V, int J, int T, float* __restrict__ zout,
+                                    long long nz)
+{
+    long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    long long tot = (long long)S * J * V;
+    for (long long z = i; z < nz; z += (long long)gridDim.x * blockDim.x) zout[z] = 0.f;
+    if (i >= tot) return;
+    int v = (int)(i % V);
+    long long r = i / V;
+    int j = (int)(r % J);
+    int s = (int)(r / J);
+    int sv = s * V + v;
+    float a = amp[sv];
+    const float* pe = et + ((long long)j * T + ui[sv]) * 2;
+    q[i * 2] = a * pe[0];
+    q[i * 2 + 1] = -(a * pe[1]);
+}
 """
 _GPU_MOD = None
 GPU_MAXJ = 8
@@ -250,82 +349,265 @@ def _gpu_module():
         _GPU_MOD.get_function("psr_q")
         _GPU_MOD.get_function("psr_qm")
         _GPU_MOD.get_function("psr_tap")
+        for name in ("psr_q_z", "psr_qm_z", "psr_q1_z"):
+            _GPU_MOD.get_function(name)
     return _GPU_MOD
 
 
-def phase_tables(yx: np.ndarray, n_grid: int, jscale=None) -> np.ndarray:
+def phase_tables(yx: np.ndarray, n_grid: int, jscale=None, out: Optional[np.ndarray] = None
+                 ) -> np.ndarray:
     """float32 ``[2, J, N, 2]``: ``exp(2 pi i k y' / N)`` (row axis) and the same for
     ``x'`` (col axis), ``k = index - N/2``; the phase reduced mod 1 in float64.
     ``jscale [J]`` (optional, float64): folded into the row-axis table of each job
-    (the per-pixel image-scale ratio; None = today's tables bit for bit)."""
+    (the per-pixel image-scale ratio; None = today's tables bit for bit). ``out``: a
+    float32 ``[2, J', N, 2]`` buffer (``J' >= J``) whose first J jobs are written (the
+    GPU launcher's pinned staging; the same values)."""
     N = int(n_grid)
+    J = int(yx.shape[0])
     k = np.arange(N, dtype=np.float64) - N // 2
-    out = np.empty((2, yx.shape[0], N, 2), dtype=np.float32)
+    if out is None:
+        out = np.empty((2, J, N, 2), dtype=np.float32)
     for a in range(2):
         p = k[None, :] * (np.asarray(yx[:, a], np.float64)[:, None] - N / 2.0) / N
         p = 2.0 * np.pi * (p - np.floor(p))
         if a == 0 and jscale is not None:
             js = np.asarray(jscale, np.float64).reshape(-1, 1)
-            out[a, :, :, 0] = np.cos(p) * js
-            out[a, :, :, 1] = np.sin(p) * js
+            out[a, :J, :, 0] = np.cos(p) * js
+            out[a, :J, :, 1] = np.sin(p) * js
         else:
-            out[a, :, :, 0] = np.cos(p)
-            out[a, :, :, 1] = np.sin(p)
+            out[a, :J, :, 0] = np.cos(p)
+            out[a, :J, :, 1] = np.sin(p)
     return out
+
+
+def ring_offsets(yx: np.ndarray, n_grid: int) -> np.ndarray:
+    """float64 ``[J, 2]`` fan-beam offsets of fractional pixels ``yx [J, 2]`` (row, col):
+    column 0 = the EW beam offset (image COLUMN - N/2), column 1 = the NS beam offset
+    (image ROW - N/2) -- annulus.py's geometry (EW beam ``i`` = column offset ``i``)."""
+    yx = np.asarray(yx, np.float64).reshape(-1, 2)
+    h = float(int(n_grid) // 2)
+    return np.stack([yx[:, 1] - h, yx[:, 0] - h], axis=1)
+
+
+def ring_tables(off: np.ndarray, n1: int, arm_w=(1.0, 1.0), out: Optional[np.ndarray] = None
+                ) -> np.ndarray:
+    """float32 ``[J, 2 (n1 + 1), 2]``: per job, arm ``a`` and signed 1-D frequency
+    ``k = -n1/2..n1/2`` (column ``a (n1 + 1) + k + n1/2``) the phasor ``arm_w[a] exp(2 pi i
+    k off[j, a] / n1)``, the phase reduced mod 1 in float64 as :func:`phase_tables`.
+    ``off [J, 2]``: :func:`ring_offsets`. ``out``: a ``[J', T, 2]`` buffer, ``J' >= J``."""
+    n1 = int(n1)
+    nh = n1 // 2
+    off = np.asarray(off, np.float64).reshape(-1, 2)
+    J = off.shape[0]
+    if out is None:
+        out = np.empty((J, 2 * (n1 + 1), 2), dtype=np.float32)
+    k = np.arange(-nh, nh + 1, dtype=np.float64)
+    for a in range(2):
+        p = k[None, :] * off[:, a][:, None] / n1
+        p = 2.0 * np.pi * (p - np.floor(p))
+        w = float(arm_w[a])
+        sl = slice(a * (n1 + 1), (a + 1) * (n1 + 1))
+        out[:J, sl, 0] = np.cos(p) * w
+        out[:J, sl, 1] = np.sin(p) * w
+    return out
+
+
+def ring_phasors(geom: "RingTapGeom", yx: np.ndarray) -> np.ndarray:
+    """``q [S, J, V, 2]`` float32 of the ring tap at fractional pixels ``yx [J, 2]``: the
+    GPU's ``psr_q1_z`` on the host, operation for operation (float32 ``amp * table``), so
+    the CPU and GPU ring phasors are identical."""
+    tab = ring_tables(ring_offsets(yx, geom.n_grid), geom.n1, geom.arm_w)    # [J, T, 2]
+    a = geom.amp.astype(np.float32)                                          # [S, V]
+    e = tab[:, geom.ui, :]                                                   # [J, S, V, 2]
+    q = np.empty((a.shape[0], tab.shape[0], a.shape[1], 2), dtype=np.float32)
+    q[..., 0] = a[:, None, :] * np.moveaxis(e[..., 0], 0, 1)
+    q[..., 1] = -(a[:, None, :] * np.moveaxis(e[..., 1], 0, 1))
+    return q
+
+
+class GpuTapLauncher:
+    """Persistent launch state of the GPU tap for one (tables, device, code ring, rows):
+    pinned table staging (double buffered), device tables / phasors / output, cached
+    kernel handles and raw-pointer arguments. A cycle's tap of one DM is ONE table H2D
+    and TWO kernel launches per 8 jobs (the phasors with the output zeroing fused in,
+    then the row sum), with no device or pinned allocation and no per-call cupy views.
+
+    Why (x2/fu-psr, RESULTS §9.10): the old path made ~15 GIL-releasing torch / cupy
+    calls per DM batch (pin_memory, H2D, zeros, empty, 2 contiguous, 2 launches with 9
+    cupy array views, D2H, events). Each release lets another thread hold the GIL for up
+    to the switch interval before the cycle thread gets it back, which is how a ~1 ms
+    tap read 4-14 ms of host time live. The kernels' arithmetic is the old path's: ``q``
+    is bit-identical, the output differs only by the fp32 atomics order (as run to run).
+
+    The returned output is a device VIEW, valid until the next launch on this launcher;
+    callers copy it out on the same stream before relaunching (``gpu_backend``)."""
+
+    def __init__(self, geom, codes, n: int, jcap: int) -> None:
+        import torch
+
+        self.dev = codes.device
+        self.S, self.V, self.R, _ = (int(v) for v in codes.shape)
+        self.n = int(n)
+        self.jcap = max(1, int(jcap))
+        self.ring = getattr(geom, "kind", "box") == "ring"
+        self.geom = geom
+        if self.ring:
+            self.T = 2 * (int(geom.n1) + 1)
+            tshape = (self.jcap, self.T, 2)
+        else:
+            self.N = int(geom.n_grid)
+            tshape = (2, self.jcap, self.N, 2)
+        self.tab_pin = [torch.empty(tshape, dtype=torch.float32).pin_memory() for _ in range(2)]
+        self.tab_np = [t.numpy() for t in self.tab_pin]
+        self.tab_guard: list = [None, None]  # event after the slot's last H2D (None = free)
+        self.slot = 0
+        self.tab_dev = torch.empty(tshape, dtype=torch.float32, device=self.dev)
+        self.q_dev = torch.empty((self.S, GPU_MAXJ, self.V, 2), dtype=torch.float32,
+                                 device=self.dev)
+        self.out_dev = torch.empty(self.S * self.jcap * self.n, dtype=torch.float32,
+                                   device=self.dev)
+        self.codes = codes
+        mod = _gpu_module()
+        self.f_tap = mod.get_function("psr_tap")
+        u64 = np.uint64
+        if self.ring:
+            ui, amp = geom.gpu_tables(self.dev)
+            self.f_q = mod.get_function("psr_q1_z")
+            self._static = (ui, amp)
+            self.p_ui, self.p_amp = u64(ui.data_ptr()), u64(amp.data_ptr())
+        else:
+            ui, wi, amp = geom.gpu_tables(self.dev)
+            self.M = int(geom.n_slots)
+            self.f_q = mod.get_function("psr_q_z" if self.M == 1 else "psr_qm_z")
+            self._static = (ui, wi, amp)
+            self.p_ui, self.p_wi, self.p_amp = (u64(ui.data_ptr()), u64(wi.data_ptr()),
+                                                u64(amp.data_ptr()))
+        self.p_codes = u64(codes.data_ptr())
+        self.p_tab = int(self.tab_dev.data_ptr())
+        self.p_q = u64(self.q_dev.data_ptr())
+        self.p_out = u64(self.out_dev.data_ptr())
+        self._cstreams: dict = {}
+        self.counters = dict(launches=0, staging_fallbacks=0)
+
+    def matches(self, codes, n: int, J: int) -> bool:
+        return (codes.data_ptr() == int(self.p_codes) and tuple(int(v) for v in codes.shape[:3])
+                == (self.S, self.V, self.R) and int(n) == self.n and int(J) <= self.jcap)
+
+    def _cstream(self, stream):
+        import cupy as cp
+
+        key = int(stream.cuda_stream)
+        cs = self._cstreams.get(key)
+        if cs is None:
+            cs = self._cstreams[key] = cp.cuda.ExternalStream(key)
+        return cs
+
+    def _stage(self, yx: np.ndarray, jscale):
+        """Host tables into a free pinned slot. Never waits: a slot whose last H2D has not
+        completed (not expected: the engine syncs every cycle and the slots alternate)
+        falls back to a fresh pinned buffer, counted."""
+        import torch
+
+        b = self.slot
+        self.slot ^= 1
+        g = self.tab_guard[b]
+        pin, buf = self.tab_pin[b], self.tab_np[b]
+        if g is not None and not g.query():
+            pin = torch.empty_like(self.tab_pin[b]).pin_memory()
+            buf = pin.numpy()
+            self.counters["staging_fallbacks"] += 1
+        if self.ring:
+            ring_tables(ring_offsets(yx, self.geom.n_grid), self.geom.n1, self.geom.arm_w,
+                        out=buf)
+        else:
+            phase_tables(yx, self.N, jscale, out=buf)
+        return b, pin
+
+    def launch(self, yx: np.ndarray, t0: int, n: int, *, jscale=None, vchunk: int = 96,
+               guard_event=None):
+        """Enqueue the tap of rows ``[t0, t0 + n)`` for the jobs at ``yx [J, 2]`` on the
+        CURRENT torch stream; returns the ``[S, J, n]`` float32 device view.
+        ``guard_event``: "caller" = the caller records an event after its D2H of the output
+        and hands it to :meth:`set_guard`; None = the launcher records its own guard."""
+        import torch
+
+        J = int(yx.shape[0])
+        if J > self.jcap or int(n) != self.n:
+            raise ValueError(f"launcher for {self.jcap} jobs x {self.n} rows, got {J} x {n}")
+        S, V, R = self.S, self.V, self.R
+        stream = torch.cuda.current_stream(self.dev)
+        cs = self._cstream(stream)
+        b, pin = self._stage(yx, jscale)
+        self.tab_dev.copy_(pin, non_blocking=True)
+        i32, u64 = np.int32, np.uint64
+        for j0 in range(0, J, GPU_MAXJ):
+            jn = min(GPU_MAXJ, J - j0)
+            tot = S * jn * V
+            grid = ((tot + 255) // 256,)
+            nz = np.int64(S * J * int(n) if j0 == 0 else 0)
+            if self.ring:
+                p_t = u64(self.p_tab + j0 * self.T * 8)
+                self.f_q(grid, (256,), (p_t, self.p_ui, self.p_amp, self.p_q, i32(S), i32(V),
+                                        i32(jn), i32(self.T), self.p_out, nz), stream=cs)
+            else:
+                p_ey = u64(self.p_tab + j0 * self.N * 8)
+                p_ex = u64(self.p_tab + (self.jcap + j0) * self.N * 8)
+                if self.M == 1:
+                    self.f_q(grid, (256,), (p_ey, p_ex, self.p_ui, self.p_wi, self.p_amp,
+                                            self.p_q, i32(S), i32(V), i32(jn), i32(self.N),
+                                            self.p_out, nz), stream=cs)
+                else:
+                    self.f_q(grid, (256,), (p_ey, p_ex, self.p_ui, self.p_wi, self.p_amp,
+                                            self.p_q, i32(S), i32(V), i32(jn), i32(self.N),
+                                            i32(self.M), self.p_out, nz), stream=cs)
+            self.f_tap(((int(n) + 127) // 128, S, (V + vchunk - 1) // vchunk), (128,),
+                       (self.p_codes, self.p_q, self.p_out, i32(S), i32(V), i32(R), i32(jn),
+                        i32(J), i32(j0), np.int64(t0), i32(n), i32(vchunk)), stream=cs)
+        if guard_event is None:
+            ev = torch.cuda.Event()
+            ev.record(stream)
+            self.tab_guard[b] = ev
+        else:
+            self.tab_guard[b] = None if guard_event == "caller" else guard_event
+        self.counters["launches"] += 1
+        return self.out_dev[:S * J * int(n)].view(S, J, int(n))
+
+    def set_guard(self, event) -> None:
+        """Guard the table slot of the LAST launch with ``event`` (recorded after it)."""
+        self.tab_guard[self.slot ^ 1] = event
+
+
+def tap_launcher(geom, codes, n: int, jcap: int) -> GpuTapLauncher:
+    """The geometry's cached :class:`GpuTapLauncher` for this code ring / row count (a new
+    one when the ring, the row count or the needed job capacity changed)."""
+    key = ("launcher", str(codes.device))
+    ln = geom.dev.get(key)
+    if ln is None or not ln.matches(codes, n, jcap):
+        cap = max(int(jcap), ln.jcap if ln is not None else 0)
+        ln = geom.dev[key] = GpuTapLauncher(geom, codes, n, cap)
+    return ln
 
 
 _AUTO = object()
 
 
-def gpu_tap(codes, geom: "DmTapGeom", yx: np.ndarray, t0: int, n: int, *, vchunk: int = 96,
-            jscale=_AUTO):
-    """The GPU tap (current torch stream): ``[S, J, n]`` float32 device tensor, the
-    same numbers as :func:`tap_phasors` + :func:`tap_rows` (fp32; the ``v`` sum in
-    chunks with atomics, so the order differs). No host sync, no copy of the codes:
-    one small kernel for the phasors (``psr_q`` one cell per value -- today's,
-    unchanged; ``psr_qm`` multi-cell footprints), one over the code ring rows.
-    ``jscale [J]``: per-job image-scale ratio (None = 1), folded into the phase
-    tables; default: ``geom.ratio_at(yx)`` (the engine's per-pixel scale map)."""
-    import cupy as cp
-    import torch
-
-    from ...image.tiled_combine_cuda import _ptr
-
-    mod = _gpu_module()
-    dev = codes.device
-    S, V, R, _ = (int(v) for v in codes.shape)
+def gpu_tap(codes, geom, yx: np.ndarray, t0: int, n: int, *, vchunk: int = 96,
+            jscale=_AUTO, jcap: Optional[int] = None, guard_event=None):
+    """The GPU tap (current torch stream): ``[S, J, n]`` float32 device tensor, the same
+    numbers as :func:`tap_phasors` + :func:`tap_rows` (box) or :func:`ring_phasors` +
+    :func:`tap_rows` (ring) in fp32 (the ``v`` sum in chunks with atomics, so the order
+    differs). No host sync, no copy of the codes, no allocation after the first call
+    (:class:`GpuTapLauncher`). ``jscale [J]``: per-job image-scale ratio (None = 1),
+    folded into the phase tables; default ``geom.ratio_at(yx)`` (the engine's per-pixel
+    scale map; None for a ring geometry). ``jcap``: launcher job capacity (default J).
+    The result is a VIEW of the launcher's output, valid until the next call with this
+    geometry and code ring."""
+    yx = np.ascontiguousarray(yx, dtype=np.float64).reshape(-1, 2)
     J = int(yx.shape[0])
-    N = int(geom.n_grid)
-    ui, wi, amp = geom.gpu_tables(dev)
-    M = int(geom.n_slots)
     if jscale is _AUTO:
         jscale = geom.ratio_at(yx)
-    tabs = torch.from_numpy(phase_tables(yx, N, jscale)).pin_memory().to(dev, non_blocking=True)
-    out = torch.zeros((S, J, int(n)), dtype=torch.float32, device=dev)
-    stream = torch.cuda.current_stream()
-    with cp.cuda.ExternalStream(stream.cuda_stream):
-        for j0 in range(0, J, GPU_MAXJ):
-            jn = min(GPU_MAXJ, J - j0)
-            q = torch.empty((S, jn, V, 2), dtype=torch.float32, device=dev)
-            ey = tabs[0, j0:j0 + jn].contiguous()
-            ex = tabs[1, j0:j0 + jn].contiguous()
-            tot = S * jn * V
-            if M == 1:
-                mod.get_function("psr_q")(
-                    ((tot + 255) // 256,), (256,),
-                    (_ptr(ey), _ptr(ex), _ptr(ui), _ptr(wi), _ptr(amp), _ptr(q), np.int32(S),
-                     np.int32(V), np.int32(jn), np.int32(N)))
-            else:
-                mod.get_function("psr_qm")(
-                    ((tot + 255) // 256,), (256,),
-                    (_ptr(ey), _ptr(ex), _ptr(ui), _ptr(wi), _ptr(amp), _ptr(q), np.int32(S),
-                     np.int32(V), np.int32(jn), np.int32(N), np.int32(M)))
-            mod.get_function("psr_tap")(
-                ((int(n) + 127) // 128, S, (V + vchunk - 1) // vchunk), (128,),
-                (_ptr(codes), _ptr(q), _ptr(out), np.int32(S), np.int32(V), np.int32(R),
-                 np.int32(jn), np.int32(J), np.int32(j0), np.int64(t0), np.int32(n),
-                 np.int32(vchunk)))
-    return out
+    ln = tap_launcher(geom, codes, int(n), max(J, int(jcap or 0)))
+    return ln.launch(yx, int(t0), int(n), jscale=jscale, vchunk=vchunk, guard_event=guard_event)
 
 
 def _fill_inactive(r: np.ndarray, ok: np.ndarray) -> np.ndarray:
@@ -414,6 +696,7 @@ class DmTapGeom:
     ratio: Optional[np.ndarray] = None      # [N, N] per-pixel scale / image_scale (None = 1)
     owner_id: Optional[str] = None
     dev: dict = field(default_factory=dict)     # device copies (torch)
+    kind = "box"
 
     @property
     def n_slots(self) -> int:
@@ -485,6 +768,104 @@ class DmTapGeom:
             self.dev[key] = tuple(torch.as_tensor(a, dtype=torch.float64, device=device)
                                   for a in (self.U, self.W, self.amp))
         return self.dev[key]
+
+
+@dataclass
+class RingTapGeom:
+    """Static per-DM tables of the RING tap: the annulus's per-arm 1-D fan beams
+    (``annulus.py`` R1/R2) evaluated per stream, before the stage-2 shifts, at the
+    pulsar's fractional 1-D offsets. For a value ``v`` on arm ``a`` at signed 1-D cell
+    ``k_v`` (the annulus CSR: a ``conj`` entry at cell ``|k|`` is ``k = -|k|``) the K1 ->
+    ``irfft(n1)`` -> offset ``i`` chain is exactly
+
+        beam_a(i) = sum_v c_v Re(val_v exp(2 pi i k_v i / n1)) / (n1 sigma_arm[a])
+
+    with ``c_v = 1`` except ``|k_v| = n1/2`` (``c = 1/2``: irfft's real Nyquist line);
+    the ``(-1)^k`` checkerboard cancels the ``n1/2`` output shift. ``i`` is the EW beam
+    offset (image column - N/2) for EW values and the NS beam offset (row - N/2) for NS
+    values; values on neither arm have ``amp = 0``. The written channel value is the
+    annulus PAIR statistic's linear combination ``aw * EW + bw * NS`` (``arm_w``; natural
+    weights ``sqrt(a2), sqrt(b2)`` normalised, unit noise): the best linear
+    combination of the two arms' independent noise, so the stage-2 sum of the channels
+    at a beam position is the annulus co-add (0.711 of the box image S/N at a beam
+    centre). ``arm_w = (1, 0)`` / ``(0, 1)`` give the single arms (tests)."""
+
+    ui: np.ndarray           # [S, V] int32 table column a (n1 + 1) + k + n1/2 (0 unused)
+    amp: np.ndarray          # [S, V] float64 c_v w_v c / (n1 sigma_arm[a]) (0 = unused)
+    k: np.ndarray            # [S, V] int64 signed 1-D frequency (0 unused)
+    arm: np.ndarray          # [S, V] int8 0 EW, 1 NS, -1 unused
+    n1: int
+    n_grid: int
+    arm_w: tuple
+    sigma_arm: tuple
+    expected_ratio: float
+    pattern_id: str = ""
+    dev: dict = field(default_factory=dict)
+    kind = "ring"
+    n_slots = 1
+    ratio = None
+    image_scale = 1.0
+
+    @property
+    def owner_id(self) -> str:
+        return self.pattern_id
+
+    @classmethod
+    def build(cls, st, ann=None, *, arm_w=None) -> "RingTapGeom":
+        inp = st.inp
+        ann = ann if ann is not None else getattr(inp, "annulus", None)
+        if ann is None:
+            raise ValueError("no annulus inputs on this DM (the ring tap needs --annulus "
+                             "shadow|emit: AnnulusInputs)")
+        csr = ann.csr
+        n1 = int(ann.n1)
+        nh = n1 // 2
+        S = int(np.asarray(inp.c_v).shape[0])
+        V = int(np.asarray(inp.c_v).shape[1])
+        ne = np.diff(np.asarray(csr.cell_ptr, dtype=np.int64))
+        cell = np.repeat(np.arange(csr.n_active), ne)
+        s = np.asarray(csr.ent_stream, np.int64)
+        v = np.asarray(csr.ent_value, np.int64)
+        if s.size and (s.max() >= S or v.max() >= V or s.min() < 0 or v.min() < 0):
+            raise ValueError("annulus CSR: entry (stream, value) outside [S, V]")
+        a = np.asarray(ann.cell_arm, np.int64)[cell]
+        kk = np.asarray(ann.cell_k, np.int64)[cell]
+        ks = np.where(np.asarray(csr.ent_conj).astype(bool), -kk, kk)
+        k = np.zeros((S, V), np.int64)
+        arm = np.full((S, V), -1, np.int8)
+        k[s, v] = ks
+        arm[s, v] = a
+        if not (np.array_equal(k[s, v], ks) and np.array_equal(arm[s, v], a)):
+            raise ValueError("annulus CSR: a value with two different 1-D cells")
+        used = arm >= 0
+        c = np.where(np.abs(k) == nh, 0.5, 1.0)
+        sig = np.asarray(ann.sigma_arm, np.float64)
+        cw = np.asarray(inp.c_v, np.float64) * np.asarray(inp.weights(), np.float64)
+        amp = np.where(used, cw * c / (n1 * sig[np.maximum(arm, 0)]), 0.0)
+        ui = np.where(used, arm.astype(np.int64) * (n1 + 1) + k + nh, 0).astype(np.int32)
+        aw = (float(ann.aw), float(ann.bw)) if arm_w is None else tuple(float(x) for x in arm_w)
+        return cls(ui=ui, amp=amp, k=k, arm=arm, n1=n1, n_grid=int(ann.n_grid), arm_w=aw,
+                   sigma_arm=tuple(float(x) for x in sig),
+                   expected_ratio=float(ann.expected_ratio),
+                   pattern_id=str(getattr(ann, "pattern_id", "")))
+
+    def ratio_at(self, yx: np.ndarray) -> None:
+        return None
+
+    def gpu_tables(self, device):
+        """``(ui, amp)`` device int32 / float32 ``[S, V]``."""
+        import torch
+
+        key = "g:" + str(device)
+        if key not in self.dev:
+            self.dev[key] = (torch.as_tensor(self.ui, device=device).contiguous(),
+                             torch.as_tensor(self.amp.astype(np.float32),
+                                             device=device).contiguous())
+        return self.dev[key]
+
+    def meta(self) -> dict:
+        return dict(n1=self.n1, arm_weights=list(self.arm_w), sigma_arm=list(self.sigma_arm),
+                    expected_ratio=self.expected_ratio, pattern_id=self.pattern_id)
 
 
 class FailedTap:
@@ -577,6 +958,18 @@ class JobRun:
     write_error: str = ""               # set by the writer thread; the cycle thread fails the job
     writer: Optional[FilterbankWriter] = None
     meta: dict = field(default_factory=dict)
+    #: writer side: ``[[first sample, n samples, "box" | "ring" | "gap"], ...]`` of beam.fil
+    segments: list = field(default_factory=list)
+    rows_by_src: dict = field(default_factory=dict)       # src -> samples written
+
+    def add_segment(self, src: str, n: int) -> None:
+        if n <= 0:
+            return
+        self.rows_by_src[src] = self.rows_by_src.get(src, 0) + int(n)
+        if self.segments and self.segments[-1][2] == src:
+            self.segments[-1][1] += int(n)
+        else:
+            self.segments.append([int(self.n_samples), int(n), src])
 
 
 class PsrTap:
@@ -638,6 +1031,28 @@ class PsrTap:
             raise RuntimeError("psrtrack: no DM tap tables: " + "; ".join(
                 self.geom_errors.values()))
         self.n_slots = max(g.n_slots for g in self.geom.values())
+        # ring (fan-beam) tap tables for every DM carrying annulus inputs (x2/fu-psr);
+        # a DM without them fails its ring jobs loudly, box jobs are unaffected
+        self.ring_geom: Dict[int, RingTapGeom] = {}
+        self.ring_errors: Dict[int, str] = {}
+        rcache: dict = {}
+        for d, st in engine.states.items():
+            ann = getattr(st.inp, "annulus", None)
+            if ann is None:
+                self.ring_errors[d] = f"DM {d}: no annulus inputs (ring jobs need --annulus)"
+                continue
+            try:
+                key = (id(ann), id(st.inp))
+                rg = rcache.get(key)
+                if rg is None:
+                    rg = rcache[key] = RingTapGeom.build(st, ann)
+                self.ring_geom[d] = rg
+                if gpu is not None:
+                    rg.gpu_tables(gpu.dev)
+            except Exception as exc:                       # noqa: BLE001 -- loud, per DM
+                self.ring_errors[d] = f"DM {d} ring tables: {exc!r}"
+                _LOG.error("psrtrack: %s (its ring jobs will fail)", self.ring_errors[d],
+                           exc_info=True)
         if gpu is not None:
             _gpu_module()                                  # NVRTC compile before the first cycle
             try:
@@ -645,17 +1060,22 @@ class PsrTap:
             except Exception:                              # noqa: BLE001
                 _LOG.warning("psrtrack: GPU tap warm-up failed", exc_info=True)
 
+    @property
+    def jcap(self) -> int:
+        return max(1, int(self.cfg.max_jobs))
+
     def _gpu_warmup(self, gpu) -> None:
-        """One tap per owned DM at the largest job batch, before the first cycle: the
-        first use's device / pinned allocations (a cudaMalloc syncs the device) and
+        """One tap per owned DM and kind at the full job capacity, before the first cycle:
+        the launcher's device / pinned allocations (a cudaMalloc syncs the device) and
         kernel loads happen here, not inside a live cycle (G2: first tap 2.5-8 ms)."""
-        J = max(1, min(GPU_MAXJ, int(self.cfg.max_jobs)))
+        J = self.jcap
         for d, st in self.eng.states.items():
-            if d not in self.geom:
-                continue
-            yx = np.full((J, 2), self.N / 2.0)
-            _host, (_e0, e1) = gpu.psr_tap(st, self.geom[d], yx, 0, int(st.spec.hop))
-            e1.synchronize()
+            for g in (self.geom.get(d), self.ring_geom.get(d)):
+                if g is None:
+                    continue
+                yx = np.full((J, 2), self.N / 2.0)
+                _host, (_e0, e1) = gpu.psr_tap(st, g, yx, 0, int(st.spec.hop), jcap=J)
+                e1.synchronize()
 
     # ------------------------------------------------------------------
     def _ref_freqs_mhz(self) -> np.ndarray:
@@ -695,7 +1115,10 @@ class PsrTap:
                     paused=bool(self.paused), lag_ms=round(self.last_lag_ms, 1),
                     enabled=True, error="; ".join(self.geom_errors.values()),
                     owner_kernel=self.owner_kernel, n_slots=int(self.n_slots),
-                    **dict(self.counters))
+                    # psrfold posts schema-2 (ring / mixed) jobs only when every half says so
+                    ring=bool(self.ring_geom), schemas=list(SCHEMAS),
+                    ring_error="; ".join(self.ring_errors.values()) if not self.ring_geom
+                    else "", code_version=TAP_CODE_VERSION, **dict(self.counters))
 
     # ------------------------------------------------------------------
     def on_cycle(self, engine, k: int) -> None:
@@ -797,8 +1220,8 @@ class PsrTap:
                 self._finish(jid, "cancelled", "job key deleted")
             elif mjd_lo > r.job.mjd_stop:
                 self._finish(jid, "done", "")
-            elif r.job.lm_at(mjd_mid, slack_s=cfg.track_slack_s,
-                             max_gap_s=cfg.track_max_gap_s) is None:
+            elif not r.job.covers(mjd_mid, slack_s=cfg.track_slack_s,
+                                  max_gap_s=cfg.track_max_gap_s):
                 self._finish(jid, "cancelled", "track does not cover the cycle")
         if not valid_snap:
             return
@@ -811,7 +1234,7 @@ class PsrTap:
                 continue
             if mjd_hi <= job.mjd_start or mjd_lo > job.mjd_stop:
                 continue
-            if job.lm_at(mjd_mid, slack_s=cfg.track_slack_s, max_gap_s=cfg.track_max_gap_s) is None:
+            if not job.covers(mjd_mid, slack_s=cfg.track_slack_s, max_gap_s=cfg.track_max_gap_s):
                 continue
             cands.append(job)
         if not cands:
@@ -846,6 +1269,8 @@ class PsrTap:
                 raise RuntimeError(self.geom_errors[d])
             if d not in self.geom:
                 self.geom[d] = DmTapGeom.build(st)
+            if job.kind != "box" and d not in self.ring_geom:
+                raise RuntimeError(self.ring_errors.get(d, f"DM {d}: no ring tap tables"))
             run.path = Path(self.cfg.out_dir) / job.job_id
             run.row_first = int(t0)
             run.next_row = int(t0)
@@ -865,7 +1290,12 @@ class PsrTap:
                             owner_kernel=self.owner_kernel, opoint=self.opoint,
                             owner_id=self.geom[d].owner_id,
                             n_slots=int(self.geom[d].n_slots),
-                            pix_scale_ratio=None if self.geom[d].ratio is None else [])
+                            pix_scale_ratio=None if self.geom[d].ratio is None else [],
+                            kind=job.kind)
+            if job.kind != "box":
+                run.meta["ring"] = self.ring_geom[d].meta()
+                run.meta["job_segments"] = [[float(a), float(b), s_] for (a, b), s_ in
+                                            zip(job.seg_mjd.tolist(), job.seg_src)]
         except Exception as exc:                           # noqa: BLE001
             self.seen[job.job_id] = "failed"
             self.counters["failed"] += 1
@@ -887,13 +1317,11 @@ class PsrTap:
 
     # -- the tap itself ------------------------------------------------------
     def _tap(self, k: int) -> None:
-        import torch
-
         by_d: Dict[int, List[JobRun]] = {}
         for r in self.runs.values():
             by_d.setdefault(r.d, []).append(r)
         gpu = getattr(self.eng, "_gpu", None)
-        for d, runs in by_d.items():
+        for d, runs_d in by_d.items():
             try:
                 st = self.eng.states[d]
                 spec = st.spec
@@ -901,56 +1329,85 @@ class PsrTap:
                 n = t1 - t0
                 n_mid = (t0 + 0.5 * n) * int(spec.t_native)
                 mjd_mid = float(self.mjd_of_native(n_mid, latch_n=(k + 1) * CYCLE_NATIVE))
-                yx = np.zeros((len(runs), 2), dtype=np.float64)
-                for j, r in enumerate(runs):
-                    lm = r.job.lm_at(mjd_mid, slack_s=self.cfg.track_slack_s,
-                                     max_gap_s=self.cfg.track_max_gap_s)
-                    if lm is None:                       # (refresh cancelled these already)
-                        raise RuntimeError(f"job {r.job.job_id}: no track at {mjd_mid}")
-                    yx[j, 0] = lm[1] / self.cell + self.N // 2    # row from m
-                    yx[j, 1] = lm[0] / self.cell + self.N // 2    # col from l
-                    if not np.all(np.isfinite(yx[j])):
-                        raise RuntimeError(f"job {r.job.job_id}: non-finite position")
-                    if mjd_mid - r.last_pos_mjd >= self.cfg.positions_every_s / 86400.0:
-                        r.positions.append([mjd_mid, float(yx[j, 0]), float(yx[j, 1])])
-                        r.last_pos_mjd = mjd_mid
-                geom = self.geom[d]
-                js = geom.ratio_at(yx)
-                if js is not None:
-                    for j, r in enumerate(runs):            # (min, max) along the track
-                        pr = r.meta.get("pix_scale_ratio")
-                        v = float(js[j])
-                        r.meta["pix_scale_ratio"] = ([v, v] if not pr else
-                                                     [min(pr[0], v), max(pr[1], v)])
+                # this cycle's source per job (a mixed job switches at its segment edges)
+                by_src: Dict[str, List[JobRun]] = {}
+                for r in runs_d:
+                    by_src.setdefault(r.job.src_at(mjd_mid), []).append(r)
                 rows = np.arange(t0, t1)
                 valid = np.array(st.streams.valid[:, st.streams.slots(rows)], dtype=bool)
-                if gpu is not None:
-                    host, ev = gpu.psr_tap(st, geom, yx, int(t0), int(n),
-                                           max_tmp_bytes=self.cfg.max_tmp_bytes)
-                    # (gpu_tap applies geom.ratio_at(yx) itself)
-                    self._pend_ev.append(ev)
-                    end_ev = ev[1]
-                else:
-                    U, W, amp = geom.tensors("cpu")
-                    q = tap_phasors(U, W, amp, torch.from_numpy(yx), self.N, jscale=js)
-                    host = tap_rows(torch.from_numpy(st.streams.codes), q, int(t0), int(n),
-                                    max_tmp_bytes=self.cfg.max_tmp_bytes)
-                    end_ev = None
-                item = ("data", end_ev, host, int(t0), int(n), valid, list(enumerate(runs)))
-                if not self._enqueue(item, control=False):
-                    for r in runs:
-                        r.dropped_rows += int(n)
-                    self.counters["dropped_rows"] += int(n) * len(runs)
-                now = time.monotonic()
-                for r in runs:
-                    if now - r.last_status >= self.cfg.status_every_s:
-                        self._publish_status(r)
             except Exception as exc:                       # noqa: BLE001
-                self.counters["errors"] += 1
-                _LOG.warning("psrtrack: tap of DM %d failed, failing its jobs: %r", d, exc,
-                             exc_info=True)
-                for r in runs:
-                    self._finish(r.job.job_id, "failed", f"tap: {exc!r}")
+                self._tap_failed(d, runs_d, exc)
+                continue
+            for src, runs in by_src.items():
+                try:
+                    self._tap_batch(st, src, runs, k, int(t0), int(n), mjd_mid, valid, gpu)
+                except Exception as exc:                   # noqa: BLE001
+                    self._tap_failed(d, runs, exc)
+
+    def _tap_failed(self, d: int, runs: List[JobRun], exc: Exception) -> None:
+        self.counters["errors"] += 1
+        _LOG.warning("psrtrack: tap of DM %d failed, failing its jobs: %r", d, exc,
+                     exc_info=True)
+        for r in runs:
+            self._finish(r.job.job_id, "failed", f"tap: {exc!r}")
+
+    def _tap_batch(self, st, src: str, runs: List[JobRun], k: int, t0: int, n: int,
+                   mjd_mid: float, valid: np.ndarray, gpu) -> None:
+        """One batched tap of the jobs ``runs`` of one DM with source ``src`` ("box": the
+        image tap; "ring": the fan-beam tap)."""
+        import torch
+
+        d = st.spec.d
+        yx = np.zeros((len(runs), 2), dtype=np.float64)
+        for j, r in enumerate(runs):
+            lm = r.job.lm_at(mjd_mid, slack_s=self.cfg.track_slack_s,
+                             max_gap_s=self.cfg.track_max_gap_s)
+            if lm is None:                       # (refresh cancelled these already)
+                raise RuntimeError(f"job {r.job.job_id}: no track at {mjd_mid}")
+            yx[j, 0] = lm[1] / self.cell + self.N // 2    # row from m
+            yx[j, 1] = lm[0] / self.cell + self.N // 2    # col from l
+            if not np.all(np.isfinite(yx[j])):
+                raise RuntimeError(f"job {r.job.job_id}: non-finite position")
+            if mjd_mid - r.last_pos_mjd >= self.cfg.positions_every_s / 86400.0:
+                r.positions.append([mjd_mid, float(yx[j, 0]), float(yx[j, 1])])
+                r.last_pos_mjd = mjd_mid
+        if src == "ring":
+            geom = self.ring_geom.get(d)
+            if geom is None:
+                raise RuntimeError(self.ring_errors.get(d, f"DM {d}: no ring tap tables"))
+            js = None
+        else:
+            geom = self.geom[d]
+            js = geom.ratio_at(yx)
+            if js is not None:
+                for j, r in enumerate(runs):            # (min, max) along the track
+                    pr = r.meta.get("pix_scale_ratio")
+                    v = float(js[j])
+                    r.meta["pix_scale_ratio"] = ([v, v] if not pr else
+                                                 [min(pr[0], v), max(pr[1], v)])
+        if gpu is not None:
+            host, ev = gpu.psr_tap(st, geom, yx, t0, n, max_tmp_bytes=self.cfg.max_tmp_bytes,
+                                   jscale=js, jcap=self.jcap)
+            self._pend_ev.append(ev)
+            end_ev = ev[1]
+        else:
+            if src == "ring":
+                q = torch.from_numpy(ring_phasors(geom, yx))
+            else:
+                U, W, amp = geom.tensors("cpu")
+                q = tap_phasors(U, W, amp, torch.from_numpy(yx), self.N, jscale=js)
+            host = tap_rows(torch.from_numpy(st.streams.codes), q, t0, n,
+                            max_tmp_bytes=self.cfg.max_tmp_bytes)
+            end_ev = None
+        item = ("data", end_ev, host, t0, n, valid, list(enumerate(runs)), src)
+        if not self._enqueue(item, control=False):
+            for r in runs:
+                r.dropped_rows += int(n)
+            self.counters["dropped_rows"] += int(n) * len(runs)
+        now = time.monotonic()
+        for r in runs:
+            if now - r.last_status >= self.cfg.status_every_s:
+                self._publish_status(r)
 
     # -- writer -----------------------------------------------------------
     def _enqueue(self, item, *, control: bool) -> bool:
@@ -1019,10 +1476,23 @@ class PsrTap:
                                     tsamp=r.tsamp, tstart=r.tstart)
 
     def _write_data(self, item) -> None:
-        _kind, ev, host, t0, n, valid, runs = item
+        _kind, ev, host, t0, n, valid, runs = item[:7]
+        src = item[7] if len(item) > 7 else "box"
         if ev is not None:
             ev.synchronize()                                # writer thread only
         arr = host.numpy() if hasattr(host, "numpy") else np.asarray(host)   # [S, J, n]
+        # all jobs of the batch at once (x2/fu-psr; the per-job loop below only writes):
+        # [J, n, S] with invalid rows 0.0 -- what ``blk[~vv] = 0.0`` on each job's
+        # transposed block gave, value for value. A sample exactly 0.0 had no data: every
+        # code of the stream row was 0 or the frame-v2 NO_DATA sentinel (the corr codes
+        # NO_DATA while its sigma_hat is 0 -- quantiser warm-up / skipped blocks -- and the
+        # ring still flags the row present, so ring validity alone overstates the data)
+        vT = np.ascontiguousarray(valid.T)                  # [n, S]
+        blks = np.where(vT[None], np.moveaxis(arr, 0, 2), np.float32(0.0)).astype(
+            np.float32, copy=False)                         # [J, n, S]
+        nz = blks != 0.0
+        n_val = (vT[None] & nz).sum(axis=1)                 # [J, S]
+        n_nod = (vT[None] & ~nz).sum(axis=1)
         for j, r in runs:
             if r.finished or r.write_error:
                 continue
@@ -1032,22 +1502,25 @@ class PsrTap:
                 gap = t0 - r.next_row
                 r.writer.write_zeros(gap)
                 r.gap_rows += gap
+                r.add_segment(SRC_GAP, gap)
                 r.n_samples += gap
                 r.next_row = t0
             skip = r.next_row - t0                         # (overlap: never expected)
             if skip >= n:
                 continue
-            blk = np.ascontiguousarray(arr[:, j, skip:].T, dtype=np.float32)   # [n', S]
-            vv = valid[:, skip:].T
-            blk[~vv] = 0.0
-            # a sample exactly 0.0 had no data: every code of the stream row was 0 or
-            # the frame-v2 NO_DATA sentinel (the corr codes NO_DATA while its sigma_hat
-            # is 0 -- quantiser warm-up / skipped blocks -- and the ring still flags the
-            # row present, so the ring validity alone overstates the data, 2026-12-04)
-            nz = blk != 0.0
-            r.writer.write(blk)
-            r.n_valid_chan += (vv & nz).sum(axis=0)
-            r.n_nodata_chan += (vv & ~nz).sum(axis=0)
+            if skip:                                       # the per-job path (not expected)
+                blk = np.ascontiguousarray(blks[j, skip:])
+                nzj = blk != 0.0
+                vv = vT[skip:]
+                r.writer.write(blk)
+                r.n_valid_chan += (vv & nzj).sum(axis=0)
+                r.n_nodata_chan += (vv & ~nzj).sum(axis=0)
+            else:
+                blk = blks[j]
+                r.writer.write(blk)
+                r.n_valid_chan += n_val[j]
+                r.n_nodata_chan += n_nod[j]
+            r.add_segment(src, blk.shape[0])
             r.n_samples += blk.shape[0]
             r.next_row = t0 + n
 
@@ -1078,7 +1551,16 @@ class PsrTap:
             dropped_rows=int(r.dropped_rows), gap_rows=int(r.gap_rows),
             paused_cycles=int(r.paused_cycles),
             units="engine image units (sum over channels at the fine DM's stage-2 shifts = the "
-                  "search image pixel value)",
+                  "search image pixel value)" if r.meta.get("kind", "box") == "box" else
+                  "box rows: engine image units; ring rows: the annulus pair combination "
+                  "aw*EW + bw*NS of the per-arm fan beams in sigma_arm units (different "
+                  "scales: normalise within one segment, see segments / seg_norm; ring "
+                  "point-source response = seg_norm.ring.response of the box's)",
+            segments=r.segments,
+            rows_by_src={k_: int(v_) for k_, v_ in r.rows_by_src.items()},
+            seg_norm=dict(box=dict(noise=1.0, response=1.0),
+                          ring=dict(noise=1.0, response=float(
+                              (r.meta.get("ring") or {}).get("expected_ratio", 0.0)))),
             channel_order="channel c = stream g*n_sub + s, descending frequency; times = arrival "
                           "at each channel's reference frequency",
             code_version=TAP_CODE_VERSION, t_unix=time.time(), **r.meta)
@@ -1097,7 +1579,8 @@ class PsrTap:
         p = dict(state=state, host=self.host, path=str(Path(self.cfg.out_dir) / job.job_id),
                  n_samples=0, n_valid=0, mjd_first=0.0, mjd_last=0.0, tap_ms_max=0.0,
                  error=error, t_unix=time.time(), psr=job.psr, coarse_d=int(job.coarse_d),
-                 owner_kernel=self.owner_kernel, opoint=self.opoint)
+                 owner_kernel=self.owner_kernel, opoint=self.opoint,
+                 kind=getattr(job, "kind", "box"))
         if r is not None:
             nv = r.n_valid_chan
             p.update(n_samples=int(r.n_samples),

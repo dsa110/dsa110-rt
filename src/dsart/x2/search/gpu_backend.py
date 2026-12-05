@@ -500,7 +500,8 @@ class GpuBackend:
         return torch.from_numpy(self.to_host({0: self.layer2_launch(st, taps, max_samples)})[0])
 
     def psr_tap(self, st, geom, yx: np.ndarray, t0: int, n: int, *,
-                max_tmp_bytes: int = 32 << 20) -> tuple:
+                max_tmp_bytes: int = 32 << 20, jscale=None, jcap: Optional[int] = None
+                ) -> tuple:
         """Pulsar track tap (``dsart.x2.psr.tap``) of stream rows ``[t0, t0 + n)``
         for the jobs at fractional pixels ``yx [J, 2]`` (row, col), on the
         COMPUTE stream after the cycle's work (the code ring rows are the ones
@@ -509,17 +510,22 @@ class GpuBackend:
         non-blocking; returns ``(host tensor, (start event, end event))`` --
         the caller's writer thread waits on the end event, the timing is read
         a cycle later with ``query()``. Not in ``gpu_ms`` (``pop_gpu_ms``
-        would then wait for it on the cycle thread)."""
-        from ..psr.tap import gpu_tap
+        would then wait for it on the cycle thread). ``geom``: box
+        (``DmTapGeom``) or ring (``RingTapGeom``) tables; ``jscale``: the box's
+        per-job image-scale ratio (``geom.ratio_at(yx)``); ``jcap``: the
+        launcher's job capacity (``GpuTapLauncher``: allocated once, warm-up)."""
+        from ..psr.tap import tap_launcher
 
         x = self.dm[st.spec.d]
+        yx = np.ascontiguousarray(yx, dtype=np.float64).reshape(-1, 2)
         with _OnStream(self.compute):
             e0 = self._ev(self.compute)
-            out = gpu_tap(x.codes, geom, np.ascontiguousarray(yx, dtype=np.float64), int(t0),
-                          int(n))
+            ln = tap_launcher(geom, x.codes, int(n), max(int(yx.shape[0]), int(jcap or 0)))
+            out = ln.launch(yx, int(t0), int(n), jscale=jscale, guard_event="caller")
             host = out.to("cpu", non_blocking=True)
             e1 = torch.cuda.Event(enable_timing=True)
             e1.record(self.compute)
+            ln.set_guard(e1)
         return host, (e0, e1)
 
     def pop_gpu_ms(self, by_stage: bool = False) -> dict:
