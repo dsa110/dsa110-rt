@@ -12,6 +12,7 @@ ring v4 in recv_ring.
 """
 from __future__ import annotations
 
+import functools
 import time
 import uuid
 
@@ -198,10 +199,15 @@ def _key(res):
             for c in res.candidates]
 
 
-def test_engine_over_real_ring_overlap_on_equals_off():
+@pytest.mark.parametrize("ranges", [True, False])
+def test_engine_over_real_ring_overlap_on_equals_off(ranges):
     """Prefetch over the real ring: rows of cycle k + 1 are ingested only after cycle k
     ran, in pieces from a writer thread (streaming increments, release edge in data time),
-    for the ON engine; the OFF engine reads the complete ring. Bit-identical."""
+    for the ON engine; the OFF engine reads the complete ring. Bit-identical -- with the
+    increments as ONE ragged ``copy_ranges`` call each (``ranges``) or as one
+    ``wait_window_into`` per run of streams."""
+    if ranges and not hasattr(rr._get_lib(), "rx4_pread_copy_ragged"):
+        pytest.skip("_recv_ring.so predates rx4_pread_copy_ragged")
     plan, inputs, mr, fmt = _setup(last_cycle=6)
     ks = list(range(1, 6))
     name, w = _ring(plan, mr, fmt)
@@ -219,6 +225,22 @@ def test_engine_over_real_ring_overlap_on_equals_off():
     try:
         src = RingV4Source.open(name, owned=[s.d for s in plan.dms], access="pread",
                                 grace_s=1e-3)
+        if not ranges:
+            src._ranges = False
+        assert src.supports_ranges == ranges
+        calls = {"ranges": 0, "into": 0}
+        cr, wi = src.copy_ranges, src.wait_window_into
+
+        @functools.wraps(cr)
+        def _cr(*a, **k):
+            calls["ranges"] += 1
+            return cr(*a, **k)
+
+        @functools.wraps(wi)                 # keeps the signature the engine inspects
+        def _wi(*a, **k):
+            calls["into"] += 1
+            return wi(*a, **k)
+        src.copy_ranges, src.wait_window_into = _cr, _wi
         eng = OwnerEngine(plan, inputs, src, _cfg(prefetch_next=True, fetch_chunks=3,
                                                   dm_order="ready", fetch_threads=6))
         on = []
@@ -246,6 +268,7 @@ def test_engine_over_real_ring_overlap_on_equals_off():
             assert a.per_dm[d].valid_fraction == b.per_dm[d].valid_fraction
     assert st["prefetch_hits_total"] == len(plan.dms) * (len(ks) - 1)
     assert st["prefetch_streamed_total"] >= len(plan.dms)
+    assert (calls["ranges"] > 0) == ranges and calls["into"] > 0     # cycle 1: whole windows
     # fan-in counters: each window counted once (increments do not count it), each row
     # once; ON may hold one extra window per DM (cycle 6's prefetch landed before close)
     for s_ in plan.dms:
@@ -254,3 +277,134 @@ def test_engine_over_real_ring_overlap_on_equals_off():
         assert extra in (0, 1)
         rows = lambda f: f["rows_present"] + f["rows_missing"]  # noqa: E731
         assert rows(b) - rows(a) == extra * S * s_.hop
+
+
+@pytest.mark.skipif(not hasattr(rr._get_lib(), "rx4_pread_copy_ragged"),
+                    reason="_recv_ring.so predates rx4_pread_copy_ragged")
+def test_copy_ranges_takeable_and_row_states():
+    """``RingV4Source.takeable`` == the engine's two-read ``_stream_avail`` rule;
+    ``copy_ranges`` of the takeable rows == per-stream ``wait_window_into(streams_final,
+    count_window=False)`` (bytes, validity, fan-in row counters); a window counted
+    ``fan_in`` records its late stream and how far short it was; mon gets the row states."""
+    from dsart.x2.search.service import _ring_fanin
+
+    plan, _inputs, mr, fmt = _setup()
+    d0 = plan.dms[0].d
+    hi = {s.d: 400 for s in plan.dms}
+    stop = {5: {s.d: 300 for s in plan.dms}}             # stream 5 lags at row 300
+    name, w = _ring(plan, mr, fmt, hi=hi, stop=stop)     # no sweep: stream 5 not declared lost
+    try:
+        r = rr.RxRingV4Reader.open(name, access="pread")
+        try:
+            ref = r.copy_window(d0, 250, 110)
+        finally:
+            r.close()
+        a = RingV4Source.open(name, owned=[s.d for s in plan.dms], access="pread")
+        b = RingV4Source.open(name, owned=[s.d for s in plan.dms], access="pread")
+        try:
+            assert a.supports_ranges
+            tk = a.takeable(d0, 250, 110)
+            assert a.write_pos(d0) < 360
+            old = np.clip(np.asarray(a.complete_through(d0), np.int64) - 250, 0, 110)
+            np.testing.assert_array_equal(tk, old)
+            assert tk[5] == 50 and (np.delete(tk, 5) == 110).all()
+            buf = np.zeros((S, 110, a.row_bytes), np.uint8)
+            val = np.zeros((S, 110), bool)
+            n = a.copy_ranges(d0, 250, 110, np.zeros(S, np.int64), tk, out=buf, valid=val)
+            assert n == int(tk.sum())
+            buf2 = np.zeros_like(buf)
+            val2 = np.zeros_like(val)
+            for s_ in range(S):
+                o, v = b.wait_window_into(d0, 250, int(tk[s_]), out=buf2[s_:s_ + 1, :tk[s_]],
+                                          timeout_s=0.0, streams=(s_, s_ + 1),
+                                          count_window=False, streams_final=True)
+                val2[s_, :tk[s_]] = v[0]
+            np.testing.assert_array_equal(buf, buf2)
+            np.testing.assert_array_equal(val, val2)
+            for s_ in range(S):
+                np.testing.assert_array_equal(buf[s_, :tk[s_]], ref.view[s_, :tk[s_]])
+            assert not buf[5, 50:].any() and not val[5, 50:].any()   # rows not taken
+            fa, fb = a.fan_in(d0), b.fan_in(d0)
+            for k in ("rows_present", "rows_missing", "rows_lapped"):
+                assert fa[k] == fb[k]
+            assert sum(fa["windows"].values()) == 0                   # increments only
+            assert a.note_window(d0, 250, 110) == "fan_in"
+            f = a.fan_in(d0)
+            assert f["late_by_stream"][5] == 1 and sum(f["late_by_stream"]) == 1
+            assert f["last_short_rows"] == 60 and f["short_rows_sum"] == 60
+            st = a.row_states(d0)
+            assert st["reader"]["present"] == fa["rows_present"]
+            assert sum(st["reader"].values()) == fa["rows_present"] + fa["rows_missing"]
+            assert st["writer"]["rows_hole"] == 0 and st["writer"]["rows_written"] > 0
+            mon = _ring_fanin(a, d0)
+            assert mon["fanin_windows_partial_total"] == 1
+            assert mon["fanin_late_by_stream"][5] == 1 and mon["fanin_short_rows_sum"] == 60
+            assert mon["fanin_most_late_stream"] == 5 and mon["fanin_most_late_count"] == 1
+            assert mon["ring_rows_present_total"] == st["reader"]["present"]
+            assert mon["ring_rows_missing_total"] == st["reader"]["missing"]
+            assert mon["ring_writer_rows_hole_total"] == 0
+        finally:
+            a.close()
+            b.close()
+    finally:
+        w.close()
+        w.unlink()
+
+
+def test_hole_vs_missing_in_row_states():
+    """Rows not yet written when taken count ``missing``; a lost datagram the writer
+    declared HOLE (later rows arrived past its reorder window) counts ``hole`` -- the
+    split mon publishes next to ``fanin_rows_missing_total``."""
+    plan, _inputs, mr, fmt = _setup()
+    d0 = plan.dms[0].d
+    stop = {5: {s.d: 300 for s in plan.dms}}
+    name, w = _ring(plan, mr, fmt, hi={s.d: 400 for s in plan.dms}, stop=stop)
+    try:
+        src = RingV4Source.open(name, owned=[s.d for s in plan.dms], access="pread",
+                                grace_s=1e-3)
+        try:
+            src.wait_window(d0, 250, 110, timeout_s=0.0)      # fan_in: stream 5 short 60
+            st = src.row_states(d0)
+            assert st["reader"]["missing"] == 60 and st["reader"]["hole"] == 0
+            assert st["writer"]["rows_hole"] == 0
+            # stream 5's rows from 320 arrive: [300, 320) fall past the reorder window
+            _ingest(w, mr, plan, fmt, lo={s.d: 320 for s in plan.dms},
+                    hi={s.d: 400 for s in plan.dms})
+            src.wait_window(d0, 250, 110, timeout_s=0.0)      # now complete
+            st2 = src.row_states(d0)
+            assert st2["reader"]["missing"] == 60 and st2["reader"]["hole"] == 20
+            assert st2["writer"]["rows_hole"] == 20
+            f = src.fan_in(d0)
+            assert f["windows"] == {"fan_in": 1, "complete": 1}
+            assert f["rows_missing"] == 80
+        finally:
+            src.close()
+    finally:
+        w.close()
+        w.unlink()
+
+
+def test_stream_range_support_resolved_once(monkeypatch):
+    """No ``inspect.signature`` per copy call (RESULTS §6.6: ~a third of
+    wait_window_into's host time): resolved when the source is built."""
+    import dsart.x2.search.ring as ring_mod
+
+    plan, _inputs, mr, fmt = _setup()
+    d0 = plan.dms[0].d
+    name, w = _ring(plan, mr, fmt)
+    try:
+        src = RingV4Source.open(name, owned=[s.d for s in plan.dms], access="pread")
+        try:
+            def boom(*a, **k):
+                raise AssertionError("inspect.signature called per copy")
+            monkeypatch.setattr(ring_mod.inspect, "signature", boom)
+            buf = np.zeros((S, 40, src.row_bytes), np.uint8)
+            for s0, s1 in ((0, 5), (5, S)):
+                src.wait_window_into(d0, 100, 20, out=buf[s0:s1, 10:30], timeout_s=0.0,
+                                     streams=(s0, s1), count_window=False, takeable=True)
+            assert src.supports_stream_ranges
+        finally:
+            src.close()
+    finally:
+        w.close()
+        w.unlink()

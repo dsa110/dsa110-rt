@@ -1225,7 +1225,28 @@ def _rx4_pread_copy_fn(lib: ctypes.CDLL):
         vp, u32, u64 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
         f.restype = ctypes.c_int
         f.argtypes = [ctypes.c_int, u32, u32, u64, u64, u64, u64, u32, u64, u32, u32, u32,
-                      vp, u64, vp, u64, vp, vp, ctypes.POINTER(u32)]
+                      vp, u64, vp, u64, vp, vp, vp]     # n_final: a u32 address
+        f._dsart_bound = True
+    return f
+
+
+def _rx4_pread_ragged_fn(lib: ctypes.CDLL):
+    """``rx4_pread_copy_ragged`` (per-stream row ranges in one call: the streamed
+    prefetch's increment, gridkern RESULTS §6.6), or None when the ``.so`` predates
+    it, the C copy is off (``DSART_RX4_PREAD_C=0``) or ``DSART_RX4_RAGGED=0``: the
+    engine then keeps one ``rx4_pread_copy`` per run of streams (same results)."""
+    if (os.environ.get("DSART_RX4_PREAD_C", "1").strip() == "0"
+            or os.environ.get("DSART_RX4_RAGGED", "1").strip() == "0"):
+        return None
+    try:
+        f = lib.rx4_pread_copy_ragged
+    except AttributeError:
+        return None
+    if not getattr(f, "_dsart_bound", False):
+        vp, u32, u64 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
+        f.restype = ctypes.c_int
+        f.argtypes = [ctypes.c_int, u32, u32, u64, u64, u64, u64, u32, u64, u32, u32, u32,
+                      vp, vp, vp, u64, vp, u64, vp, u64, u32, vp]
         f._dsart_bound = True
     return f
 
@@ -1651,7 +1672,14 @@ class RxRingV4Reader:
                                              "snapshots": {}} for d in self._dms}
         self._last_stall_warn: dict[int, float] = {}
         self._u64 = ctypes.c_uint64 * RX4_MAX_STREAM
+        # per DM slot (tags_off, data_off, steps_off) as ints: the C copy's arguments
+        # without a structured-record lookup per call
+        self._lay = [(int(self._dmd[i]["tags_off"]), int(self._dmd[i]["data_off"]),
+                      int(self._dmd[i]["steps_off"])) for i in range(self._n_dm)]
+        self._flows_len = ns * _RX4_FLOW_DT.itemsize
         self._pread_c = _rx4_pread_copy_fn(self._lib) if access == "pread" else None
+        self._pread_ragged = (_rx4_pread_ragged_fn(self._lib) if self._pread_c is not None
+                              else None)
         # "mmap" | "pread-c" (one C call per copy) | "pread-numpy" (the fallback)
         self.copy_impl = ("mmap" if access == "mmap"
                           else "pread-c" if self._pread_c is not None else "pread-numpy")
@@ -1822,6 +1850,16 @@ class RxRingV4Reader:
                 "max_end": fl["max_end"].astype(np.uint64),
                 "last_progress_ns": fl["last_progress_ns"].astype(np.uint64)}
 
+    def complete_through(self, dm: int) -> np.ndarray:
+        """Per-stream ``complete_through`` as int64: :meth:`heads` without max_end /
+        last_progress (one pread, one field copy; the consumer's fan-in poll)."""
+        i = self._loc(dm)
+        if self.access == "mmap":
+            return self.heads(dm)["complete_through"].astype(np.int64)
+        off = _RX4_OFF_FLOWS + i * RX4_MAX_STREAM * _RX4_FLOW_DT.itemsize
+        fl = np.frombuffer(os.pread(self._fd, self._flows_len, off), _RX4_FLOW_DT)
+        return fl["complete_through"].astype(np.int64)
+
     def flow_stats(self, dm: int) -> dict:
         """Per-stream writer counters of one DM (``datagrams``, ``rows_written``,
         ``rows_hole``, ``rows_late``, ``rows_dup``, ``rows_mismatch``, ``resyncs``,
@@ -1983,6 +2021,101 @@ class RxRingV4Reader:
                           validity=v, status="copied", n_final_streams=n_final,
                           waited_s=0.0, zero_copy=False, steps=steps)
 
+    @property
+    def supports_ranges(self) -> bool:
+        """:meth:`copy_ranges` is one ``rx4_pread_copy_ragged`` call (else its loop of
+        :meth:`copy_window` stream-range copies)."""
+        return self._pread_ragged is not None
+
+    def copy_ranges(self, dm: int, t_first: int, n_rows: int, lo, hi, *, out: np.ndarray,
+                    valid: np.ndarray, s0: int = 0,
+                    steps: Optional[np.ndarray] = None) -> list:
+        """Ragged per-stream copy of window ``[t_first, t_first + n_rows)`` (pread
+        access): stream ``s0 + j`` copies window rows ``[lo[j], hi[j])`` (``hi[j] <=
+        lo[j]``: none) into ``out[j, lo[j]:hi[j]]`` and ``valid[j, lo[j]:hi[j]]``; other
+        rows of ``out`` / ``valid`` are not touched. ``out`` uint8 ``[m, n_rows,
+        row_bytes]`` with contiguous rows per stream (a staging window); ``valid``
+        ``[m, n_rows]`` uint8 (``RV_*`` bits) or bool (``RV_PRESENT``), contiguous
+        per stream; ``steps`` f32 ``[m, n_rows, 2]`` likewise, or None. Per stream the
+        bytes, steps and validity of ``copy_window(streams=...)`` of its range, the row
+        counters likewise (tests/x2/test_rx4_pread_copy.py); one GIL-free C call
+        when :attr:`supports_ranges`. Returns this call's row count per ``RV_*`` bit
+        (``RV_NAMES`` order)."""
+        info = self._dms[self._loc(dm)]
+        ns, rb = self.fmt.n_stream, self.fmt.row_bytes
+        m = int(out.shape[0])
+        n_rows, t_first, s0 = int(n_rows), int(t_first), int(s0)
+        if self.access != "pread":
+            raise ValueError("copy_ranges needs access='pread'")
+        if not (0 <= s0 and m >= 1 and s0 + m <= ns):
+            raise ValueError(f"streams [{s0}, {s0 + m}) not in [0, {ns}]")
+        self._check_rows(info, n_rows)
+        if (out.dtype != np.uint8 or out.shape[1:] != (n_rows, rb)
+                or out.strides[1:] != (rb, 1) or not out.flags.writeable):
+            raise ValueError(f"out must be writeable uint8 [{m}, {n_rows}, {rb}], "
+                             f"contiguous per stream")
+        vb = valid.dtype == np.bool_
+        if ((not vb and valid.dtype != np.uint8) or valid.shape != (m, n_rows)
+                or valid.strides[1] != 1 or not valid.flags.writeable):
+            raise ValueError(f"valid must be writeable bool/uint8 [{m}, {n_rows}], "
+                             f"contiguous per stream")
+        if steps is not None and (steps.dtype != np.float32 or steps.shape != (m, n_rows, 2)
+                                  or steps.strides[1:] != (8, 4)
+                                  or not steps.flags.writeable):
+            raise ValueError(f"steps must be writeable f32 [{m}, {n_rows}, 2]")
+        lo = np.ascontiguousarray(lo, dtype=np.int64)
+        hi = np.ascontiguousarray(hi, dtype=np.int64)
+        if lo.shape != (m,) or hi.shape != (m,):
+            raise ValueError(f"lo / hi must have {m} entries")
+        if self._pread_ragged is None:
+            return self._copy_ranges_loop(info, t_first, n_rows, lo, hi, out, valid, s0, steps)
+        cnt = np.zeros(8, dtype=np.uint64)
+        tags_off, data_off, steps_off = self._lay[info.local]
+        rc = self._pread_ragged(
+            self._fd, info.local, ns, info.t_buf, tags_off, data_off, steps_off, rb, t_first,
+            n_rows, s0, s0 + m, lo.ctypes.data, hi.ctypes.data, out.ctypes.data,
+            out.strides[0], None if steps is None else steps.ctypes.data,
+            0 if steps is None else steps.strides[0], valid.ctypes.data, valid.strides[0],
+            1 if vb else 0, cnt.ctypes.data)
+        if rc == -3:
+            raise OSError(f"rx4_pread_copy_ragged: pread failed or short (dm {info.dm}, "
+                          f"window [{t_first}, {t_first + n_rows}), streams [{s0}, {s0 + m}))")
+        if rc != 0:
+            raise RuntimeError(f"rx4_pread_copy_ragged rc={rc}")
+        c = cnt.tolist()
+        rows = self._rc[info.dm]["rows"]
+        for name, x in zip(RV_NAMES, c):
+            if x:
+                rows[name] += x
+        return c
+
+    def _copy_ranges_loop(self, info: DmInfo, t_first: int, n_rows: int, lo: np.ndarray,
+                          hi: np.ndarray, out: np.ndarray, valid: np.ndarray, s0: int,
+                          steps: Optional[np.ndarray]) -> list:
+        """:meth:`copy_ranges` without the C symbol: one :meth:`_copy_streams` per run
+        of streams with the same range (which counts the rows)."""
+        c = [0] * 8
+        m = lo.shape[0]
+        j = 0
+        while j < m:
+            a, b = int(lo[j]), int(hi[j])
+            k = j + 1
+            while k < m and int(lo[k]) == a and int(hi[k]) == b:
+                k += 1
+            if b > a:
+                if a < 0 or b > n_rows:
+                    raise ValueError(f"range [{a}, {b}) not in [0, {n_rows}]")
+                w = self._copy_streams(info, t_first + a, b - a, s0 + j, s0 + k,
+                                       out[j:k, a:b], steps is not None)
+                v = w.validity
+                valid[j:k, a:b] = (v & RV_PRESENT) != 0 if valid.dtype == np.bool_ else v
+                if steps is not None:
+                    steps[j:k, a:b] = w.steps
+                for bit in range(8):
+                    c[bit] += int(np.count_nonzero(v & (1 << bit)))
+            j = k
+        return c
+
     def recheck(self, window: RingWindow) -> int:
         """After consuming a zero-copy window: rows overwritten since are
         re-marked ``RV_LAPPED``; returns how many (counted as overruns)."""
@@ -2143,27 +2276,26 @@ class RxRingV4Reader:
         GIL held for its preads): ``out [s1 - s0, n_rows, row_bytes]`` contiguous per
         stream, ``steps`` C-contiguous or None. Counts the rows; returns
         ``(validity uint8 [s1 - s0, n_rows], n_final_streams)``."""
-        d = self._dmd[info.local]
         v = np.empty((s1 - s0, n_rows), dtype=np.uint8)
-        cnt = np.zeros(8, dtype=np.uint64)
-        nf = ctypes.c_uint32(0)
+        cnt = np.zeros(9, dtype=np.uint64)      # 8 RV-bit counts + n_final (u32) behind
+        tags_off, data_off, steps_off = self._lay[info.local]
         rc = self._pread_c(
-            self._fd, info.local, self.fmt.n_stream, info.t_buf, int(d["tags_off"]),
-            int(d["data_off"]), int(d["steps_off"]), self.fmt.row_bytes, int(t_first),
-            int(n_rows), int(s0), int(s1), out.ctypes.data, int(out.strides[0]),
-            None if steps is None else steps.ctypes.data,
-            0 if steps is None else int(steps.strides[0]), v.ctypes.data, cnt.ctypes.data,
-            ctypes.byref(nf))
+            self._fd, info.local, self.fmt.n_stream, info.t_buf, tags_off, data_off,
+            steps_off, self.fmt.row_bytes, int(t_first), int(n_rows), int(s0), int(s1),
+            out.ctypes.data, out.strides[0], None if steps is None else steps.ctypes.data,
+            0 if steps is None else steps.strides[0], v.ctypes.data, cnt.ctypes.data,
+            cnt.ctypes.data + 64)
         if rc == -3:
             raise OSError(f"rx4_pread_copy: pread failed or short (dm {info.dm}, rows "
                           f"[{t_first}, {t_first + n_rows}), streams [{s0}, {s1}))")
         if rc != 0:
             raise RuntimeError(f"rx4_pread_copy rc={rc}")
+        c = cnt.tolist()
         rows = self._rc[info.dm]["rows"]
-        for bit, name in enumerate(RV_NAMES):
-            if cnt[bit]:
-                rows[name] += int(cnt[bit])
-        return v, int(nf.value)
+        for name, x in zip(RV_NAMES, c):
+            if x:
+                rows[name] += x
+        return v, c[8] & 0xFFFFFFFF
 
     def _stall_warn(self, info: DmInfo, ct: np.ndarray, end: int, waited: float,
                     last_ns: np.ndarray) -> None:
@@ -2193,18 +2325,25 @@ class RxRingV4Reader:
         per-DM counters (windows by status, rows by validity, overruns)."""
         c = np.frombuffer(os.pread(self._fd, 8 * 32, _RX4_OFF_COUNTERS), "<u8")
         writer = {name: int(c[i]) for i, name in enumerate(RX4_COUNTERS)}
-        per_dm = {}
-        for info in self._dms:
-            fl = self._flows(info.local)
-            agg = {f: int(fl[f].sum()) for f in ("datagrams", "rows_written", "rows_late",
-                                                  "rows_dup", "rows_hole", "rows_mismatch",
-                                                  "resyncs")}
-            agg["streams_started"] = int((fl["started"] != 0).sum())
-            agg["rows_hole_by_stream"] = fl["rows_hole"].astype(int).tolist()
-            per_dm[info.dm] = {"writer": agg, "reader": _deepcopy_counts(self._rc[info.dm])}
+        per_dm = {info.dm: self.dm_counters(info.dm) for info in self._dms}
         return {"writer": writer, "writer_state": self.writer_state,
                 "heartbeat_age_s": self.heartbeat_age_s(), "access": self.access,
                 "per_dm": per_dm}
+
+    def dm_counters(self, dm: int) -> dict:
+        """``counters()["per_dm"][dm]`` alone (one flows pread): the writer's per-DM
+        row counters summed over streams (``rows_hole`` = rows it declared lost,
+        ``rows_late`` = rows that arrived after their row was already final, e.g. after
+        a HOLE) and this reader's own (``rows`` by validity state of the rows it copied,
+        windows, overruns)."""
+        info = self.dm_info(dm)
+        fl = self._flows(info.local)
+        agg = {f: int(fl[f].sum()) for f in ("datagrams", "rows_written", "rows_late",
+                                              "rows_dup", "rows_hole", "rows_mismatch",
+                                              "resyncs")}
+        agg["streams_started"] = int((fl["started"] != 0).sum())
+        agg["rows_hole_by_stream"] = fl["rows_hole"].astype(int).tolist()
+        return {"writer": agg, "reader": _deepcopy_counts(self._rc[info.dm])}
 
     def stall_report(self, stall_s: float = 1.0) -> dict:
         """Streams without progress for ``stall_s`` (per DM) + writer liveness."""

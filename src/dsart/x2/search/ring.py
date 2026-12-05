@@ -176,10 +176,24 @@ class RingV4Source:
             per = float(i.t_int_factor) * NATIVE_SAMPLE_S
             self._grace[d] = int(np.ceil(self.grace_s / per))
             self._dead[d] = max(self._grace[d], int(np.ceil(self.deadline_s / per)))
+        # per DM: windows by status (counted once per window), rows by usability, and
+        # for the windows not ``complete`` which streams were not final at the count and
+        # by how many rows the furthest-behind one fell short of the window end
         self.fan = {d: dict(windows={}, last_status="", last_n_final=0, last_waited_ms=0.0,
-                            rows_present=0, rows_missing=0, rows_lapped=0, timeouts=0)
+                            rows_present=0, rows_missing=0, rows_lapped=0, timeouts=0,
+                            late_by_stream=np.zeros(n, dtype=np.int64), short_rows_sum=0,
+                            last_short_rows=0)
                     for d in own}
         self._fan_lock = threading.Lock()         # copy threads update ``fan`` concurrently
+        # fixed for the reader's life: resolved once, not per copy call (an
+        # ``inspect.signature`` per increment was ~a third of wait_window_into, RESULTS §6.6)
+        acc = str(getattr(reader, "access", "?"))
+        self._access = acc
+        self._stream_ranges = acc == "pread" and _reader_has_stream_ranges(reader)
+        self._ranges = (self._stream_ranges and bool(getattr(reader, "supports_ranges", False))
+                        and callable(getattr(reader, "copy_ranges", None)))
+        ctf = getattr(reader, "complete_through", None)
+        self._ct_fast = ctf if callable(ctf) else None
 
     @classmethod
     def open(cls, shm_name: str, *, owned=None, access: str = "pread",
@@ -201,14 +215,21 @@ class RingV4Source:
 
     @property
     def access(self) -> str:
-        return str(getattr(self.r, "access", "?"))
+        return self._access
 
     @property
     def supports_stream_ranges(self) -> bool:
         """``wait_window_into(..., streams=(s0, s1))`` copies only those streams
         (PLAN §2 O1: one window split over several copy threads). pread access only
-        (the mmap C copy takes every stream)."""
-        return self.access == "pread" and _reader_has_stream_ranges(self.r)
+        (the mmap C copy takes every stream). Resolved once at construction."""
+        return self._stream_ranges
+
+    @property
+    def supports_ranges(self) -> bool:
+        """:meth:`copy_ranges` is ONE GIL-free C call (``rx4_pread_copy_ragged``): the
+        streamed prefetch copies each increment, every stream its own row range, in one
+        call instead of one :meth:`wait_window_into` per run of streams."""
+        return self._ranges
 
     def t_int_factor(self, d: int) -> int:
         return int(self._info[d].t_int_factor)
@@ -273,6 +294,8 @@ class RingV4Source:
 
     # -- fan-in -----------------------------------------------------------
     def _ct(self, d: int) -> np.ndarray:
+        if self._ct_fast is not None:
+            return self._ct_fast(d)
         return np.asarray(self.r.heads(d)["complete_through"], dtype=np.int64)
 
     def _edge(self, ct: np.ndarray, d: int) -> int:
@@ -319,12 +342,44 @@ class RingV4Source:
         :meth:`wait_window_into` would not wait for)."""
         return self.write_pos(d) >= int(t_first) + int(n_rows)
 
+    def takeable(self, d: int, t_first: int, n_rows: int) -> np.ndarray:
+        """Per stream, rows of window ``[t_first, t_first + n_rows)`` that may be taken
+        now (int64 ``[S]``, from ONE ``complete_through`` read): every row once the
+        window is released (:meth:`write_pos`), else the rows final on that stream --
+        what ``wait_window_into(streams=(s, s + 1), streams_final=True)`` would take
+        without waiting. The streamed prefetch's poll (engine ``_stream_avail``)."""
+        t_first, n = int(t_first), int(n_rows)
+        ct = self._ct(d)
+        if self._edge(ct, d) >= t_first + n:
+            return np.full(ct.size, n, dtype=np.int64)
+        return np.clip(ct - t_first, 0, n)
+
+    def copy_ranges(self, d: int, t_first: int, n_rows: int, lo, hi, *, out: np.ndarray,
+                    valid: np.ndarray, s0: int = 0) -> int:
+        """Copy, per stream ``s0 + j``, window rows ``[lo[j], hi[j])`` of ``[t_first,
+        t_first + n_rows)`` into ``out[j, lo:hi]`` (a staging window, contiguous per
+        stream) and ``valid[j, lo:hi]`` (bool: ``RV_PRESENT``) in one reader call
+        (:attr:`supports_ranges`). No release check: the caller passes only rows
+        :meth:`takeable` returned (final on their stream, or released) -- the
+        increments of a streamed window, whose fan-in status :meth:`note_window`
+        counts. The row counters add up as ``wait_window_into(..., count_window=False)``
+        per stream would (bytes and validity too). Returns the rows copied."""
+        c = self.r.copy_ranges(d, t_first, n_rows, lo, hi, out=out, valid=valid, s0=s0)
+        tot = c[0] + c[1] + c[2] + c[3] + c[4]      # exactly one primary state per row
+        with self._fan_lock:
+            fan = self.fan[d]
+            fan["rows_present"] += c[0]
+            fan["rows_missing"] += tot - c[0]
+            fan["rows_lapped"] += c[4]
+        return tot
+
     def wait_window_into(self, d: int, t_first: int, n_rows: int, *,
                          out: Optional[np.ndarray] = None,
                          timeout_s: Optional[float] = None,
                          streams: Optional[Tuple[int, int]] = None,
                          count_window: bool = True,
-                         streams_final: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+                         streams_final: bool = False,
+                         takeable: bool = False) -> Tuple[np.ndarray, np.ndarray]:
         """As :meth:`wait_window`, copied into ``out`` (e.g. pinned staging).
         ``streams=(s0, s1)``: only those streams (``out [s1 - s0, n_rows, row_bytes]``,
         ``valid [s1 - s0, n_rows]``; :attr:`supports_stream_ranges`). The release rule is
@@ -335,29 +390,34 @@ class RingV4Source:
         ``count_window=False``: an increment of a streamed window (row counters only;
         :meth:`note_window` counts the window). ``streams_final`` (with ``streams``): the
         rows may also be taken once final on every stream of the range, before the
-        DM-wide release (their classification cannot change any more)."""
+        DM-wide release (their classification cannot change any more). ``takeable``
+        (with ``count_window=False``): the caller already knows the rows may be taken
+        (:meth:`takeable`), so the release poll -- a heads read and sort per call -- is
+        skipped (nothing else of an increment needs the heads)."""
         end = int(t_first) + int(n_rows)
         part = streams is not None and ((int(streams[0]), int(streams[1])) != (0, self.n_stream)
                                         or (out is not None and not out.flags["C_CONTIGUOUS"]))
-        if part and not self.supports_stream_ranges:
+        if part and not self._stream_ranges:
             raise ValueError(f"stream ranges need pread access (access={self.access})")
         t0 = time.monotonic()
         fan = self.fan[d]
-        rs = ((int(streams[0]), int(streams[1])) if streams_final and streams is not None
-              else None)
-        while True:
-            ct = self._ct(d)
-            if self._edge(ct, d) >= end or (rs is not None
-                                             and int(ct[rs[0]:rs[1]].min()) >= end):
-                break
-            if timeout_s is not None and time.monotonic() - t0 >= float(timeout_s):
-                fan["timeouts"] += 1
-                raise RingTimeout(f"dm {d}: rows [{t_first}, {end}) not released "
-                                  f"(complete {int(ct.min())}, lead {int(ct.max())})")
-            time.sleep(self.poll_s)
-        n_final = int((ct >= end).sum())
-        status = ("complete" if n_final == ct.size else
-                  "fan_in" if n_final >= self.need else "deadline")
+        status, n_final = "", 0
+        if not (takeable and not count_window):
+            rs = ((int(streams[0]), int(streams[1])) if streams_final and streams is not None
+                  else None)
+            while True:
+                ct = self._ct(d)
+                if self._edge(ct, d) >= end or (rs is not None
+                                                 and int(ct[rs[0]:rs[1]].min()) >= end):
+                    break
+                if timeout_s is not None and time.monotonic() - t0 >= float(timeout_s):
+                    fan["timeouts"] += 1
+                    raise RingTimeout(f"dm {d}: rows [{t_first}, {end}) not released "
+                                      f"(complete {int(ct.min())}, lead {int(ct.max())})")
+                time.sleep(self.poll_s)
+            n_final = int((ct >= end).sum())
+            status = ("complete" if n_final == ct.size else
+                      "fan_in" if n_final >= self.need else "deadline")
         if part:
             s0, s1 = int(streams[0]), int(streams[1])
             if out is None:
@@ -373,9 +433,8 @@ class RingV4Source:
         npres = int(valid.sum())
         with self._fan_lock:
             if s0 == 0 and count_window:
-                fan["windows"][status] = fan["windows"].get(status, 0) + 1
-                fan["last_status"], fan["last_n_final"] = status, n_final
-                fan["last_waited_ms"] = 1e3 * (time.monotonic() - t0)
+                self._count_window(fan, ct, end, status, n_final,
+                                   1e3 * (time.monotonic() - t0))
             fan["rows_present"] += npres
             fan["rows_missing"] += int(valid.size - npres)
             fan["rows_lapped"] += int(np.count_nonzero(v & RV_LAPPED))
@@ -392,14 +451,50 @@ class RingV4Source:
                   "fan_in" if n_final >= self.need else "deadline")
         fan = self.fan[d]
         with self._fan_lock:
-            fan["windows"][status] = fan["windows"].get(status, 0) + 1
-            fan["last_status"], fan["last_n_final"] = status, n_final
-            fan["last_waited_ms"] = 0.0
+            self._count_window(fan, ct, end, status, n_final, 0.0)
         return status
+
+    @staticmethod
+    def _count_window(fan: dict, ct: np.ndarray, end: int, status: str, n_final: int,
+                      waited_ms: float) -> None:
+        """One window in ``fan`` (caller holds the lock). A window taken before every
+        stream was final also records the streams that were not and the rows the
+        furthest-behind one was short of ``end``: a few rows = a datagram in flight
+        (taken early), ~a corr block = a stream behind, rising = HOLE territory."""
+        fan["windows"][status] = fan["windows"].get(status, 0) + 1
+        fan["last_status"], fan["last_n_final"] = status, n_final
+        fan["last_waited_ms"] = waited_ms
+        if status != "complete":
+            late = ct < end
+            fan["late_by_stream"][late] += 1
+            short = int(end - int(ct[late].min())) if late.any() else 0
+            fan["short_rows_sum"] += short
+            fan["last_short_rows"] = short
 
     def fan_in(self, d: int) -> dict:
         f = self.fan[d]
-        return dict(f, windows=dict(f["windows"]))
+        with self._fan_lock:
+            return dict(f, windows=dict(f["windows"]),
+                        late_by_stream=f["late_by_stream"].tolist())
+
+    def row_states(self, d: int) -> dict:
+        """Rows of DM ``d`` by state, for mon (one flows pread): ``reader`` = this
+        consumer's copies by validity state -- each copied row is exactly one of
+        ``present`` / ``hole`` (the RX writer declared it lost: no datagram within its
+        reorder window / hole timeout) / ``pattern_mismatch`` / ``missing`` (not yet
+        written when copied: taken early) / ``lapped``; ``writer`` = the RX writer's
+        totals of the DM over all streams: ``rows_written``, ``rows_hole``,
+        ``rows_late`` (rows whose datagram arrived after the row was already final,
+        e.g. after its HOLE). {} for a reader without per-DM counters."""
+        fn = getattr(self.r, "dm_counters", None)
+        if fn is None:
+            return {}
+        c = fn(d)
+        rd, wr = c["reader"]["rows"], c["writer"]
+        return dict(reader={k: int(rd.get(k, 0)) for k in (
+                        "present", "hole", "pattern_mismatch", "missing", "lapped")},
+                    writer={k: int(wr.get(k, 0)) for k in (
+                        "rows_written", "rows_hole", "rows_late")})
 
     def counters(self) -> dict:
         try:

@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -81,7 +82,16 @@ def _find_lib() -> ctypes.CDLL:
         return _lib
 
     pkg_dir = Path(__file__).resolve().parent
-    candidates = list(pkg_dir.glob("_recv_epoll*.so"))
+    # Prefer this interpreter's ABI tag (as _recv_ring / _send_mmsg do):
+    # a checkout that once ran another Python (e.g. n03 still holds a
+    # 2026-05 ``cpython-38`` build next to the ``cpython-311`` one) would
+    # otherwise load whichever .so the directory hash order lists first,
+    # i.e. a stale build without the newer symbols.
+    abi = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
+    abi_matches = sorted(pkg_dir.glob(f"_recv_epoll.{abi}-*.so"))
+    candidates = abi_matches + [
+        p for p in sorted(pkg_dir.glob("_recv_epoll*.so")) if p not in abi_matches
+    ]
     if not candidates:
         raise RuntimeError(
             f"recv_epoll: C extension _recv_epoll*.so not found in {pkg_dir}. "
