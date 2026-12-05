@@ -1517,28 +1517,51 @@ _TAG_WRITING = np.uint64(0xFFFFFFFFFFFFFFFF)
 _SEQ_MASK = np.uint64((1 << 56) - 1)
 
 
+def _classify_luts() -> tuple:
+    """``RV_*`` of a tag's flag byte: for a row whose seq matches (present > hole >
+    mismatch, else missing; present carries the warm-up / guard bits) and for a row
+    whose seq is ahead (lapped if any of present / hole / mismatch, else missing)."""
+    match = np.full(256, RV_MISSING, dtype=np.uint8)
+    ahead = np.full(256, RV_MISSING, dtype=np.uint8)
+    for f in range(256):
+        if f & 0x01:
+            match[f] = (RV_PRESENT | (RV_RFI_WARMING_UP if f & 0x08 else 0)
+                        | (RV_NOISE_WARMUP if f & 0x10 else 0) | (RV_ROW_GUARD if f & 0x20 else 0))
+        elif f & 0x02:
+            match[f] = RV_HOLE
+        elif f & 0x04:
+            match[f] = RV_PATTERN_MISMATCH
+        if f & 0x07:
+            ahead[f] = RV_LAPPED
+    return match, ahead
+
+
+_LUT_MATCH, _LUT_AHEAD = _classify_luts()
+
+
 def _classify_tags(tags: np.ndarray, t_first: int, max_end: np.ndarray, t_buf: int) -> np.ndarray:
     """numpy twin of ``rx4_classify`` (recv_ring.c): tags ``u64 [n_stream,
-    n_rows]`` of rows ``t_first ..`` -> ``RV_*`` uint8."""
+    n_rows]`` of rows ``t_first ..`` -> ``RV_*`` uint8.
+
+    Flag-byte lookup tables (``_classify_luts``) instead of a mask cascade: the
+    copy threads run this under the GIL every streamed increment (RESULTS §6.3,
+    2026-12-05), so it is a handful of array ops, with a fast path for the common
+    all-final window. Bit-identical to the cascade (tests/x2/test_classify_lut.py)."""
     n = tags.shape[1]
-    seq = (np.uint64(t_first) + np.arange(n, dtype=np.uint64))[None, :]
-    writing = tags == _TAG_WRITING
-    ts = tags & _SEQ_MASK
+    seq = np.uint64(t_first) + np.arange(n, dtype=np.uint64)
     fl = (tags >> np.uint64(56)).astype(np.uint8)
-    v = np.full(tags.shape, RV_MISSING, dtype=np.uint8)
-    match = (ts == seq) & ~writing
-    present = match & ((fl & 0x01) != 0)
-    hole = match & ~present & ((fl & 0x02) != 0)
-    mism = match & ~present & ~hole & ((fl & 0x04) != 0)
-    pv = (RV_PRESENT | np.where(fl & 0x08, RV_RFI_WARMING_UP, 0)
-          | np.where(fl & 0x10, RV_NOISE_WARMUP, 0)
-          | np.where(fl & 0x20, RV_ROW_GUARD, 0)).astype(np.uint8)
-    v[present] = pv[present]
-    v[hole] = RV_HOLE
-    v[mism] = RV_PATTERN_MISMATCH
-    v[~writing & (ts > seq) & ((fl & 0x07) != 0)] = RV_LAPPED
-    lap_w = writing & (max_end.astype(np.uint64)[:, None] > seq + np.uint64(t_buf))
-    v[lap_w] = RV_LAPPED
+    v = _LUT_MATCH[fl]                         # right wherever the seq matches
+    odd = ((tags & _SEQ_MASK) != seq[None, :]) | (tags == _TAG_WRITING)
+    if not odd.any():
+        return v
+    r, c = np.nonzero(odd)                     # usually few: fix just those
+    t, s = tags[r, c], seq[c]
+    vv = np.where((t & _SEQ_MASK) > s, _LUT_AHEAD[fl[r, c]], np.uint8(RV_MISSING))
+    w = t == _TAG_WRITING                      # being written: missing, or lapped if overrun
+    if w.any():
+        lap = max_end.astype(np.uint64)[r[w]] > s[w] + np.uint64(t_buf)
+        vv[w] = np.where(lap, np.uint8(RV_LAPPED), np.uint8(RV_MISSING))
+    v[r, c] = vv
     return v
 
 
