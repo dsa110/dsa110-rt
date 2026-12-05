@@ -526,6 +526,13 @@ def test_producer_recentres_an_annulus_request(tmp_path):
     # a box request is untouched (no re-centring, today's pixel)
     box = replace(req, l_pix=100, m_pix=150)
     assert p.centre_of(box) is None and p.reimage_meta(box)["centre_pix"] is None
+    # the service's effective kernel labels the metadata (MAP's CSR carries
+    # only owner_id + ent_weight); the offline re-imager reads it back
+    kb = OwnerKernel("kb", 1.75, 1.75)
+    p.owner_kernel = kb
+    m = p.reimage_meta(box)
+    assert m["owner_kernel"] == kb.label() and m["owner_wu"] == 1.75
+    assert (m["owner_beta_u"], m["owner_beta_v"]) == kb.betas() and m["owner_norm"] == "int"
 
 
 # ---------------------------------------------------------------------------

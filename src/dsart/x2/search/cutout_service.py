@@ -147,14 +147,17 @@ def validate_request(req: CutoutRequest, *, plan_id: int, t_ext_us: float) -> in
     return R_OK
 
 
-def owner_meta(inp) -> dict:
+def owner_meta(inp, kernel=None) -> dict:
     """The owner-side gridding of a DM's inputs (gridkern PLAN K1/K6) for the
     cutout / raw-window metadata: ``owner_kernel`` label (``"nearest"`` for
     today's single-cell CSR), ``owner_id`` (``OwnerCsr.owner_id``, else the
-    CSR's ``pattern_id``), and the KB support / beta when known (the kernel is
-    looked up as ``DmInputs.owner_kernel`` or ``OwnerCsr.owner_kernel``)."""
+    CSR's ``pattern_id``), and the KB support / beta / norm when known (the
+    kernel is ``kernel`` -- the service's EFFECTIVE owner kernel -- else
+    ``DmInputs.owner_kernel`` / ``OwnerCsr.owner_kernel``; a weighted CSR
+    with none of these is labelled ``"weighted"`` and the offline re-imager
+    then needs ``--owner-kernel``)."""
     csr = inp.csr
-    kern = getattr(inp, "owner_kernel", None) or getattr(csr, "owner_kernel", None)
+    kern = kernel or getattr(inp, "owner_kernel", None) or getattr(csr, "owner_kernel", None)
     weighted = getattr(csr, "ent_weight", None) is not None
     if kern is not None and hasattr(kern, "label"):
         label = str(kern.label())
@@ -336,8 +339,11 @@ class CutoutProducer:
                  plan=None, plan_id: int = 0, code_version: str = "", queue_depth: int = 8,
                  geometry: Optional[dict] = None, clock_mjd=None,
                  batch_pause_s: float = 0.0, value_uv=None, value_map=None,
-                 recentre_annulus: bool = True) -> None:
+                 recentre_annulus: bool = True, owner_kernel=None) -> None:
         self.eng = engine
+        #: the service's effective owner kernel (``OwnerKernel``) for the
+        #: cutout / raw metadata (gridkern K6); None = inferred from the CSR
+        self.owner_kernel = owner_kernel
         # exact value positions for annulus re-centring (gridkern R6): given, or
         # from the value map on first use (search2x_ref.value_uv_cells)
         self._value_uv = value_uv
@@ -401,7 +407,7 @@ class CutoutProducer:
         pixel with its sky offset (R6) -- in the cutout's ``status_json`` and
         the raw window's ``meta.json``."""
         specs = sorted(self.eng.plan.dms, key=lambda s: s.d)
-        out = owner_meta(self.eng.states[specs[0].d].inp) if specs else {}
+        out = owner_meta(self.eng.states[specs[0].d].inp, self.owner_kernel) if specs else {}
         c = self.centre_of(req)
         out["centre_pix"] = None if c is None else [int(c[0]), int(c[1])]
         out["req_l_pix"], out["req_m_pix"] = int(req.l_pix), int(req.m_pix)
@@ -544,7 +550,7 @@ class CutoutProducer:
                          n_grid=np.int32(self.eng.cfg.n_grid))
             if inp.pattern_id is not None:
                 extra["pattern_id"] = np.uint64(int(inp.pattern_id))
-            extra.update(owner_meta(inp))                       # K6: maps are not pattern-only
+            extra.update(owner_meta(inp, self.owner_kernel))    # K6: maps are not pattern-only
             write_raw_slab(out_dir, codes=codes,
                            valid=np.asarray(valid[:, a:a + n]).astype(np.uint8), row0=int(s_lo),
                            t_native=int(spec.t_native), d=int(spec.d), shifts=spec.shifts,
