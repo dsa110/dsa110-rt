@@ -270,6 +270,11 @@ routines:
       # half 0 -> physical GPU 0 (logical cuda:0 inside this process)
       CUDA_VISIBLE_DEVICES: "0"
       OMP_NUM_THREADS: "1"
+      # 2026-12-05 A/B (gridkern RESULTS §6.2): the listed GPU halves gc.freeze() their
+      # start-up heap (dsart.x2.search.gcmon); both halves carry the same value, so "1" =
+      # half 1 frozen, half 0 as before. Collector pauses are in mon compute/<g> "gc".
+      # "all" freezes both; "" restores the old behaviour everywhere.
+      DSART_X2_GC_FREEZE_HALVES: "1"
 
   - name: search_compute_1
     cmd: python
@@ -339,6 +344,7 @@ routines:
       # half 1 -> physical GPU 1 (logical cuda:0 inside this process)
       CUDA_VISIBLE_DEVICES: "1"
       OMP_NUM_THREADS: "1"
+      DSART_X2_GC_FREEZE_HALVES: "1"                 # see search_compute_0 (gc A/B)
 
 # ---------------------------------------------------------------------------
 # M7.4 C1 stage config (locked schema; see docs/c1c2/C1C2_WIRE_SCHEMA.md §3

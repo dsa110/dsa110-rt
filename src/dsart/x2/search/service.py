@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -531,6 +532,12 @@ def mon_payloads(svc: OwnerService, *, opoint: str) -> Dict[str, dict]:
         except Exception:                                    # noqa: BLE001
             pass
     out[f"{base}/compute/{svc.g}"].update(_kbring_mon(svc))
+    gcm = getattr(svc, "gcmon", None)
+    if gcm is not None:
+        try:
+            out[f"{base}/compute/{svc.g}"]["gc"] = gcm.status()
+        except Exception:                                    # noqa: BLE001
+            pass
     for s in plan.dms:
         st = eng.states[s.d]
         sk = st.layer2._s_k.detach().cpu().numpy()
@@ -998,6 +1005,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     svc.owner_kernel = okern                                 # mon: owner_kernel / annulus
     svc.annulus_requested = a.annulus
     svc.annulus_error = ann_err
+    from .gcmon import FREEZE_ENV, GcMon, freeze_requested
+    svc.gcmon = GcMon().install()                            # mon "gc": collector pauses
+    if freeze_requested(a.gpu_half):
+        n_frozen = svc.gcmon.freeze()
+        _LOG.info("x2 half %d: gc.freeze moved %d objects to the permanent generation "
+                  "(%.0f ms; %s)", half, n_frozen, svc.gcmon.freeze_ms, FREEZE_ENV)
+    else:
+        _LOG.info("x2 half %d: gc not frozen (%s=%r); collector pauses timed in mon 'gc'",
+                  half, FREEZE_ENV, os.environ.get(FREEZE_ENV, ""))
     mon = MonThread(svc, opoint=a.opoint, put=_etcd_put(), interval_s=a.mon_interval_s)
     mon.start()
     tap, tap_link = (start_psr_tap(svc, a, node=node, geom=geom, clock=clock)
