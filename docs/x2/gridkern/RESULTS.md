@@ -14,6 +14,10 @@ per-node A/B through `hostargs`:
 Every half also has the C ring copy (§6.6); n01/n02/n09 add the GIL/poll knobs. Both
 supports were folded on-sky through the KB psr tap (§7).
 
+At steady state round 5 passes both latency gates on every half (p99 139–149 ms, p50 130–142).
+A daily satellite flood at 15:31–15:43 pushed ~10 % of windows over the line, with no data
+lost. The flood also hit yesterday, before any of this code was live (§6.7).
+
 ## 1. The decision in one table
 
 | | nearest (today's engine) | **KB 1.5²** | **KB 1.75²** | 1.75 vs 1.5 |
@@ -30,6 +34,7 @@ supports were folded on-sky through the KB psr tap (§7).
 | **live**, same settings (annulus + knobs, numpy copy; round 3, 86 min): wall p50 / p99 per half (ms) | 141–153 / 150–165 (pre-change engine, no annulus) | 139 / 156, 190 (n09) | 143 / 175, 170 (n02) | +4 / ≈ 0 (half-mean 173 vs 172.5) |
 | **live** GPU duty, with annulus (round 3) | 0.52–0.57 | 0.61 | 0.65 | +0.04 |
 | **live** with the C ring copy (round 4, C half): p99 / host p99 | — | 144 / 23 (n09, annulus); 143 / 27 (n01, no annulus) | 157 / 27 (n02, annulus); 138 / 26 (n13, no annulus) | — (different DMs) |
+| **live**, C copy on every half (round 5, steady state 15:44–16:00): p99 / p50 per half, h0, h1 (ms) | — | 143, 140 / 133, 130 (n01, no annulus); 145, 146 / 138, 139 (n09, annulus) | 148, 149 / 141, 142 (n02, annulus); 139, 142 / 129, 133 (n13, no annulus) | — (different DMs) |
 | on-sky fold through the KB psr tap | — | B1133+16 S/N 117.3, 98.7 % valid | B0940+16 S/N 49.9, 95.8 % valid | not separable (≤ 1 %) |
 
 Gates (worst half, PLAN §0): wall p99 ≤ 181 ms, wall p50 ≤ 171 ms, 0 seeks in 60 min, cutouts
@@ -53,6 +58,8 @@ On the bench it cost +7 ms and +0.035 duty. The live halves are bound by host ti
   - the ring copy in one GIL-free C call, `rx4_pread_copy` (§6.6).
 - With them, **every half passes in ~98 % of 13-s windows** this afternoon (round 4, C halves,
   p99 138–157), including KB 1.75² + annulus.
+- In round 5, with the C copy on every half, **all windows passed at steady state** (p99
+  139–149, p50 130–142). During a recurring satellite flood, 89 % passed (§6.7).
 - Caveats:
   - afternoon RFI load is lower than the morning's (§6.5);
   - the psr tap is still over its 3 ms budget while recording (§7);
@@ -509,6 +516,98 @@ Against round 3, where both halves used numpy:
 afternoon's load. That includes KB 1.75² with the annulus (n02), the worst case of the matrix.
 The numpy copy left n02 at 15 %.
 
+### 6.7 Round 5 (5f5a269, armed 15:27:51): the C copy on every half, and a satellite flood
+
+Same per-node KB / annulus / knob A/B as round 4, with `DSART_X2_RING_C_HALVES` removed. So
+every half runs `pread-c`: all 8 halves logged it at start-up, and mon `overlap.ring_copy` shows
+it too.
+
+**Steady state, 15:44–16:00** (80 mon samples per half):
+
+| half | setting | p99 (64-cyc) | p50 | host p99 | windows ≤ 181 ms |
+|---|---|---|---|---|---|
+| n01 h0 / h1 | KB 1.5², no annulus, knobs | 142.7 / 139.5 | 133.2 / 129.7 | 27.0 / 26.2 | 100 % / 100 % |
+| n02 h0 / h1 | KB 1.75² + annulus, knobs | 147.7 / 148.9 | 140.5 / 142.1 | 18.1 / 16.4 | 100 % / 100 % |
+| n09 h0 / h1 | KB 1.5² + annulus, knobs | 144.8 / 146.4 | 138.1 / 138.9 | 23.6 / 24.0 | 100 % / 100 % |
+| n13 h0 / h1 | KB 1.75², no annulus, default GIL | 138.9 / 142.0 | 129.4 / 132.6 | 27.1 / 31.3 | 100 % / 100 % |
+
+- Fleet 64-cycle p99: median 143.8, 90th percentile 150.3; every window passed.
+- Ring lag stayed at the frontier (266 ms, i.e. ~1.3 cycles); 0 seeks.
+- **Every half meets both gates with margin:**
+  - worst p99 is 148.9 (n02 h1, KB 1.75² + annulus), against 181;
+  - worst p50 is 142.1, against 171.
+
+**The flood, 15:31–15:43.** Within minutes of the arm, C1 load jumped from the usual 4–36
+rows/min per half:
+- every half had 5.7–8.1 k C1 rows by 16:00 (1.7–3.1 k of them metered);
+- in 15:30–15:50, C2 logged 19,010 `log_only` clusters, 89 DM-comb vetoes and 6 rate-limited
+  dumps.
+
+It was a recurring RFI flood, not the C copy:
+- **It happened yesterday too.** C2's log has the same flood at the same time of day,
+  12-04 15:30–15:50:
+  - 7,360 `log_only` clusters, DM p10/p50/p90 ≈ 265/780/1495, SNR p50 ≈ 10;
+  - today: DM p10/p50/p90 ≈ 185/720/1495.
+
+  The C path did not exist then.
+- **It recurs.** Floods of the same shape appear at ~03:10, 07:40, 09:20 and 21:30 UTC. The 03:10
+  one came a few minutes earlier on 12-05 than on 12-04, i.e. a satellite (the memory note
+  "floods = satellites").
+- **It was bigger today:** 2.6× the clusters, SNR p90 28 against 11.
+- **The size follows the node, not the support or the annulus.** C1 rows, h0 / h1:
+  - n01 (KB 1.5², no annulus): 8.1 k / 7.8 k;
+  - n02 (KB 1.75² + annulus): 7.4 k / 7.0 k;
+  - n09 (KB 1.5² + annulus): 6.7 k / 6.1 k;
+  - n13 (KB 1.75², no annulus): 5.9 k / 5.7 k.
+
+  So neither KB nor the annulus drives it.
+- A copy bug would show continuously and per node, not as a 12-minute fleet-wide burst lined up
+  with yesterday's.
+
+**C2's defences held, and there are no new candidate classes:**
+- The rate limiter skipped 6 broadcasts at cluster rates of 3,240–5,279 per 60 s, against 400.
+  The comb veto took 89.
+- **Four clusters reached C3 voltage dumps:** two at the onset of each burst (15:31:54 and
+  15:41:44), before the cluster rate crossed the limit. Yesterday's flood dumped none.
+- Every class C2 decided in 11:00–16:10 also occurs in the 36 h before kbring (bright / faint /
+  wide extragalactic, DM-comb-vetoed versions, `bright_pulsar` WOULD-FIRE).
+  - The 89 `startup_grace` WOULD-FIRE lines are today's restart transients. The same thing
+    shows after the restarts at 12-04 19:00 and 12-05 04:50.
+
+**Latency under the flood:**
+- Per-half median p99 was 144–157, with 87–92 % of windows passing; the fleet's 90th percentile
+  was 237.
+- Every half fell behind by 0.5–2.6 s of ring lag at worst, then caught up. 0 seeks, so no data
+  was skipped.
+- That is host-side candidate processing (C1 clustering and emit) and doesn't involve the copy
+  path.
+- Whether it is new can't be told: there are no latency samples for yesterday's flood.
+
+**Fan-in completeness (16:10, two mon reads 30 s apart):**
+- **34–45 % of windows are `fan_in` (partial):** 51–64 of ~152 per DM. At 11:13–11:27 (§6.2:
+  numpy copy, slower engine) the rate was 4.5–6.9 % on every node.
+- **Missing (zero-filled) rows are still small:** per DM, 0.11 % on n01 and ~0.06 % on n02,
+  against 0.013 % on n09/n13. They follow the node, i.e. n01/n02's known link loss (§6.2), not the
+  copy path.
+- **The status doesn't come from the C copy.** `RingV4Source.wait_window_into` / `note_window`
+  compute it in Python from each stream's `complete_through` at release.
+  - Release rule: ≥ 60/64 streams final AND the lead stream is 0.1 s of data past the window's
+    end.
+  - The writer declares lost rows HOLE within 34–67 ms (or its 50 ms timeout).
+- **Likely cause: timing.** The round-5 engine sits at the frontier (lag flat at 266 ms). So it
+  takes windows within the grace of straggler streams that the slower engine waited past.
+- **Not verified:**
+  - mon doesn't publish the reader's split by row state (HOLE vs not-yet-written);
+  - round 4's same-time C/numpy A/B wasn't sampled for fan-in.
+
+  The check is in §9 item 12.
+
+**The verdict:**
+- **At steady state** the gates pass on every half with ≥ 32 ms of p99 margin, including
+  KB 1.75² + annulus.
+- **During a satellite flood,** ~10 % of 13-s windows exceed 181 ms. The search then runs up to
+  2.6 s behind without losing data.
+
 ## 7. Transits
 
 Both jobs land on n01 h0, which owns coarse DM 0. Both pulsars are below the 50 pc/cc fine
@@ -616,7 +715,7 @@ S/N chain (§3) and the live cost (§6).
 | x2/kbring-ops (e0414ec) | flags, `kbring_switch_opoint.py`, `kbring_matrix.sh`, mon `owner_kernel`/`overlap`/`annulus` |
 | integration fixes | fixed-shape normalisation (study9, 09068b9), low-stream allocations in `reimage_iter`, `kb_meta` cache isolation, `eng.close()` in the service, annulus status median (1640fe0) |
 | live diagnosis (12-05) | `gcmon` (GC pause telemetry + optional `gc.freeze`, f3f650e; deadlock fixed 0c564a5); per-node A/B through `hostargs` (fe96144, e812872); `--gil-switch-ms`, `--stream-poll-ms`, `--stream-max-sleep-ms` (6a0b289); LUT `_classify_tags` for the pread path (a659c4a) |
-| pread copy in C (12-05) | `rx4_pread_copy` + numpy fallback + `copy_impl` / mon `overlap.ring_copy` (2972a69); `DSART_X2_RING_C_HALVES` per-half switch, round-4 A/B config (2c0355f); `.so` built per search node (fleet_update does not rebuild C) |
+| pread copy in C (12-05) | `rx4_pread_copy` + numpy fallback + `copy_impl` / mon `overlap.ring_copy` (2972a69); `DSART_X2_RING_C_HALVES` per-half switch, round-4 A/B config (2c0355f); C on every half, round 5 (5f5a269); `.so` built per search node (fleet_update does not rebuild C) |
 
 Tests: the integrated `tests/x2` suite on n09 has two failures:
 
@@ -634,6 +733,10 @@ The targeted KB/annulus/reimage/psr files pass on n03.
    windows (round 4, §6.6). So host time no longer rules it out. Keep it in **shadow** until
    item 6 is done, and recheck p99 under a morning RFI load: round 2's load was ~2–5× this
    afternoon's (§6.5).
+   - Round 5 (§6.7) already gives one heavy-load data point: during the 15:31 satellite flood,
+     n02 (annulus) passed 88–90 % of windows and lagged ≤ 2.6 s, with 0 seeks.
+   - The flood's onset clusters reached C3 voltage dumps before C2's cluster-rate limiter
+     tripped: 4 dumps, against 0 for the same flood yesterday. Worth a look at the C3 end.
 3. **Host time (§6.3–6.6).** Live now:
    - the GIL/poll knobs (n01/n02/n09);
    - the flag-byte LUT;
@@ -689,3 +792,17 @@ The targeted KB/annulus/reimage/psr files pass on n03.
     the catalogue W50. B1133+16's on-pulse window was ~28 ms against W50 5.9 ms (§7.2). Use the
     fold's effective width (bins × bin width), or convolve with the 256-bin resolution, before
     comparing efficiencies across pulsars.
+12. **Fan-in partial share 5 % → 34–45 %** (§6.7). Missing rows are still 0.01–0.11 %. Is it
+    timing (the engine now at the frontier) or the copy path? To check:
+    - at the next restart, put one half on numpy (`DSART_X2_RING_C_HALVES: "0"` keeps C on half 0
+      only);
+    - compare per-DM `fanin_windows_partial_total` and `fanin_rows_missing_total` between the two
+      halves of one node;
+    - publish the reader's per-state row counters (`counters()["reader"]`) in mon, so HOLE
+      (lost) can be told from not-yet-written (taken early).
+
+    If timing, a slightly later take (or a per-stream grace) would trade ~ms of latency for
+    those rows.
+13. **Flood latency** (§6.7). During the daily 15:31 satellite flood, ~10 % of windows exceeded
+    181 ms, with ≤ 2.6 s lag and 0 seeks. It is host-side C1 load: metering / clustering of
+    thousands of rows per minute.
