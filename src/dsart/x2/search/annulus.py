@@ -518,93 +518,69 @@ def pair_bruteforce(Eh: np.ndarray, Nh: np.ndarray, ann: AnnulusInputs) -> tuple
 # ---------------------------------------------------------------------------------------
 # R4: detector (CUDA, NVRTC)
 # ---------------------------------------------------------------------------------------
+# Two kernels per DM-cycle:
+#   ann_norm   -- the cycle's input rows, normalised and clipped exactly as the twin's
+#                 ``xs`` (``clip(fl32(x16) * sigma_inv[f, arm])``), into a LINEAR fp32
+#                 buffer (no ring wrap, no per-load scaling in the hot loop);
+#   ann_detect -- one block per (64-centre chunk, fine DM), one thread per beam (both
+#                 arms): per filter the lag-set running sums (each distinct row offset
+#                 loaded once per centre), every SUB centres a pair phase (16 warps scan
+#                 the NS prefix maxima conflict-free, the EW threads update their chunk max).
 _CUDA_HEAD = r"""
 #include <cuda_fp16.h>
 #define NEG_INF __int_as_float(0xff800000)
 
-__device__ __forceinline__ float ann_xs(const __half* __restrict__ ring, long long row, long long rs,
-                                        int R, long long off, long long rstride, float sig, float clip)
+extern "C" __global__ void ann_norm(const __half* __restrict__ ring, const float* __restrict__ sigma_inv,
+                                    float* __restrict__ xn, int F, int R, long long row_lo, int n_rows,
+                                    float clip)
 {
-    if (row < rs) return 0.0f;
-    long long sl = row % R; if (sl < 0) sl += R;
-    const float x = __half2float(ring[sl * rstride + off]);
-    return fminf(fmaxf(__fmul_rn(x, sig), -clip), clip);
-}
-"""
-
-_CUDA_KERNEL = r"""
-extern "C" __global__ void __launch_bounds__(1024) ann_detect(
-    const __half* __restrict__ ring, const float* __restrict__ sigma_inv,
-    const float* __restrict__ s_inv, const int* __restrict__ r_tab, const int* __restrict__ var_tab,
-    const int* __restrict__ tap_slot, float* __restrict__ best, int* __restrict__ pk,
-    float* __restrict__ beste, float* __restrict__ taps, int F, int R, long long c_first,
-    int n_c, int R0, float clip, float aw, float bw, int NT)
-{
-    __shared__ float Zs[SUB][2 * NB];
-    __shared__ float Pv[SUB][4][H + 1];
-    __shared__ short Pj[SUB][4][H + 1];
-    const int b = threadIdx.x, lane = b & 31, warp = b >> 5;
-    const int ch = blockIdx.x, f = blockIdx.y;
-    const bool live = b < 2 * NB;
-    const int arm = live ? (b >= NB) : 0;
-    const long long c_lo = c_first + (long long)ch * CHUNK;
-    const long long rstride = (long long)F * 2 * NB;
-    const long long off = (long long)f * 2 * NB + b;
-    const float sig = live ? sigma_inv[f * 2 + arm] : 0.0f;
-    const int tslot = live ? tap_slot[b] : -1;
-    const long long r0 = (long long)R0;
-    float bst = NEG_INF, be = 0.0f;
-    int bpk = 0;
-    const int rr = (b < NB) ? r_tab[b] : 0;
-    const int vv = (b < NB) ? var_tab[b] : 0;
-#define XS(row) ann_xs(ring, (row) - r0, rs - r0, R, off, rstride, sig, clip)
-#define STORE(score, K_, tau) do { if (live) { \
-        Zs[(tau) & (SUB - 1)][b] = __fmul_rn((score), s_inv[arm * KF + (K_)]); \
-        if (tslot >= 0) taps[((((long long)(arm * KF + (K_)) * F + f) * NT + tslot) * n_c) \
-                             + (long long)ch * CHUNK + (tau)] = (score); } } while (0)
-#define PAIR(K_, tau0) ann_pair(Zs, Pv, Pj, b, lane, warp, rr, vv, aw, bw, (K_), (tau0), bst, bpk, be)
-FILTERS
-    if (b < NB) {
-        const long long o = ((long long)ch * F + f) * NB + b;
-        best[o] = bst; pk[o] = bpk; beste[o] = be;
+    /* xn[(r * F + f) * 2NB + b] = clip(ring[slot(row_lo + r)][f][b] * sigma_inv[f][arm(b)]) */
+    const long long n = (long long)n_rows * F * 2 * NB;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long)gridDim.x * blockDim.x) {
+        const int b = (int)(i % (2 * NB));
+        const long long rf = i / (2 * NB);
+        const int f = (int)(rf % F);
+        const long long r = rf / F;
+        long long sl = (row_lo + r) % R; if (sl < 0) sl += R;
+        const float x = __half2float(ring[(sl * F + f) * 2 * NB + b]);
+        xn[i] = fminf(fmaxf(__fmul_rn(x, sigma_inv[f * 2 + (b >= NB)]), -clip), clip);
     }
 }
 """
 
 _CUDA_PAIR = r"""
+__device__ __forceinline__ void ann_comb(float& m, int& j, float pm, int pj)
+{
+    /* (pm, pj) is EARLIER in scan order: it wins ties; j < 0 = empty */
+    if (pj >= 0 && (j < 0 || !(m > pm))) { m = pm; j = pj; }
+}
+
 __device__ __forceinline__ void ann_scan(float (*Zs)[2 * NB], float (*Pv)[4][H + 1],
                                          short (*Pj)[4][H + 1], int tt, int var, int lane)
 {
-    /* var 0: j = 0..H; 1: j = JP0..H; 2: j = -1..-H; 3: j = -JN0..-H (NS beam q = H + j) */
+    /* var 0: j = 0..H; 1: j = JP0..H; 2: j = -1..-H; 3: j = -JN0..-H (NS beam q = H + j);
+       rounds of 32 consecutive elements (conflict-free), warp max-scan + carry */
     int len, base, dir;
     if (var == 0) { len = H + 1; base = H; dir = 1; }
     else if (var == 1) { len = H - JP0 + 1; base = H + JP0; dir = 1; }
     else if (var == 2) { len = H; base = H - 1; dir = -1; }
     else { len = H - JN0 + 1; base = H - JN0; dir = -1; }
-    if (len <= 0) return;
-    const int per = (len + 31) >> 5;
-    const int e0 = lane * per, e1 = min(e0 + per, len);
-    float m = NEG_INF; int jm = -1;
-    for (int e = e0; e < e1; ++e) {
-        const int q = base + dir * e;
-        const float v = Zs[tt][NB + q];
-        if (jm < 0 || v > m) { m = v; jm = q; }          /* first occurrence of the max */
-        Pv[tt][var][e] = m; Pj[tt][var][e] = (short)jm;
-    }
-    /* inclusive scan of the lane aggregates (earlier lane wins ties) */
-    float am = m; int aj = jm;
-    for (int o = 1; o < 32; o <<= 1) {
-        const float pm = __shfl_up_sync(0xffffffffu, am, o);
-        const int pj = __shfl_up_sync(0xffffffffu, aj, o);
-        if (lane >= o && pj >= 0 && (aj < 0 || !(am > pm))) { am = pm; aj = pj; }
-    }
-    float xm = __shfl_up_sync(0xffffffffu, am, 1);
-    int xj = __shfl_up_sync(0xffffffffu, aj, 1);
-    if (lane == 0) { xm = NEG_INF; xj = -1; }
-    if (xj >= 0) {
-        for (int e = e0; e < e1; ++e) {
-            if (!(Pv[tt][var][e] > xm)) { Pv[tt][var][e] = xm; Pj[tt][var][e] = (short)xj; }
+    float cm = NEG_INF; int cj = -1;
+    for (int r0 = 0; r0 < len; r0 += 32) {
+        const int e = r0 + lane;
+        float m = NEG_INF; int j = -1;
+        if (e < len) { j = base + dir * e; m = Zs[tt][NB + j]; }
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const float pm = __shfl_up_sync(0xffffffffu, m, o);
+            const int pj = __shfl_up_sync(0xffffffffu, j, o);
+            if (lane >= o) ann_comb(m, j, pm, pj);
         }
+        ann_comb(m, j, cm, cj);
+        if (e < len) { Pv[tt][var][e] = m; Pj[tt][var][e] = (short)j; }
+        cm = __shfl_sync(0xffffffffu, m, 31);
+        cj = __shfl_sync(0xffffffffu, j, 31);
     }
 }
 
@@ -614,7 +590,8 @@ __device__ __forceinline__ void ann_pair(float (*Zs)[2 * NB], float (*Pv)[4][H +
                                          float& bst, int& bpk, float& be)
 {
     __syncthreads();
-    if (warp < 4 * SUB) ann_scan(Zs, Pv, Pj, warp >> 2, warp & 3, lane);
+    if (warp >= NWARP - 4 * SUB) { const int w = warp - (NWARP - 4 * SUB);
+                                   ann_scan(Zs, Pv, Pj, w >> 2, w & 3, lane); }
     __syncthreads();
     if (b < NB) {
 #pragma unroll
@@ -640,12 +617,65 @@ __device__ __forceinline__ void ann_pair(float (*Zs)[2 * NB], float (*Pv)[4][H +
 }
 """
 
+_CUDA_KERNEL = r"""
+extern "C" __global__ void __launch_bounds__(NWARP * 32) ann_detect(
+    const float* __restrict__ xn, const float* __restrict__ s_inv, const int* __restrict__ r_tab,
+    const int* __restrict__ var_tab, const int* __restrict__ tap_slot, float* __restrict__ best,
+    int* __restrict__ pk, float* __restrict__ beste, float* __restrict__ taps, int F, int n_c,
+    float aw, float bw, int NT)
+{
+    __shared__ float Zs[SUB][2 * NB];
+    __shared__ float Pv[SUB][4][H + 1];
+    __shared__ short Pj[SUB][4][H + 1];
+    const int b = threadIdx.x, lane = b & 31, warp = b >> 5;
+    const int ch = blockIdx.x, f = blockIdx.y;
+    const bool live = b < 2 * NB;
+    const int arm = live ? (b >= NB) : 0;
+    const int rstride = F * 2 * NB;                 /* xn row stride (floats) */
+    /* xn row 0 is centre-chunk-0 row LO_OFF (c_first + LO_OFF) */
+    const float* __restrict__ xb = xn + (long long)(ch * CHUNK - LO_OFF) * rstride + f * 2 * NB
+                                   + (live ? b : 0);
+    const int tslot = live ? tap_slot[b] : -1;
+    float bst = NEG_INF, be = 0.0f;
+    int bpk = 0;
+    const int rr = (b < NB) ? r_tab[b] : 0;
+    const int vv = (b < NB) ? var_tab[b] : 0;
+#define XLD(p, tau, thr) (((tau) < (thr)) ? 0.0f : __ldg(p))
+#define STORE(score, K_, tau) do { if (live) { \
+        Zs[(tau) & (SUB - 1)][b] = __fmul_rn((score), s_inv[arm * KF + (K_)]); \
+        if (tslot >= 0) taps[((((long long)(arm * KF + (K_)) * F + f) * NT + tslot) * n_c) \
+                             + (long long)ch * CHUNK + (tau)] = (score); } } while (0)
+#define PAIR(K_, tau0) ann_pair(Zs, Pv, Pj, b, lane, warp, rr, vv, aw, bw, (K_), (tau0), bst, bpk, be)
+FILTERS
+    if (b < NB) {
+        const long long o = ((long long)ch * F + f) * NB + b;
+        best[o] = bst; pk[o] = bpk; beste[o] = be;
+    }
+}
+"""
+
+
+def _filter_deltas(flt) -> list:
+    """Distinct row offsets ``delta`` (row = c + delta, c the centre) read by stage 1."""
+    if not flt.stages:
+        return [flt.d]
+    L1 = flt.stages[0]
+    o1 = flt.lag_sets()[0]
+    return sorted({flt.d - o for o in o1} | {flt.d - o - L1 for o in o1})
+
+
+def _row_span(bank, chunk: int = _CHUNK) -> tuple:
+    """``(lo_off, hi_off)``: rows ``[c_lo + lo_off, c_lo + chunk - 1 + hi_off]`` cover every
+    row any filter of the chunk reads (warm-up included)."""
+    lo = min(-(f.length - 1) + min(_filter_deltas(f)) for f in bank.filters)
+    hi = max(max(_filter_deltas(f)) for f in bank.filters)
+    return int(lo), int(hi)
+
 
 def _filter_code(k: int, flt) -> str:
     """Unrolled lag-set running sums of one filter (k3b_twin's order, fp32 _rn ops)."""
     L = flt.length
-    lines = [f"    {{  /* filter {k}: {flt.name} stages {flt.stages} */",
-             f"        const long long rs = c_lo - {flt.a};"]
+    lines = [f"    {{  /* filter {k}: {flt.name} stages {flt.stages} */"]
     ls = flt.lag_sets()
     names = {}
     for jj, lags in enumerate(ls):
@@ -653,17 +683,24 @@ def _filter_code(k: int, flt) -> str:
             names[(jj, o)] = f"s{jj}_{o}"
     if names:
         lines.append("        float " + ", ".join(f"{v} = 0.0f" for v in names.values()) + ";")
-    lines.append(f"        for (int tau = -{L - 1}; tau < CHUNK; ++tau) {{")
-    lines.append(f"            const long long e = c_lo + tau + {flt.d};")
+    deltas = _filter_deltas(flt)
+    xv = {dl: f"x{'m' if dl < 0 else 'p'}{abs(dl)}" for dl in deltas}
+    lines.append(f"        const float* p = xb - ({L - 1}) * rstride;")
+    for dl in deltas:
+        lines.append(f"        const int o{xv[dl]} = ({dl}) * rstride;")
+    lines.append(f"        for (int tau = -{L - 1}; tau < CHUNK; ++tau, p += rstride) {{")
     lines.append("            float score = 0.0f;")
     lines.append("            if (live) {")
+    for dl in deltas:
+        lines.append(f"                const float {xv[dl]} = XLD(p + o{xv[dl]}, tau, {-flt.a - dl});")
     if not flt.stages:
-        lines.append("                score = XS(e);")
+        lines.append(f"                score = {xv[flt.d]};")
     else:
         L1 = flt.stages[0]
         for o in ls[0]:
             v = names[(0, o)]
-            lines.append(f"                {v} = __fsub_rn(__fadd_rn({v}, XS(e - {o})), XS(e - {o + L1}));")
+            lines.append(f"                {v} = __fsub_rn(__fadd_rn({v}, {xv[flt.d - o]}), "
+                         f"{xv[flt.d - o - L1]});")
         for jj in range(1, flt.order):
             Lj = flt.stages[jj]
             for o in ls[jj]:
@@ -681,9 +718,15 @@ def _filter_code(k: int, flt) -> str:
     return "\n".join(lines)
 
 
+def _nwarp(ann: AnnulusInputs) -> int:
+    return max(4 * _SUB, -(-2 * ann.NB // 32))
+
+
 def annulus_cuda_source(bank, ann: AnnulusInputs, chunk: int = _CHUNK) -> str:
+    lo, _hi = _row_span(bank, chunk)
     defs = (f"#define NB {ann.NB}\n#define H {ann.H}\n#define JP0 {ann.jp0}\n#define JN0 {ann.jn0}\n"
-            f"#define SUB {_SUB}\n#define CHUNK {int(chunk)}\n#define KF {len(bank)}\n")
+            f"#define SUB {_SUB}\n#define CHUNK {int(chunk)}\n#define KF {len(bank)}\n"
+            f"#define LO_OFF ({lo})\n#define NWARP {_nwarp(ann)}\n")
     filt = "\n".join(_filter_code(k, f) for k, f in enumerate(bank.filters))
     return defs + _CUDA_HEAD + _CUDA_PAIR + _CUDA_KERNEL.replace("FILTERS", filt)
 
@@ -692,12 +735,13 @@ _MODS: dict = {}
 
 
 def _get_kernel(bank, ann: AnnulusInputs, chunk: int = _CHUNK):
+    """``(ann_norm, ann_detect)`` compiled for this bank / geometry (NVRTC, cached)."""
     key = (tuple((f.name, f.stages) for f in bank.filters), ann.NB, ann.H, ann.jp0, ann.jn0, int(chunk))
     if key not in _MODS:
         import cupy as cp
         mod = cp.RawModule(code=annulus_cuda_source(bank, ann, chunk), backend="nvrtc",
                            options=("--std=c++14",))
-        _MODS[key] = mod.get_function("ann_detect")
+        _MODS[key] = (mod.get_function("ann_norm"), mod.get_function("ann_detect"))
     return _MODS[key]
 
 
@@ -705,9 +749,10 @@ def annulus_detect_cuda(ring, *, ring_row0: int, c_first: int, n_c: int, sigma_i
                         bank, ann: AnnulusInputs, dev_tabs: dict, clip: float = 250.0,
                         chunk: int = _CHUNK, stream=None, out: Optional[dict] = None) -> tuple:
     """CUDA launch of the annulus detector on ``ring [R, F, 2, NB]`` float16 (device):
-    ``sigma_inv [F, 2]`` / ``s_inv [2, K]`` float32 device tensors; ``dev_tabs`` from
-    :meth:`AnnulusEngine._dev_tabs` (``r_tab``, ``var_tab``, ``tap_slot``, ``n_tap``).
-    Returns ``(best, pk, beste, taps)`` device tensors (shapes as the twin)."""
+    ``sigma_inv [F, 2]`` / ``s_inv [2, K]`` float32 device tensors; ``dev_tabs``:
+    ``r_tab``, ``var_tab``, ``tap_slot`` (int32 device) and ``n_tap``. ``out`` caches the
+    output / scratch tensors across calls. Returns ``(best, pk, beste, taps)`` device
+    tensors (shapes as the twin)."""
     import cupy as cp
     import torch
 
@@ -720,22 +765,29 @@ def annulus_detect_cuda(ring, *, ring_row0: int, c_first: int, n_c: int, sigma_i
     K = len(bank)
     NT = int(dev_tabs["n_tap"])
     dev = ring.device
+    lo, hi = _row_span(bank, chunk)
+    n_rows = n_c + hi - lo
+    if n_rows * F * 2 * NB >= 2 ** 31:
+        raise ValueError(f"normalised buffer {n_rows}x{F}x{2 * NB} too large for 32-bit indexing")
     o = out if out is not None else {}
     if o.get("best") is None or tuple(o["best"].shape) != (n_ch, F, NB):
         o["best"] = torch.empty((n_ch, F, NB), dtype=torch.float32, device=dev)
         o["pk"] = torch.empty((n_ch, F, NB), dtype=torch.int32, device=dev)
         o["beste"] = torch.empty((n_ch, F, NB), dtype=torch.float32, device=dev)
         o["taps"] = torch.empty((2, K, F, max(NT, 1), n_c), dtype=torch.float32, device=dev)
-    kern = _get_kernel(bank, ann, chunk)
-    threads = max(32 * 4 * _SUB, -(-2 * NB // 32) * 32)
+        o["xn"] = torch.empty((n_rows, F, 2 * NB), dtype=torch.float32, device=dev)
+    knorm, kdet = _get_kernel(bank, ann, chunk)
     st = cp.cuda.ExternalStream((stream or torch.cuda.current_stream()).cuda_stream)
     with st:
-        kern((n_ch, F), (threads,),
-             (_ptr(ring), _ptr(sigma_inv), _ptr(s_inv), _ptr(dev_tabs["r_tab"]),
-              _ptr(dev_tabs["var_tab"]), _ptr(dev_tabs["tap_slot"]), _ptr(o["best"]),
-              _ptr(o["pk"]), _ptr(o["beste"]), _ptr(o["taps"]), np.int32(F), np.int32(R),
-              np.int64(c_first), np.int32(n_c), np.int32(ring_row0), np.float32(clip),
-              np.float32(ann.aw), np.float32(ann.bw), np.int32(NT)))
+        tot = n_rows * F * 2 * NB
+        knorm((min(-(-tot // 256), 65535),), (256,),
+              (_ptr(ring), _ptr(sigma_inv), _ptr(o["xn"]), np.int32(F), np.int32(R),
+               np.int64(c_first + lo - ring_row0), np.int32(n_rows), np.float32(clip)))
+        kdet((n_ch, F), (32 * _nwarp(ann),),
+             (_ptr(o["xn"]), _ptr(s_inv), _ptr(dev_tabs["r_tab"]), _ptr(dev_tabs["var_tab"]),
+              _ptr(dev_tabs["tap_slot"]), _ptr(o["best"]), _ptr(o["pk"]), _ptr(o["beste"]),
+              _ptr(o["taps"]), np.int32(F), np.int32(n_c), np.float32(ann.aw),
+              np.float32(ann.bw), np.int32(NT)))
     return o["best"], o["pk"], o["beste"], o["taps"]
 
 
