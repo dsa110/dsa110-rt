@@ -89,21 +89,22 @@ def k1_fast(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr, shifts: n
     win_i = np.lib.stride_tricks.sliding_window_view(xi.reshape(S * V, n_u), n_t, axis=1)
     tabs = _k1_tables(csr, V)
     cvf, wflat = cv.reshape(-1), wv.reshape(-1)
+    Ks = None if ew is None else [((cvf[col] * wflat[col]) * ew[e])[:, None]     # K_e
+                                  for _c, col, _s, _cj, e in tabs]
     k = (np.float32(0.5) * csr.sign)[None, None, :]
     out = np.empty((F, n_t, n_act), np.complex64)
     for f in range(F):
         o = smax - sh[f]                                             # [S] window start
         acc_re = np.zeros((n_act, n_t), np.float32)
         acc_im = np.zeros((n_act, n_t), np.float32)
-        for cells, col, s, cj, e in tabs:
+        for j, (cells, col, s, cj, _e) in enumerate(tabs):
             oe = o[s]
             if ew is None:
                 acc_re[cells] += win_r[col, oe]
                 vim = win_i[col, oe]
             else:
-                K = ((cvf[col] * wflat[col]) * ew[e])[:, None]       # K_e
-                acc_re[cells] += win_r[col, oe] * K
-                vim = win_i[col, oe] * K
+                acc_re[cells] += win_r[col, oe] * Ks[j]
+                vim = win_i[col, oe] * Ks[j]
             vim[cj] = -vim[cj]
             acc_im[cells] += vim
         re = acc_re.T[None] * k

@@ -401,26 +401,33 @@ def kb_meta(csr_t: dict, c_v, w_v, stream=None):
     """The packed per-entry records ``int32 [n_ent, 4]`` (``int4 (s * V + v,
     s, K_e, +-K_e)``) of an owner-kernel CSR, built on the device by
     ``k1_kb_meta`` (no host sync) and cached in ``csr_t`` per ``(c_v, w_v)``
-    storage. The integration may call it once at DM build time."""
+    storage. The integration may call it once at DM build time (before
+    copying ``csr_t`` per K1 pass, so the passes share one table). A caller
+    on another stream than the build's waits on the build's event."""
     import torch
 
+    ts = stream or torch.cuda.current_stream()
     key = (int(c_v.data_ptr()), int(w_v.data_ptr()), int(c_v.shape[1]))
     hit = csr_t.get("_kb_meta")
     if hit is not None and hit[0] == key:
+        if hit[2] is not None and hit[3] != ts.cuda_stream:
+            ts.wait_event(hit[2])
         return hit[1]
     import cupy as cp
     from dsart.image.tiled_combine_cuda import _ptr
     n_ent = int(csr_t["ent_stream"].numel())
     meta = torch.empty((max(n_ent, 1), 4), dtype=torch.int32, device=c_v.device)
-    st = cp.cuda.ExternalStream((stream or torch.cuda.current_stream()).cuda_stream)
+    ev = None
     if n_ent:
-        with st:
+        with cp.cuda.ExternalStream(ts.cuda_stream):
             get_module(8).get_function("k1_kb_meta")(
                 (-(-n_ent // 256),), (256,),
                 (_ptr(csr_t["ent_stream"]), _ptr(csr_t["ent_value"]), _ptr(csr_t["ent_conj"]),
                  _ptr(csr_t["ent_weight"]), _ptr(c_v), _ptr(w_v), _ptr(meta), np.int32(n_ent),
                  np.int32(c_v.shape[1])))
-    csr_t["_kb_meta"] = (key, meta)
+        ev = torch.cuda.Event()
+        ev.record(ts)
+    csr_t["_kb_meta"] = (key, meta, ev, ts.cuda_stream)
     return meta
 
 

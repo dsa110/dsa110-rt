@@ -18,8 +18,9 @@ entries add ``+0.0``; decode is ``((float(code) + off) * c_v) * w_v``
 plan gridkern K3) the decode is ``(float(code) + off) * K_e`` with the
 per-entry constant ``K_e = fl32(fl32(c_v * w_v) * ent_weight[e])`` (one
 multiply per component: the K3b per-entry cost; the GPU kernels form
-``K_e`` once per entry); ``ent_weight=None`` is today's decode exactly. The Triton kernel performs the same operations
-in the same order, so twin and kernel agree bit for bit. At 1x (``c_v = w_v = 1``,
+``K_e`` once per entry); ``ent_weight=None`` is today's decode exactly.
+The Triton kernel performs the same operations in the same order, so twin
+and kernel agree bit for bit. At 1x (``c_v = w_v = 1``,
 ``off = 0``, int8 codes) every partial sum is an integer below 2^24, so
 the result equals ``combine_sparse_v4`` (int32 accumulate, ``0.5f *``,
 sign, round to half) after the final fp16 rounding.
