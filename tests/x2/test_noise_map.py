@@ -27,7 +27,7 @@ from .owner_kernel_util import (image_numpy, k1_matrices, prod_inputs, value_sig
 
 KB15 = parse_owner_kernel("kb", "1.5,1.5")
 KB175 = parse_owner_kernel("kb", "1.75,1.75")
-KB175P = parse_owner_kernel("kb", "1.75,1.75", norm="peak")
+KB175S = parse_owner_kernel("kb", "1.75,1.75", norm="sum")
 
 
 def _mask():
@@ -57,7 +57,7 @@ def test_nearest_is_flat_and_scalar():
     assert isinstance(s0, float) and s0 == 1.0 / sig       # today's expression exactly
 
 
-@pytest.mark.parametrize("kernel", [KB15, KB175, KB175P])
+@pytest.mark.parametrize("kernel", [KB15, KB175, KB175S])
 @pytest.mark.parametrize("fold", ["col", "row"])
 def test_noise_map_equals_exact_linear_variance(kernel, fold):
     vm, inp = prod_inputs(kernel, fold=fold)
@@ -109,7 +109,7 @@ def _blocks(a, lo=4, hi=252, nb=8):
     return np.array([[a[e[i]:e[i + 1], e[j]:e[j + 1]].mean() for j in range(nb)] for i in range(nb)])
 
 
-@pytest.mark.parametrize("kernel", [NEAREST, KB15, KB175, KB175P])
+@pytest.mark.parametrize("kernel", [NEAREST, KB15, KB175, KB175S])
 def test_noise_map_vs_monte_carlo(kernel):
     vm, inp = prod_inputs(kernel)
     M = 2000

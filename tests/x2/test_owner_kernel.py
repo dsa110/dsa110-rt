@@ -1,7 +1,8 @@
 """Owner-side KB kernel: footprints, the KB owner CSR, owner id (gridkern/PLAN.md K1-MAP).
 
-* per-axis KB footprints: support |c - x| < W/2, sum w = 1 ("sum") or w / I0(beta)
-  ("peak"), 1-2 cells per axis for W <= 2;
+* per-axis KB footprints: support |c - x| < W/2, fixed shape KB / K_int ("int", the
+  default: sum_t w = 1 on average over x, K_int = W sinh(beta) / beta) or sum w = 1
+  per value ("sum"), 1-2 cells per axis for W <= 2;
 * NEAREST returns today's CSR (same arrays, same pattern_id, ent_weight None);
 * the KB CSR (col and row fold) images EXACTLY like full-plane KB gridding
   ``fftshift(Re(ifft2(G_full)))`` -- incl. footprints straddling the fold line and
@@ -34,6 +35,8 @@ KB175 = parse_owner_kernel("kb", "1.75,1.75")
 def test_kb_axis_support_and_normalisation(W, beta):
     rng = np.random.default_rng(1)
     x = np.concatenate([rng.uniform(-80, 80, 4000), [0.0, 0.5, -0.5, 3.25, -3.25, 1e-12, 0.75, 0.875]])
+    from dsart.x2.search.owner_kernel import kb_integral
+
     cells, w = kb_axis(x, W, beta, "sum")
     d = cells - x[:, None]
     used = w > 0
@@ -45,24 +48,35 @@ def test_kb_axis_support_and_normalisation(W, beta):
         assert n.max() <= 2
     # the weight is the KB shape of the offset
     want = np.i0(beta * np.sqrt(np.clip(1 - (2 * d / W) ** 2, 0, None)))
-    wp = kb_axis(x, W, beta, "peak")[1]
-    assert np.allclose(wp[used], want[used] / np.i0(beta), rtol=1e-14)
     assert np.allclose(w[used], (want * used / (want * used).sum(1, keepdims=True))[used], rtol=1e-14)
-    # exactly on a cell: one cell for W < 2, weight 1 (sum)
+    # default "int": ONE constant per axis, K_int = int KB = W sinh(beta)/beta
+    dd = np.linspace(-W / 2, W / 2, 200001)
+    kint = np.trapezoid(np.i0(beta * np.sqrt(np.clip(1 - (2 * dd / W) ** 2, 0, None))), dd)
+    assert kb_integral(W, beta) == pytest.approx(kint, rel=1e-8)
+    ci, wi = kb_axis(x, W, beta)
+    assert np.array_equal(ci, cells)
+    assert np.allclose(wi[used], want[used] / kb_integral(W, beta), rtol=1e-14)
+    tot = wi.sum(axis=1)
+    assert abs(tot[:4000].mean() - 1.0) < 0.01                  # mean over f
+    assert 0.7 < tot.min() and tot.max() < 1.3                    # per value within +-30 %
+    # exactly on a cell: one cell for W < 2 (weight 1 for "sum", I0(beta)/K_int for "int")
     c0, w0 = kb_axis(np.array([7.0]), W, beta, "sum")
     if W < 2:
         assert (w0 > 0).sum() == 1 and c0[0][w0[0] > 0][0] == 7 and w0.max() == 1.0
+        assert kb_axis(np.array([7.0]), W, beta)[1].max() == pytest.approx(
+            np.i0(beta) / kb_integral(W, beta), rel=1e-14)
 
 
 def test_owner_kernel_spec_and_parse():
     assert parse_owner_kernel() is NEAREST and NEAREST.is_nearest and NEAREST.label() == "nearest"
     k = parse_owner_kernel("kb", "1.75,1.75", "auto")
-    assert k.betas() == (2.69, 3.06) and k.norm == "sum" and k.label() == "kb1.75x1.75b2.69,3.06"
+    assert k.betas() == (2.69, 3.06) and k.norm == "int" and k.label() == "kb1.75x1.75b2.69,3.06"
     assert parse_owner_kernel("kb", "1.5").betas() == (2.35, 2.35)
     assert parse_owner_kernel("kb", "1.5", "2.0,2.5").betas() == (2.0, 2.5)
-    assert parse_owner_kernel("kb", "1.5", norm="peak").label().endswith("npeak")
-    with pytest.raises(ValueError):
-        parse_owner_kernel("kb", "1.5", norm="max")
+    assert parse_owner_kernel("kb", "1.5", norm="sum").label().endswith("nsum")
+    for bad in ("max", "peak"):
+        with pytest.raises(ValueError):
+            parse_owner_kernel("kb", "1.5", norm=bad)
     with pytest.raises(ValueError):
         parse_owner_kernel("gauss")
     assert OwnerKernel("kb", 1.5, 1.5, None, None) == KB15         # positional (stub) form
@@ -99,7 +113,7 @@ def test_nearest_is_todays_csr(fold):
 # ---------------------------------------------------------------------------------------
 # the KB CSR images exactly like full-plane KB gridding
 # ---------------------------------------------------------------------------------------
-@pytest.mark.parametrize("kernel", [KB15, KB175, parse_owner_kernel("kb", "1.75,1.5", norm="peak")])
+@pytest.mark.parametrize("kernel", [KB15, KB175, parse_owner_kernel("kb", "1.75,1.5", norm="sum")])
 @pytest.mark.parametrize("fold", ["col", "row"])
 def test_kb_csr_equals_full_plane_gridding_production(kernel, fold):
     from dsart.x2.search.owner_kernel import kb_footprints
@@ -150,7 +164,7 @@ class _FakeMap:
 
 
 @pytest.mark.parametrize("fold", ["col", "row"])
-@pytest.mark.parametrize("kernel", [KB15, KB175, parse_owner_kernel("kb", "2.5,3", norm="peak")])
+@pytest.mark.parametrize("kernel", [KB15, KB175, parse_owner_kernel("kb", "2.5,3", norm="sum")])
 def test_kb_csr_fold_straddles_synthetic(monkeypatch, fold, kernel):
     """Values ON and NEXT TO both fold lines (u = 0 / v = 0, the self-mirror lines) and
     next to the DC cell: the folded CSR images exactly like the full plane."""
@@ -225,7 +239,7 @@ def test_owner_id_and_dm_inputs():
     assert oid == owner_id(pid, KB175) and len(oid) == 16
     assert owner_id(pid, NEAREST) is None
     ids = {owner_id(pid, k) for k in (KB15, KB175, parse_owner_kernel("kb", "1.75,1.75", "2.69,3.0"),
-                                      parse_owner_kernel("kb", "1.75,1.75", norm="peak"),
+                                      parse_owner_kernel("kb", "1.75,1.75", norm="sum"),
                                       parse_owner_kernel("kb", "1.75,1.5"))}
     assert len(ids) == 5 and oid in ids
     assert owner_id(pid ^ 1, KB175) != oid
@@ -236,7 +250,7 @@ def test_owner_id_and_dm_inputs():
         assert np.array_equal(inp.w_v[s, :sv.n_values],
                               np.sqrt(sv.n_contrib.astype(np.float64)).astype(np.float32))
     ew = inp.csr.ent_weight
-    assert ew.shape == (inp.csr.n_entries,) and np.all(ew > 0) and np.all(ew <= 1.0)
+    assert ew.shape == (inp.csr.n_entries,) and np.all(ew > 0) and np.all(ew < 1.0)
     from dsart.x2.search.owner_kernel import effective_owner_id
     assert effective_owner_id(inp.csr, pid) == oid
     _vm, inp0 = prod_inputs(NEAREST)

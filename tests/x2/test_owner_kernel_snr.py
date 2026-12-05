@@ -8,8 +8,9 @@ pixel is then its S/N (noise is unit at every pixel, test_noise_map.py), and
 ``rho = S/N / sqrt(sum n)`` is the fraction of a perfect (direct-DFT) image.
 
 Compared at centre / half-way / edge / corner with ``docs/x2/gridkern/study3.rho_sb``
-(per-baseline histogram model, design positions; the "peak" normalisation is the
-study's kernel) and with the same model for the per-value "sum" normalisation. Both
+(per-baseline histogram model, design positions; the default fixed-shape "int"
+normalisation is the study's kernel up to a constant) and with the same model for the
+per-value "sum" normalisation. Both
 within 1 %; the exact per-value model (this map's own uv) within 1e-6.
 """
 from __future__ import annotations
@@ -69,7 +70,7 @@ def _study_rho(S, B, kernel):
         return B.rho_sb(1, 1, None, None)
     bu, bv = kernel.betas()
     ku, kv = (bu, kernel.wu), (bv, kernel.wv)
-    return B.rho_sb(1, 1, ku, kv) if kernel.norm == "peak" else _rho_norm(S, B, ku, kv)
+    return B.rho_sb(1, 1, ku, kv) if kernel.norm == "int" else _rho_norm(S, B, ku, kv)
 
 
 def _chain_rho(vm, inp, positions):
@@ -123,8 +124,8 @@ def _exact_rho(vm, kernel, yo, xo):
 
 
 KERNELS = [NEAREST, parse_owner_kernel("kb", "1.5,1.5"), parse_owner_kernel("kb", "1.75,1.75"),
-           parse_owner_kernel("kb", "1.5,1.5", norm="peak"),
-           parse_owner_kernel("kb", "1.75,1.75", norm="peak")]
+           parse_owner_kernel("kb", "1.5,1.5", norm="sum"),
+           parse_owner_kernel("kb", "1.75,1.75", norm="sum")]
 
 
 @pytest.mark.parametrize("kernel", KERNELS, ids=lambda k: k.label())
@@ -149,7 +150,7 @@ def test_kb_gain_over_nearest_at_edges(study):
     """README: KB 1.5 (study kernel) edges x1.08-1.10, corners x1.2, centre -1.8 %."""
     vm0, inp0 = prod_inputs(NEAREST)
     base = _chain_rho(vm0, inp0, POSITIONS)
-    vm, inp = prod_inputs(parse_owner_kernel("kb", "1.5,1.5", norm="peak"))
+    vm, inp = prod_inputs(parse_owner_kernel("kb", "1.5,1.5"))
     kb = _chain_rho(vm, inp, POSITIONS)
     g = {k: kb[k] / base[k] for k in base}
     assert g["centre"] == pytest.approx(0.982, abs=0.006)

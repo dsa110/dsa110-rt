@@ -27,16 +27,21 @@ Shared contract (x2/kbring): :class:`OwnerKernel`, :data:`NEAREST`,
   (``Delta = c_e - c_e'`` between two footprint cells of one value) and the
   noise-flattening multiply that puts every pixel in sigma units.
 
-Normalisation (``OwnerKernel.norm``): ``"sum"`` (default, PLAN K1: sum w = 1 per axis
-per value, so the image centre keeps natural weighting exactly) or ``"peak"``
-(``w / I0(beta)``: one kernel shape for every value, the study's model --
-``docs/x2/gridkern/study3.rho_sb``). They are NOT equivalent: the per-value sum
-normalisation reweights values by their fractional cell offset. Box rate (study model,
-which this chain reproduces to 1e-4 at centre/half/edge/corner --
-``tests/x2/test_owner_kernel_snr.py``): nearest 0.806; "peak" 0.922 (1.5) / 0.943
-(1.75) -- the study's numbers; "sum" 0.907 / 0.926 (best beta for "sum" at 1.5, 2.75,
-only reaches 0.908). "peak" costs 1.8 % / 1.4 % S/N at the box centre and gains at the
-edges and corners.
+Normalisation (``OwnerKernel.norm``; integrator decision 2026-12-05, overriding the
+PLAN K1 "sum w = 1" wording):
+
+* ``"int"`` (default) -- FIXED SHAPE: per axis ``w(t) = KB(t - x) / K_int`` with ONE
+  constant ``K_int = int_{-W/2}^{W/2} KB(d) dd = W sinh(beta) / beta`` (the mean over the
+  fractional offset of ``sum_t KB``), so ``sum_t w`` is 1 on average over values and the
+  mean image scale matches nearest. This is the study's kernel
+  (``docs/x2/gridkern/study3.rho_sb`` / ``study9.py``).
+* ``"sum"`` -- each value's per-axis weights divided by their own sum (sum w = 1 per
+  value): reweights values by their fractional cell offset and loses rate.
+
+Box rate (study model, which this chain reproduces to 1e-4 at centre/half/edge/corner --
+``tests/x2/test_owner_kernel_snr.py``): nearest 0.806; "int" 0.922 (1.5) / 0.943 (1.75);
+"sum" 0.907 / 0.926. "int" has centre S/N 0.982 (1.5) / 0.986 (1.75) of ideal (unequal
+visibility weights -- expected) and gains at the edges and corners.
 """
 from __future__ import annotations
 
@@ -47,13 +52,13 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 __all__ = ["OwnerKernel", "NEAREST", "DEFAULT_BETA", "NORMS", "parse_owner_kernel",
-           "kb_axis", "kb_footprints", "build_kb_csr", "owner_csr", "owner_id",
+           "kb_integral", "kb_axis", "kb_footprints", "build_kb_csr", "owner_csr", "owner_id",
            "effective_owner_id", "csr_value_footprints", "noise_table", "noise_variance_map", "noise_flat_map"]
 
 #: Study defaults (README / study.py): beta per axis for the two supports measured.
 DEFAULT_BETA = {1.5: (2.35, 2.35), 1.75: (2.69, 3.06)}
 #: per-axis weight normalisations (see module doc)
-NORMS = ("sum", "peak")
+NORMS = ("int", "sum")
 _PERSON = b"dsart-x2-owner"         # blake2b personalisation (<= 16 bytes)
 
 
@@ -69,7 +74,7 @@ class OwnerKernel:
     wv: float = 1.0
     beta_u: Optional[float] = None
     beta_v: Optional[float] = None
-    norm: str = "sum"
+    norm: str = "int"
 
     def __post_init__(self) -> None:
         if self.name not in ("nearest", "kb"):
@@ -97,7 +102,7 @@ class OwnerKernel:
             return "nearest"
         bu, bv = self.betas()
         s = f"kb{self.wu:g}x{self.wv:g}b{bu:g},{bv:g}"
-        return s if self.norm == "sum" else f"{s}n{self.norm}"
+        return s if self.norm == "int" else f"{s}n{self.norm}"
 
 
 NEAREST = OwnerKernel()
@@ -106,7 +111,7 @@ NEAREST = OwnerKernel()
 def parse_owner_kernel(name: str = "nearest", support: Optional[str] = None,
                        beta: Optional[str] = None, norm: Optional[str] = None) -> OwnerKernel:
     """CLI form: ``--owner-kernel kb --owner-kernel-support 1.75,1.75
-    --owner-kernel-beta auto|BU,BV`` (+ optional ``norm`` sum | peak)."""
+    --owner-kernel-beta auto|BU,BV`` (+ optional ``norm`` int (default) | sum)."""
     name = (name or "nearest").strip().lower()
     if name == "nearest":
         return NEAREST
@@ -124,19 +129,27 @@ def parse_owner_kernel(name: str = "nearest", support: Optional[str] = None,
         if len(b) == 1:
             b = b * 2
         bu, bv = float(b[0]), float(b[1])
-    return OwnerKernel("kb", wu, wv, bu, bv, (norm or "sum").strip().lower())
+    return OwnerKernel("kb", wu, wv, bu, bv, (norm or "int").strip().lower())
 
 
 # ---------------------------------------------------------------------------------------
 # K1-MAP: footprints and the KB owner CSR
 # ---------------------------------------------------------------------------------------
-def kb_axis(x: np.ndarray, W: float, beta: float, norm: str = "sum") -> Tuple[np.ndarray, np.ndarray]:
+def kb_integral(W: float, beta: float) -> float:
+    """``K_int = int_{-W/2}^{W/2} I0(beta sqrt(1 - (2 d / W)^2)) dd = W sinh(beta) / beta``
+    (``W`` at ``beta = 0``): the mean over the fractional offset of ``sum_t KB(t - x)``."""
+    b = float(beta)
+    return float(W) * (np.sinh(b) / b if b != 0.0 else 1.0)
+
+
+def kb_axis(x: np.ndarray, W: float, beta: float, norm: str = "int") -> Tuple[np.ndarray, np.ndarray]:
     """Per-axis KB footprint of exact positions ``x`` (cells, any origin).
 
     Returns ``(cells int64 [n, K], w float64 [n, K])``: the candidate cells
     ``floor(x) + (-R .. R)`` and their weights ``I0(beta sqrt(1 - (2 d / W)^2))``,
     ``d = cell - x``, for ``|d| < W/2`` (strict, as the study) and 0 elsewhere;
-    ``norm="sum"``: each row sums to 1; ``"peak"``: divided by ``I0(beta)``."""
+    ``norm="int"``: divided by the constant :func:`kb_integral` (fixed shape, rows sum
+    to 1 on average over x); ``"sum"``: each row divided by its own sum."""
     x = np.asarray(x, dtype=np.float64)
     if not W >= 1.0:
         raise ValueError(f"support {W} < 1")
@@ -146,10 +159,10 @@ def kb_axis(x: np.ndarray, W: float, beta: float, norm: str = "sum") -> Tuple[np
     ok = np.abs(d) < (W / 2.0)
     arg = np.clip(1.0 - (2.0 * d / W) ** 2, 0.0, None)
     w = np.where(ok, np.i0(beta * np.sqrt(arg)), 0.0)
-    if norm == "sum":
+    if norm == "int":
+        w = w / kb_integral(W, beta)
+    elif norm == "sum":
         w = w / w.sum(axis=1, keepdims=True)
-    elif norm == "peak":
-        w = w / float(np.i0(beta))
     else:
         raise ValueError(f"norm={norm!r}")
     return t.astype(np.int64), w
