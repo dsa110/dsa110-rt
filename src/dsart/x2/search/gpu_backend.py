@@ -525,11 +525,50 @@ class GpuBackend:
                lc.numpy() if lc is not None else np.zeros((0, F), dtype=np.float32))
         return host.numpy().reshape(n, F, N, N), red
 
+    def _recentred_dev(self, st, x, priv, codes, centre_pix, value_uv) -> None:
+        """Point ``priv`` (a private copy of the DM's device state) at the doubled
+        K1 problem of :mod:`.recentre` (codes + swapped codes, ``c_v * Re/Im P``,
+        the duplicated CSR, doubled shifts / staged geometry) and the DC-restored
+        pixel table. Same kernels; the live state is untouched."""
+        from .k1_staged import staged_geometry
+        from .kernels_triton import csr_tensors
+        from .recentre import dc_restored, recentred_inputs, swap_codes
+
+        cfg = self.eng.cfg
+        N = cfg.n_grid
+        rc = recentred_inputs(st.inp.c_v, st.inp.weights(), st.inp.csr, st.spec.shifts,
+                              value_uv, centre_pix, N)
+        with _OnStream(self.low):
+            priv.codes = swap_codes(codes)
+            priv.c_v = torch.as_tensor(rc["c_v"], device=self.dev)
+            priv.w_v = torch.as_tensor(rc["w_v"], device=self.dev)
+            priv.csr = csr_tensors(rc["csr"], self.dev)
+            sh2 = rc["shifts"]
+            priv.shifts = torch.as_tensor(sh2, dtype=torch.int32, device=self.dev)
+            priv.k1geom = staged_geometry(sh2, n_t=cfg.rows_per_batch)
+            priv.csr["smax"] = torch.as_tensor(priv.k1geom.smax, dtype=torch.int32,
+                                               device=self.dev)
+            priv.k1passes = []
+            for f0, f1, _sh, _g, _c in x.k1passes:
+                sh = np.ascontiguousarray(sh2[f0:f1])
+                g = staged_geometry(sh, n_t=cfg.rows_per_batch)
+                c = dict(priv.csr)
+                c["smax"] = torch.as_tensor(g.smax, dtype=torch.int32, device=self.dev)
+                priv.k1passes.append((f0, f1, torch.as_tensor(sh, dtype=torch.int32,
+                                                              device=self.dev), g, c))
+            ms = dc_restored(st.mask_scaled)
+            priv.mask_scaled = torch.as_tensor(ms, device=self.dev)
+            priv.pix = torch.as_tensor((ms.astype(np.float64) / (N * N)).astype(np.float32),
+                                       device=self.dev)
+            priv.k23 = None                       # fused K2/K3a tables carry the pixel table
+
     def reimage_iter(self, st, t_lo, t_hi, raw, valid, s_lo, batch_rows, normalise,
-                     reduce_pix=None):
+                     reduce_pix=None, centre_pix=None, value_uv=None):
         """Re-imaging on the LOW-priority stream into private buffers. With
         ``reduce_pix`` the normalisation and the ``reduce_images`` reductions
-        run on the GPU and only float16 images cross to the host."""
+        run on the GPU and only float16 images cross to the host. With
+        ``centre_pix`` / ``value_uv`` the values are re-centred on that pixel
+        (annulus cutouts, :mod:`.recentre`)."""
         from .kernels_cuda import get_module
 
         spec = st.spec
@@ -561,6 +600,8 @@ class GpuBackend:
                         (self._ptr(draw), self._ptr(dval), self._ptr(codes), self._ptr(vld),
                          np.int32(S), np.int32(n_rows), np.int32(rb), np.int32(codes.shape[1]),
                          np.int32(R), np.int64(s_lo)))
+        if centre_pix is not None:
+            self._recentred_dev(st, x, priv, codes, centre_pix, value_uv)
         for r0 in range(t_lo, t_hi, batch_rows):
             n = min(batch_rows, t_hi - r0)
             ring = torch.zeros((n, spec.n_fdm, N * N), dtype=torch.float16, device=self.dev)

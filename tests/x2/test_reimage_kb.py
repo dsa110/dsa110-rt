@@ -348,6 +348,134 @@ def test_reimage_kb_default_scale_is_the_noise_map():
 
 
 # ---------------------------------------------------------------------------
+# engine re-centring (annulus cutouts, recentre.py) -- CPU twins
+# ---------------------------------------------------------------------------
+
+
+def test_doubled_csr_and_swap_codes():
+    from dsart.x2.search.recentre import doubled_csr, swap_codes
+    from dsart.x2.search.synth import random_value_cells
+
+    cells = random_value_cells(3, 10, N, radius=5, seed=2, n_unused=1)
+    csr = R.ref_owner_csr(cells, n_grid=N)
+    d = doubled_csr(csr)
+    assert d.n_stream == 6 and d.n_entries == 2 * csr.n_entries
+    assert np.array_equal(d.cell_u, csr.cell_u) and np.array_equal(d.cell_ptr, 2 * csr.cell_ptr)
+    for a in range(csr.n_active):
+        e0 = slice(csr.cell_ptr[a], csr.cell_ptr[a + 1])
+        e1 = slice(d.cell_ptr[a], d.cell_ptr[a + 1])
+        st = np.concatenate([csr.ent_stream[e0], csr.ent_stream[e0] + 3])
+        assert np.array_equal(d.ent_stream[e1], st)
+        assert np.array_equal(d.ent_value[e1], np.tile(csr.ent_value[e0], 2))
+    c = np.array([[[[3, -5], [-128, 7]]]], np.int8)
+    sw = swap_codes(c)
+    assert sw.shape == (2, 1, 2, 2) and sw[1, 0, 0].tolist() == [5, 3]
+    assert sw[1, 0, 1].tolist() == [-7, -127]
+
+
+def _recentre_engine(backend="cpu", l0=-40, m0=300, kern=NEAREST, fft_mode="fused"):
+    """A 256^2 engine whose sky has a burst at an ANNULUS pixel; the value
+    positions are the integer cells (exact for this synthetic sky)."""
+    from dsart.x2.search.codec import RowFormat
+    from dsart.x2.search.engine import EngineConfig, OwnerEngine
+    from dsart.x2.search.geometry import owner_plan_from_tiers
+    from dsart.x2.search.ring import MemoryRing
+    from dsart.x2.search.synth import Burst, SyntheticSky, make_dm_inputs, random_value_cells
+
+    NG, V, S = 256, 60, 16
+    fa = np.array([50.0, 53.0, 56.0])
+    plan = owner_plan_from_tiers([dict(name="A", t_native=16, coarse=np.array([53.0]), fine=fa,
+                                       f2c=np.zeros(3, int))], half=0, n_sub=1, csf=2,
+                                 n_halves=1)
+    spec = plan.dms[0]
+    fmt = RowFormat("frame2", n_values=V, n_heavy=2, bits=4)
+    cells = random_value_cells(S, V, NG, radius=40, seed=7, n_unused=2)
+    uv = [(np.where(c >= 0, c // NG, np.nan).astype(float),
+           np.where(c >= 0, c % NG, np.nan).astype(float)) for c in cells]
+    ring = MemoryRing({0: fmt}, 16, t_buf=4096)
+    sky = SyntheticSky(plan=plan, cells={0: cells}, formats={0: fmt}, n_grid=NG,
+                       bursts=[Burst(d=0, f=1, t=384 + 100, l=l0, m=m0, amp=1.2)])
+    sky.fill(ring, spec, 0, 3 * 384)
+    inp = make_dm_inputs(cells, n_grid=NG, fmt=fmt, step_main=0.3534, step_heavy=0.1)
+    if not kern.is_nearest:
+        inp = replace(inp, csr=R.ref_owner_csr(R.kb_entries_from_uv(uv, kern, n_grid=NG),
+                                               n_grid=NG, fold="row"))
+    eng = OwnerEngine(plan, {0: inp}, ring, EngineConfig(
+        n_grid=NG, backend=backend, fft_mode=fft_mode if backend == "gpu" else "pruned",
+        layer2_n_burnin=0, k1_impl="staged", k3b_impl="reg"))
+    return eng, sky, uv, cells
+
+
+def _recentre_ref(eng, sky, uv, cells, rows, l0, m0):
+    """float64: decoded values x P, nearest cells, image x the DC-restored multiply."""
+    from dsart.x2.search.recentre import dc_restored, phasors
+
+    st = eng.states[0]
+    spec = st.spec
+    s_lo = int(rows[0] - spec.shifts.max())
+    V = int(st.inp.c_v.shape[1])
+    vals = sky.decoded_block(0, s_lo, int(rows[-1] - spec.shifts.min()) + 1 - s_lo,
+                             spec.n_stream, V)
+    P = phasors(uv, (l0, m0), 256, V)
+    vals = [v * P[s][None, :] for s, v in enumerate(vals)]
+    G = R.ref_grid_dedispersed(vals, cells, spec.shifts, row0=s_lo, out_rows=rows, n_grid=256)
+    ref = R.ref_image(G, np.ones((256, 256)), 1.0) * dc_restored(st.mask_scaled)
+    return np.moveaxis(ref, 0, 1)
+
+
+def test_engine_recentred_reimage_cpu_puts_the_annulus_burst_at_the_centre():
+    l0, m0 = -40, 300
+    eng, sky, uv, cells = _recentre_engine("cpu", l0, m0)
+    eng.process_cycle(1)
+    rows = np.arange(484 - 8, 484 + 8)
+    out = list(eng.reimage_iter(0, int(rows[0]), int(rows[-1]) + 1, batch_rows=16,
+                                normalise=False, centre_pix=(l0, m0), value_uv=uv))
+    img = out[0][1]                                                   # [T, F, N, N]
+    ref = _recentre_ref(eng, sky, uv, cells, rows, l0, m0)
+    assert np.max(np.abs(img - ref)) < 2e-3 * np.abs(ref).max()
+    t = 8                                                             # row 484, fine 1
+    assert np.unravel_index(np.argmax(img[t, 1]), (256, 256)) == (128, 128)
+    plain = next(eng.reimage_iter(0, int(rows[0]), int(rows[-1]) + 1, batch_rows=16,
+                                  normalise=False))[1]
+    # integer cells alias the outside source into the box at (l0, m0) mod N, with the
+    # same peak: the re-centring moved it to the centre without loss
+    al = (l0 % 256, m0 % 256)
+    assert np.isclose(img[t, 1, 128, 128], plain[t, 1][al], rtol=0.02)
+
+
+def test_producer_recentres_an_annulus_request(tmp_path):
+    from dsart.x2.search.cutout_service import CutoutProducer, CutoutRequest
+
+    l0, m0 = -40, 300
+    eng, sky, uv, cells = _recentre_engine("cpu", l0, m0)
+    eng.process_cycle(1)
+    eng.process_cycle(2)
+    geom = dict(n_grid=256, cell_l_rad=2e-4, cell_m_rad=2e-4, l0_rad=0.0, m0_rad=0.0)
+    p = CutoutProducer(eng, search_node_id=0, gpu_half=0, out_root=tmp_path, geometry=geom,
+                       value_uv=uv)
+    req = CutoutRequest(flags=1, event_name="261205ann", request_id=1, trigger_class_id=0,
+                        t_peak_ext=484, t0_ext=452, n_t=64, raw_pre_ext=0, raw_post_ext=0,
+                        width_ext=1, stamp_half_px=3, dm_peak_pc_cc=53.0, snr_peak=20.0,
+                        l_rad=0.0, m_rad=0.0, fine_global_peak=1, coarse_global_peak=0,
+                        l_pix=l0, m_pix=m0, n_stamp_t=8, stamp_dm_halfwidth_pc_cc=10.0,
+                        mjd_peak=0.0, plan_id=0, deadline_s=1)
+    assert p.centre_of(req) == (l0, m0)
+    arrays, status = p.build_arrays(req)
+    import json
+    meta = json.loads(str(arrays["status_json"]))
+    assert meta["centre_pix"] == [l0, m0] and meta["owner_kernel"] == "nearest"
+    assert int(arrays["l_pix_req"]) == 128 and int(arrays["m_pix_req"]) == 128
+    assert np.isclose(float(arrays["l0_rad"]), 2e-4 * (m0 - 128))
+    assert np.isclose(float(arrays["m0_rad"]), 2e-4 * (l0 - 128))
+    lc = arrays["pix_lc"][:, 1]
+    assert lc.shape == (64,) and int(np.argmax(lc)) == 484 - 452
+    assert arrays["stamp"].shape[2:] == (7, 7)
+    # a box request is untouched (no re-centring, today's pixel)
+    box = replace(req, l_pix=100, m_pix=150)
+    assert p.centre_of(box) is None and p.reimage_meta(box)["centre_pix"] is None
+
+
+# ---------------------------------------------------------------------------
 # GPU (x2_gpu, n07): the cutout re-imaging == the live image ring == float64
 # ---------------------------------------------------------------------------
 
@@ -453,3 +581,33 @@ def test_gpu_reimage_handles_an_annulus_request_pixel():
     a = next(eng.reimage_iter(0, lo, lo + 32, batch_rows=32, reduce_pix=(-40, 300)))
     b = next(eng.reimage_iter(0, lo, lo + 32, batch_rows=32, reduce_pix=(-1, -1)))
     assert a[3][2].shape == (0, st.spec.n_fdm) and np.array_equal(a[1], b[1])
+
+
+@_gpu
+@pytest.mark.parametrize("kern", [NEAREST, OwnerKernel("kb", 1.75, 1.75)])
+def test_gpu_recentred_reimage_matches_reference_and_the_live_box(kern):
+    """GPU re-centring (doubled staged K1 + fused FFT, low stream): the burst
+    at an annulus pixel lands on the centre; nearest equals the float64
+    reference; the live image ring is untouched by the request."""
+    l0, m0 = -40, 300
+    eng, sky, uv, cells = _recentre_engine("gpu", l0, m0, kern=kern)
+    eng.process_cycle(1)
+    st = eng.states[0]
+    x = eng._gpu.dm[0]
+    before = x.image.clone()
+    rows = np.arange(484 - 16, 484 + 16)
+    out = list(eng.reimage_iter(0, int(rows[0]), int(rows[-1]) + 1, batch_rows=32,
+                                normalise=False, centre_pix=(l0, m0), value_uv=uv))
+    torch.cuda.synchronize()
+    assert torch.equal(before, x.image)
+    img = out[0][1]
+    assert np.unravel_index(np.argmax(img[16, 1]), (256, 256)) == (128, 128)
+    if kern.is_nearest:
+        ref = _recentre_ref(eng, sky, uv, cells, rows, l0, m0)
+        assert np.max(np.abs(img - ref)) < 2e-3 * np.abs(ref).max()
+    # reduce_pix at the centre (the producer's form) == the images there
+    r = next(eng.reimage_iter(0, int(rows[0]), int(rows[-1]) + 1, batch_rows=32,
+                              normalise=False, centre_pix=(l0, m0), value_uv=uv,
+                              reduce_pix=(128, 128)))
+    assert np.array_equal(r[3][2], r[1][:, :, 128, 128].astype(np.float32))
+    assert np.allclose(r[1].astype(np.float32), img, rtol=0, atol=0)

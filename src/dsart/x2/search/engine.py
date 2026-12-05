@@ -686,7 +686,8 @@ class OwnerEngine:
     def reimage_iter(self, d: int, t_lo: int, t_hi: int, *, raw: Optional[np.ndarray] = None,
                      valid: Optional[np.ndarray] = None, raw_row0: Optional[int] = None,
                      batch_rows: int = 32, normalise: bool = True,
-                     reduce_pix: Optional[tuple] = None):
+                     reduce_pix: Optional[tuple] = None, centre_pix: Optional[tuple] = None,
+                     value_uv: Optional[list] = None):
         """Re-image tier rows ``[t_lo, t_hi)`` of DM ``d`` for every fine DM,
         from a raw snapshot (``raw [S, n, row_bytes]`` covering stream rows
         ``[t_lo - max_pos, t_hi + max_neg)``) or the ring, into a private
@@ -700,8 +701,17 @@ class OwnerEngine:
         ``cutout.schema.reduce_images`` of exactly those float16 values
         (``peak [n, F]``, ``pix [n, F]``, ``lc [n | 0, F]``), computed on the GPU
         by the GPU backend (G2 2026-11-09: the host-side reductions and float32
-        copies made cutouts arrive after C2's 120 s wait)."""
+        copies made cutouts arrive after C2's 120 s wait).
+
+        ``centre_pix=(l_pix, m_pix)`` with ``value_uv`` (per stream the exact
+        value positions, ``search2x_ref.value_uv_cells``): annulus re-centring
+        (gridkern R6, :mod:`.recentre`) -- every value phase-rotated so a source
+        at that pixel (possibly outside the image) lands on the centre pixel,
+        which is kept. The owner kernel (``ent_weight``) and the per-pixel
+        scale are the live DM's (gridkern K6): same kernels, same tables."""
         st = self.states[d]
+        if centre_pix is not None and value_uv is None:
+            raise ValueError("centre_pix needs value_uv (exact value positions)")
         spec = st.spec
         s_lo, s_hi = t_lo - spec.max_pos, t_hi + spec.max_neg
         if raw is None:
@@ -724,23 +734,33 @@ class OwnerEngine:
             valid = np.ones(raw.shape[:2], dtype=bool)
         if self._gpu is not None and hasattr(self._gpu, "reimage_iter"):
             yield from self._gpu.reimage_iter(st, t_lo, t_hi, raw, valid, s_lo, batch_rows,
-                                              normalise, reduce_pix=reduce_pix)
+                                              normalise, reduce_pix=reduce_pix,
+                                              centre_pix=centre_pix, value_uv=value_uv)
             return
         scratch = StreamRing(spec.n_stream, int(st.inp.c_v.shape[1]), s_hi - s_lo + 1)
         k0_rows_to_ring(scratch, raw, valid, row0=int(s_lo), fmt=st.inp.fmt)
         N = self.cfg.n_grid
         k1 = self._cpu_kernels()[0]
+        codes, c_v, w_v, csr, shifts = (scratch.codes, st.inp.c_v, st.inp.w_v, st.inp.csr,
+                                        spec.shifts)
+        mask_scaled = st.mask_scaled
+        if centre_pix is not None:
+            from .recentre import dc_restored, recentred_inputs, swap_codes
+            rc = recentred_inputs(c_v, w_v, csr, shifts, value_uv, centre_pix, N)
+            codes, c_v, w_v, csr, shifts = (swap_codes(codes), rc["c_v"], rc["w_v"], rc["csr"],
+                                            rc["shifts"])
+            mask_scaled = dc_restored(st.mask_scaled)
         for r0 in range(t_lo, t_hi, batch_rows):
             n = min(batch_rows, t_hi - r0)
-            uv = k1(scratch.codes, c_v=st.inp.c_v, offset=st.inp.offset, csr=st.inp.csr,
-                    shifts=spec.shifts, t_lo=r0, n_t=n, w_v=st.inp.w_v)
+            uv = k1(codes, c_v=c_v, offset=st.inp.offset, csr=csr, shifts=shifts, t_lo=r0,
+                    n_t=n, w_v=w_v)
             uvb = np.ascontiguousarray(np.swapaxes(uv, 0, 1)).reshape(n * spec.n_fdm, -1)
             if self.cfg.fft_mode == "twin":
-                img = image_from_uv_twin(uvb, st.fft, st.mask_scaled, out_dtype=np.float16)
+                img = image_from_uv_twin(uvb, st.fft, mask_scaled, out_dtype=np.float16)
             else:
                 import torch
                 img = image_from_uv_torch(torch.from_numpy(uvb), st.fft,
-                                          torch.from_numpy(st.mask_scaled),
+                                          torch.from_numpy(mask_scaled),
                                           mode=self.cfg.fft_mode).numpy().astype(np.float16)
             img = img.astype(np.float32).reshape(n, spec.n_fdm, N, N)
             rows = np.arange(r0, r0 + n)
