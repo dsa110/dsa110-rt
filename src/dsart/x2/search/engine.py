@@ -178,7 +178,7 @@ class DmState:
     """Everything one owned DM carries across cycles."""
 
     def __init__(self, spec: DmSpec, inputs: DmInputs, cfg: EngineConfig, bank: FilterBank,
-                 mask: np.ndarray, image_scale: float) -> None:
+                 mask: np.ndarray, image_scale) -> None:
         from ...noise_norm.layer1 import Layer1State
         from ...noise_norm.layer2 import Layer2State
         import torch
@@ -210,9 +210,25 @@ class DmState:
                       else None)
         self.image_hi: Optional[int] = None          # exclusive absolute row imaged
         self.image_lo: Optional[int] = None
-        self.mask_scaled = (mask * image_scale).astype(np.float32)
+        if np.ndim(image_scale) == 0:
+            # nearest (scalar image scale): today's expression, bit-identical
+            self.mask_scaled = (mask * image_scale).astype(np.float32)
+            self.image_scale = float(image_scale)
+            self.noise_flat: Optional[np.ndarray] = None
+        else:
+            # owner kernel with a per-pixel noise-flattening map (gridkern K4):
+            # image_scale [N, N] = 1 / sqrt(V(x)) puts every pixel in sigma
+            # units. The scalar part is 1 / sqrt(<V>) = 1 / sqrt(mean(scale^-2))
+            # (the mean of V over the N x N image is its C_0 term), and
+            # noise_flat = sqrt(<V> / V(x)) the relative map (tap, cutouts).
+            pix = np.asarray(image_scale, dtype=np.float64)
+            if pix.shape != (N, N) or not np.all(np.isfinite(pix)) or np.any(pix <= 0):
+                raise ValueError(f"DM {spec.d}: per-pixel image scale must be finite, > 0, "
+                                 f"[{N}, {N}]")
+            self.image_scale = float(1.0 / np.sqrt(np.mean(pix ** -2.0)))
+            self.noise_flat = pix / self.image_scale
+            self.mask_scaled = (mask * pix).astype(np.float32)
         self.active = (mask != 0).reshape(-1)
-        self.image_scale = float(image_scale)
         act_idx = np.nonzero(self.active)[0]
         # Layer-1: fixed per-fine-DM subsample of (t_rel, pixel) over the hop
         M = int(min(cfg.layer1_max_samples, spec.hop * act_idx.size))
@@ -292,14 +308,25 @@ class OwnerEngine:
         # raises into the cycle
         self.psr_tap = None
 
-    def _image_scale(self, inp: DmInputs) -> float:
-        if self.cfg.image_scale is not None:
+    def _image_scale(self, inp: DmInputs):
+        """Scalar image scale (nearest CSR: ``1 / expected_image_sigma``, today) or,
+        for an owner-kernel CSR (``csr.ent_weight`` set, gridkern K4), the per-pixel
+        ``[N, N]`` float64 ``image_scale * sqrt(<V> / V(x))`` that flattens the
+        image noise to 1 at every pixel (``owner_kernel.noise_flat_map``)."""
+        kb = getattr(inp.csr, "ent_weight", None) is not None
+        if self.cfg.image_scale is not None and not kb:
             return float(self.cfg.image_scale)
         vs = inp.value_sigma
         if vs is None:
             w = inp.weights()
             vs = [np.asarray(inp.c_v[s], dtype=np.float64) * w[s]
                   for s in range(inp.csr.n_stream)]
+        if kb:
+            from .owner_kernel import noise_flat_map
+            scale, flat = noise_flat_map(inp.csr, vs)
+            if self.cfg.image_scale is not None:
+                scale = float(self.cfg.image_scale)
+            return scale * flat
         sig = expected_image_sigma(inp.csr, vs)
         if not sig > 0:
             raise ValueError("expected image sigma is zero (empty CSR?)")
