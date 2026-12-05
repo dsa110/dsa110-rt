@@ -66,7 +66,7 @@ def _parse_variant(tok: str) -> tuple:
     return name, kw
 
 
-def _pread_ring(base_cls, plan, formats, t_buf: int, tag: str):
+def _pread_ring(base_cls, plan, formats, t_buf: int, tag: str, dead: int = 0):
     """``base_cls`` (b8.ClockedRing) whose copies are per-stream preads from /dev/shm."""
     import numpy as np
 
@@ -117,8 +117,17 @@ def _pread_ring(base_cls, plan, formats, t_buf: int, tag: str):
                     while got < len(mv):
                         got += os.preadv(fd, [mv[got:]], off + got)
 
+        def complete_through(self, d):
+            """Per stream: final through the release edge, ``dead`` streams (the last
+            ones, a corr node out) never (the release edge stands in for the ring's
+            grace rule)."""
+            ct = np.full(self.pool[d].shape[0], self.write_pos(d), np.int64)
+            if dead:
+                ct[-dead:] = 0
+            return ct
+
         def wait_window_into(self, d, t_first, n_rows, *, out=None, timeout_s=None,
-                             streams=None):
+                             streams=None, streams_final=False):
             while self.write_pos(d) < t_first + n_rows:
                 self.n_wait += 1
                 time.sleep(0.0005)
@@ -161,7 +170,7 @@ def run_half(a, half: int, vname: str, kw: dict, seconds: float) -> dict:
     fmts = {s.d: inp.fmt for s in oplan.dms}
     cls = b8.ClockedRing
     if a.input == "pread":
-        cls = _pread_ring(b8.ClockedRing, oplan, fmts, a.t_buf, f"h{half}")
+        cls = _pread_ring(b8.ClockedRing, oplan, fmts, a.t_buf, f"h{half}", dead=a.dead)
     cfg = EngineConfig(backend="gpu", fft_mode="fused", families=("b3x",), n_grid=256,
                        wait_timeout_s=5.0, k1_impl="staged", k3b_impl="reg", **kw)
     prime = prime_engine(oplan, inputs, cfg, cycles=2)
@@ -234,6 +243,9 @@ def main(argv=None) -> int:
     p.add_argument("--input", default="pread", choices=("pread", "memcpy"))
     p.add_argument("--t-buf", dest="t_buf", type=int, default=4096)
     p.add_argument("--loss", type=float, default=0.0)
+    p.add_argument("--dead", type=int, default=0,
+                   help="pread input: the last N streams never complete (per-stream "
+                        "complete_through; a corr node out)")
     p.add_argument("--backlog", action="store_true",
                    help="capacity mode: the ring is 1000 cycles ahead (the engine is always "
                         "behind: every cycle's rows are released, no seeks)")
@@ -260,6 +272,7 @@ def main(argv=None) -> int:
             cmd = [sys.executable, __file__, "--child", f"{h}|{vname}|{json.dumps(kw)}",
                    "--opoint", a.opoint, "--plan", a.plan, "--seconds", str(a.seconds),
                    "--input", a.input, "--t-buf", str(a.t_buf), "--loss", str(a.loss),
+                   "--dead", str(a.dead),
                    "--out", str(out)] + (["--backlog"] if a.backlog else [])
             procs.append((h, subprocess.Popen(cmd, env=env)))
         for h, pr in procs:
