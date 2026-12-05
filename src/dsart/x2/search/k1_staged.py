@@ -3,7 +3,10 @@
 Same contract and the same fp32 operation sequence as ``combine.k1_twin`` /
 ``kernels_triton.k1_combine`` (bit for bit): per (fine DM ``f``, output row
 ``t``, active cell), entries in CSR order ``(stream, conj, value)``, each
-decoded ``((code + off) * c_v) * w_v`` (SPEC §4.5, two roundings), negated
+decoded ``((code + off) * c_v) * W_e`` (SPEC §4.5, two roundings; ``W_e =
+w_v`` for a nearest CSR, ``fl32(w_v * ent_weight[e])`` for an owner-kernel
+CSR -- formed once per entry in the metadata phase, so the per-output cost
+is unchanged), negated
 imaginary part for a mirror entry, summed into one fp32 accumulator per
 component starting at +0.0, then ``x 0.5 (-1)^(u+w)``.
 
@@ -46,7 +49,7 @@ template <bool HAS_OFF>
 __device__ __forceinline__ void k1w_body(
     const short* __restrict__ codes, const float* __restrict__ c_v, const float* __restrict__ w_v,
     const int* __restrict__ cell_ptr, const int* __restrict__ ent_s, const int* __restrict__ ent_v,
-    const int* __restrict__ ent_c, const float* __restrict__ half_sign,
+    const int* __restrict__ ent_c, const float* __restrict__ ent_w, const float* __restrict__ half_sign,
     const int* __restrict__ shifts, const int* __restrict__ smax, float2* __restrict__ out,
     int n_act, int F, int S, int V, int R, int n_t, long long t_lo, float off, int cpb)
 {
@@ -77,6 +80,7 @@ __device__ __forceinline__ void k1w_body(
             mcj = __ldg(ent_c + ent);
             mcv = __ldg(c_v + (long long)s * V + v);
             mwv = __ldg(w_v + (long long)s * V + v);
+            if (ent_w != nullptr) mwv = __fmul_rn(mwv, __ldg(ent_w + ent));   /* W_e */
             long long r0 = (t_lo + (long long)t0 - (long long)__ldg(smax + s)) % R;
             mb = (int)(r0 < 0 ? r0 + R : r0);
             msrc = ((long long)s * V + v) * R;
@@ -128,17 +132,18 @@ __device__ __forceinline__ void k1w_body(
 extern "C" __global__ void k1_staged(
     const short* __restrict__ codes, const float* __restrict__ c_v, const float* __restrict__ w_v,
     const int* __restrict__ cell_ptr, const int* __restrict__ ent_s, const int* __restrict__ ent_v,
-    const int* __restrict__ ent_c, const float* __restrict__ half_sign,
+    const int* __restrict__ ent_c, const float* __restrict__ ent_w, const float* __restrict__ half_sign,
     const int* __restrict__ shifts, const int* __restrict__ smax, float2* __restrict__ out,
     int n_act, int F, int S, int V, int R, int n_t, long long t_lo, float off, int cpb)
 {
-    /* off == +0.0 (mid-tread): code + 0.0 is the code itself, exactly */
+    /* off == +0.0 (mid-tread): code + 0.0 is the code itself, exactly.
+       ent_w == nullptr: nearest CSR (W_e = w_v, today's decode) */
     if (off != 0.0f)
-        k1w_body<true>(codes, c_v, w_v, cell_ptr, ent_s, ent_v, ent_c, half_sign, shifts, smax,
-                       out, n_act, F, S, V, R, n_t, t_lo, off, cpb);
+        k1w_body<true>(codes, c_v, w_v, cell_ptr, ent_s, ent_v, ent_c, ent_w, half_sign, shifts,
+                       smax, out, n_act, F, S, V, R, n_t, t_lo, off, cpb);
     else
-        k1w_body<false>(codes, c_v, w_v, cell_ptr, ent_s, ent_v, ent_c, half_sign, shifts, smax,
-                        out, n_act, F, S, V, R, n_t, t_lo, off, cpb);
+        k1w_body<false>(codes, c_v, w_v, cell_ptr, ent_s, ent_v, ent_c, ent_w, half_sign, shifts,
+                        smax, out, n_act, F, S, V, R, n_t, t_lo, off, cpb);
 }
 """
 
@@ -215,6 +220,7 @@ def k1_staged_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr, sh
     ev = csr.ent_value.astype(np.int64)
     ecj = csr.ent_conj.astype(bool)
     hs = (np.float32(0.5) * csr.sign).astype(np.float32)
+    ew = None if csr.ent_weight is None else np.asarray(csr.ent_weight, dtype=np.float32)
     n_act = csr.n_active
     o_re = np.zeros((F, n_t, n_act), np.float32)
     o_im = np.zeros((F, n_t, n_act), np.float32)
@@ -245,6 +251,8 @@ def k1_staged_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr, sh
                         cim = win[e, j, 1].astype(np.float32)
                         c_ = cv[s, ev[ent]]
                         w_ = wv[s, ev[ent]]
+                        if ew is not None:
+                            w_ = w_ * ew[ent]                                       # W_e
                         vre = ((cre + off) * c_) * w_
                         vim = ((cim + off) * c_) * w_
                         if ecj[ent]:
@@ -282,10 +290,12 @@ def k1_staged(codes, c_v, csr_t: dict, shifts, *, t_lo: int, n_t: int, offset: f
     from ...image.tiled_combine_cuda import _ptr
     k = get_module(-(-F // 8) * 8).get_function("k1_staged")
     st = cp.cuda.ExternalStream((stream or torch.cuda.current_stream()).cuda_stream)
+    ew = csr_t.get("ent_weight")
     with st:
         k(geom.grid(n_act, n_t), (geom.threads,),
           (_ptr(codes), _ptr(c_v), _ptr(w_v), _ptr(csr_t["cell_ptr"]), _ptr(csr_t["ent_stream"]),
-           _ptr(csr_t["ent_value"]), _ptr(csr_t["ent_conj"]), _ptr(csr_t["half_sign"]),
+           _ptr(csr_t["ent_value"]), _ptr(csr_t["ent_conj"]),
+           np.uint64(0) if ew is None else _ptr(ew), _ptr(csr_t["half_sign"]),
            _ptr(shifts), _ptr(smax), _ptr(out), np.int32(n_act), np.int32(F), np.int32(S),
            np.int32(V), np.int32(R), np.int32(n_t), np.int64(t_lo), np.float32(offset),
            np.int32(geom.cpb)), shared_mem=4 * ((F * S + 1) & ~1) + 8 * 32 * geom.cpb)

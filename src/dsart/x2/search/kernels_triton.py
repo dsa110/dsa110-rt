@@ -8,9 +8,13 @@ following add by a ``tl.where`` select (masking / clipping), which LLVM does
 not contract through.
 
 K1 (``k1_combine``): one program per (cell block, row block, fine DM);
-dynamic loop over the cell's entries (no 64-entry cap -- a 2x half-cell
-can carry more), decode ``((code + off) * c_v) * w_v`` from the time-minor code
-ring, conjugate, accumulate, x ``0.5 (-1)^(u+w)``.
+loop over the cell's entries up to the CSR's ``max_entries`` (no fixed cap
+-- a 2x half-cell can carry more than 64, a KB 1.75 one ~160), decode
+``((code + off) * c_v) * W_e`` from the time-minor code ring, conjugate,
+accumulate, x ``0.5 (-1)^(u+w)``. ``W_e = w_v`` (nearest: today's decode)
+or ``fl32(w_v * ent_weight[e])`` with an owner-kernel CSR (plan gridkern
+K3: the entry weight folds into the second decode multiply, so the decode
+still has exactly two roundings and costs nothing extra per output).
 
 K3b (``k3b_detect``): one launch per filter (bank order), one program per
 (pixel block, fine DM), a sequential loop over centres keeping the
@@ -36,13 +40,14 @@ import torch
 import triton
 import triton.language as tl
 
-__all__ = ["k1_combine", "k3b_detect"]
+__all__ = ["k1_combine", "k3b_detect", "csr_tensors"]
 
 
 @triton.jit
-def _k1_kernel(codes_ptr, cv_ptr, wv_ptr, ptr_ptr, es_ptr, ev_ptr, ec_ptr, hs_ptr, sh_ptr, out_ptr,
-               n_act, n_t, t_lo, R, V, S, off,
-               MAX_NE: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_T: tl.constexpr):
+def _k1_kernel(codes_ptr, cv_ptr, wv_ptr, ptr_ptr, es_ptr, ev_ptr, ec_ptr, ew_ptr, hs_ptr, sh_ptr,
+               out_ptr, n_act, n_t, t_lo, R, V, S, off,
+               MAX_NE: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_T: tl.constexpr,
+               HAS_EW: tl.constexpr):
     pid_c = tl.program_id(0)
     pid_t = tl.program_id(1)
     f = tl.program_id(2)
@@ -63,6 +68,8 @@ def _k1_kernel(codes_ptr, cv_ptr, wv_ptr, ptr_ptr, es_ptr, ev_ptr, ec_ptr, hs_pt
         cj = tl.load(ec_ptr + e, mask=has, other=0)
         c = tl.load(cv_ptr + s * V + v, mask=has, other=0.0)
         wv = tl.load(wv_ptr + s * V + v, mask=has, other=0.0)
+        if HAS_EW:
+            wv = wv * tl.load(ew_ptr + e, mask=has, other=0.0)     # W_e = fl32(w_v * w_e)
         sh = tl.load(sh_ptr + f * S + s, mask=has, other=0)
         row = (t_lo + tt)[:, None] - sh[None, :]
         slot = ((row % R) + R) % R
@@ -93,7 +100,8 @@ def k1_combine(codes: torch.Tensor, c_v: torch.Tensor, csr_t: dict, shifts: torc
 
     ``codes`` int8 ``[S, V, R, 2]`` contiguous; ``c_v`` float32 ``[S, V]``
     steps, ``w_v`` float32 ``[S, V]`` natural weights (None = 1);
-    ``csr_t`` = :func:`csr_tensors`; ``shifts`` int32 ``[F, S]``.
+    ``csr_t`` = :func:`csr_tensors` (its ``ent_weight``, if any, is the
+    per-entry owner-kernel weight); ``shifts`` int32 ``[F, S]``.
     """
     if w_v is None:
         w_v = torch.ones_like(c_v)
@@ -103,22 +111,33 @@ def k1_combine(codes: torch.Tensor, c_v: torch.Tensor, csr_t: dict, shifts: torc
     if out is None:
         out = torch.empty((F, n_t, n_act, 2), dtype=torch.float32, device=codes.device)
     grid = (triton.cdiv(n_act, block_c), triton.cdiv(n_t, block_t), F)
+    ew = csr_t.get("ent_weight")
     _k1_kernel[grid](codes, c_v, w_v, csr_t["cell_ptr"], csr_t["ent_stream"], csr_t["ent_value"],
-                     csr_t["ent_conj"], csr_t["half_sign"], shifts, out,
+                     csr_t["ent_conj"], csr_t["ent_conj"] if ew is None else ew,
+                     csr_t["half_sign"], shifts, out,
                      n_act, int(n_t), int(t_lo), int(R), int(V), int(S), float(offset),
-                     MAX_NE=int(csr_t["max_ne"]), BLOCK_C=block_c, BLOCK_T=block_t)
+                     MAX_NE=int(csr_t["max_ne"]), BLOCK_C=block_c, BLOCK_T=block_t,
+                     HAS_EW=ew is not None)
     return out
 
 
 def csr_tensors(csr, device) -> dict:
-    """Device copies of an :class:`~dsart.x2.search.csr.OwnerCsr`."""
+    """Device copies of an :class:`~dsart.x2.search.csr.OwnerCsr`.
+
+    ``ent_weight`` is the per-entry owner-kernel weight (float32 ``[n_ent]``)
+    or None (nearest: every K1 variant then runs today's decode, bit for
+    bit). ``half_sign`` is the per-cell output factor ``0.5 (-1)^(u+w)``
+    (a CSR whose cells are not uv cells -- the annulus's 1-D cells -- sets
+    ``cell_u = cell_w = 0`` for a uniform 0.5)."""
     def t(a, dt):
         return torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)
+    ew = getattr(csr, "ent_weight", None)
     return dict(
         n_act=csr.n_active, max_ne=csr.max_entries,
         cell_ptr=t(csr.cell_ptr, torch.int32), ent_stream=t(csr.ent_stream, torch.int32),
         ent_value=t(csr.ent_value, torch.int32), ent_conj=t(csr.ent_conj, torch.int32),
         half_sign=t(np.float32(0.5) * csr.sign, torch.float32),
+        ent_weight=None if ew is None else t(ew, torch.float32),
     )
 
 

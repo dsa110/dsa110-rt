@@ -9,7 +9,9 @@ offline replays and CPU end-to-end runs (promoted from I1's ``i1_util``):
 
 * :func:`k1_fast` -- BIT-EXACT with ``k1_twin``: every stream's rows are
   decoded once with the twin's fp32 operations ``((code + off) * c_v) *
-  w_v``; per fine DM each CSR entry's shifted window is a contiguous slice
+  w_v`` (with an owner-kernel CSR, ``csr.ent_weight``: ``(code + off) *
+  c_v`` once, then ``x W_e`` per entry, ``W_e = fl32(w_v * w_e)`` -- the
+  twin's two roundings); per fine DM each CSR entry's shifted window is a contiguous slice
   (a sliding-window view, gathered by (entry, offset)); the accumulation
   runs over entry position ``j`` in CSR order exactly as the twin (cells
   without a ``j``-th entry are skipped: the twin adds ``+0.0`` to an
@@ -35,8 +37,9 @@ _K1_TABLES: dict = {}
 
 
 def _k1_tables(csr, V: int) -> list:
-    """Per entry position ``j``: ``(cells, col, s, conj)`` of the cells
-    that have a ``j``-th entry (CSR order), ``col = s * V + v``."""
+    """Per entry position ``j``: ``(cells, col, s, conj, e)`` of the cells
+    that have a ``j``-th entry (CSR order), ``col = s * V + v``, ``e`` the
+    entry indices."""
     key = (id(csr), int(V))
     hit = _K1_TABLES.get(key)
     if hit is not None and hit[0] is csr:
@@ -49,7 +52,7 @@ def _k1_tables(csr, V: int) -> list:
         e = ptr[cells] + j
         s = np.asarray(csr.ent_stream, np.int64)[e]
         v = np.asarray(csr.ent_value, np.int64)[e]
-        out.append((cells, s * int(V) + v, s, np.asarray(csr.ent_conj)[e].astype(bool)))
+        out.append((cells, s * int(V) + v, s, np.asarray(csr.ent_conj)[e].astype(bool), e))
     _K1_TABLES[key] = (csr, out)
     return out
 
@@ -65,30 +68,42 @@ def k1_fast(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr, shifts: n
     cv = np.asarray(c_v, dtype=np.float32)
     wv = np.ones_like(cv) if w_v is None else np.asarray(w_v, dtype=np.float32)
     off = np.float32(offset)
+    ew = None if csr.ent_weight is None else np.asarray(csr.ent_weight, dtype=np.float32)
     sh = np.asarray(shifts, np.int64)
     smax = sh.max(axis=0)
     n_u = n_t + int((smax - sh.min(axis=0)).max(initial=0))
     # decoded window per stream: absolute row t_lo - smax[s] + u, u < n_u
+    # (owner-kernel CSR: the first rounding only; x W_e per entry below)
     xr = np.empty((S, V, n_u), np.float32)
     xi = np.empty((S, V, n_u), np.float32)
     for s in range(S):
         slots = np.mod(int(t_lo) - int(smax[s]) + np.arange(n_u), R)
         c = codes[s][:, slots]                                       # [V, n_u, 2]
-        xr[s] = ((c[..., 0].astype(np.float32) + off) * cv[s][:, None]) * wv[s][:, None]
-        xi[s] = ((c[..., 1].astype(np.float32) + off) * cv[s][:, None]) * wv[s][:, None]
+        if ew is None:
+            xr[s] = ((c[..., 0].astype(np.float32) + off) * cv[s][:, None]) * wv[s][:, None]
+            xi[s] = ((c[..., 1].astype(np.float32) + off) * cv[s][:, None]) * wv[s][:, None]
+        else:
+            xr[s] = (c[..., 0].astype(np.float32) + off) * cv[s][:, None]
+            xi[s] = (c[..., 1].astype(np.float32) + off) * cv[s][:, None]
     win_r = np.lib.stride_tricks.sliding_window_view(xr.reshape(S * V, n_u), n_t, axis=1)
     win_i = np.lib.stride_tricks.sliding_window_view(xi.reshape(S * V, n_u), n_t, axis=1)
     tabs = _k1_tables(csr, V)
+    wflat = wv.reshape(-1)
     k = (np.float32(0.5) * csr.sign)[None, None, :]
     out = np.empty((F, n_t, n_act), np.complex64)
     for f in range(F):
         o = smax - sh[f]                                             # [S] window start
         acc_re = np.zeros((n_act, n_t), np.float32)
         acc_im = np.zeros((n_act, n_t), np.float32)
-        for cells, col, s, cj in tabs:
+        for cells, col, s, cj, e in tabs:
             oe = o[s]
-            acc_re[cells] += win_r[col, oe]
-            vim = win_i[col, oe]
+            if ew is None:
+                acc_re[cells] += win_r[col, oe]
+                vim = win_i[col, oe]
+            else:
+                W = (wflat[col] * ew[e])[:, None]                    # W_e = fl32(w_v * w_e)
+                acc_re[cells] += win_r[col, oe] * W
+                vim = win_i[col, oe] * W
             vim[cj] = -vim[cj]
             acc_im[cells] += vim
         re = acc_re.T[None] * k

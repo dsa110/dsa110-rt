@@ -14,7 +14,10 @@ folded (x 0.5) and checkerboarded (x (-1)^(u+w)). The accumulation is
 fp32, one accumulator per component, entries in CSR order; masked
 entries add ``+0.0``; decode is ``((float(code) + off) * c_v) * w_v``
 (exact add, two roundings: SPEC §4.5 ``quant.decode`` then
-``quant.natural_weight``). The Triton kernel performs the same operations
+``quant.natural_weight``). With an owner-kernel CSR (``csr.ent_weight``,
+plan gridkern K3) the second multiply uses the per-entry weight
+``W_e = fl32(w_v * ent_weight[e])`` instead of ``w_v`` (still two
+roundings per decode; ``ent_weight=None`` is today's decode exactly). The Triton kernel performs the same operations
 in the same order, so twin and kernel agree bit for bit. At 1x (``c_v = w_v = 1``,
 ``off = 0``, int8 codes) every partial sum is an integer below 2^24, so
 the result equals ``combine_sparse_v4`` (int32 accumulate, ``0.5f *``,
@@ -102,7 +105,8 @@ def k1_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr: OwnerCsr,
 
     ``codes`` is the stream ring ``int8 [S, V, R, 2]`` (row ``r`` in slot
     ``r % R``); ``c_v [S, V]`` float32 decode steps, ``w_v [S, V]`` float32
-    natural weights (None = 1).
+    natural weights (None = 1); ``csr.ent_weight`` (None = 1) the per-entry
+    owner-kernel weight, folded as ``W_e = fl32(w_v * ent_weight)``.
     """
     S, V, R, _ = codes.shape
     F = shifts.shape[0]
@@ -115,6 +119,7 @@ def k1_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr: OwnerCsr,
     cv = np.asarray(c_v, dtype=np.float32)
     wv = np.ones_like(cv) if w_v is None else np.asarray(w_v, dtype=np.float32)
     off = np.float32(offset)
+    ew = None if csr.ent_weight is None else np.asarray(csr.ent_weight, dtype=np.float32)
     for j in range(int(ne.max(initial=0))):
         has = ne > j
         e = np.where(has, ptr[:-1] + j, 0)
@@ -123,6 +128,8 @@ def k1_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr: OwnerCsr,
         cj = csr.ent_conj[e].astype(bool)
         c = cv[s, v]
         w = wv[s, v]
+        if ew is not None:
+            w = w * ew[e]                                   # W_e, fp32
         for f in range(F):
             rows = t[:, None] - shifts[f, s][None, :].astype(np.int64)     # [n_t, n_act]
             slot = np.mod(rows, R)
