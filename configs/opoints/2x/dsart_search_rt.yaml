@@ -182,6 +182,18 @@ routines:
   # under /home/ubuntu/data/psrtrack/<job_id>/, status /mon/psrtrack/...;
   # <= 8 jobs per half, the lowest priority dropped when the tap costs > 3 ms
   # per cycle for 3 cycles or the half lags.
+  # gridkern (docs/x2/gridkern/PLAN.md; dsart.x2.search.service.add_kbring_arguments):
+  #   --owner-kernel nearest|kb, --owner-kernel-support WU,WV, --owner-kernel-beta
+  #     auto|BU,BV (K7: KB x^2 owner gridding; baselines op-points only -- a gridded
+  #     op-point, the rollback, runs nearest whatever these say);
+  #   --fetch-threads/--fetch-chunks/--[no-]prefetch-next/--dm-order tier|ready/
+  #     --[no-]layer1-device (Phase O host/GPU overlap; candidates bit-identical);
+  #   --annulus off|shadow|emit, --annulus-dir/-n1/-r-px (Phase R fan-beam annulus;
+  #     baselines only; emit needs the h23 side).
+  # The values below are TODAY's behaviour (nearest, overlap off, annulus off) until
+  # the Phase B benchmark picks the settings. Both halves must carry the same values
+  # (tests/x2/test_g2_wiring.py). These flags need node code from x2/kbring or later
+  # (the 2x parser is strict): update the nodes before a Start with this set.
   - name: search_compute_0
     cmd: python
     # 2026-06-09: stagger the halves' pinned-host-memory start-up (n09/n13
@@ -204,6 +216,18 @@ routines:
       --bank b3x
       --k1 staged
       --k3b reg
+      --owner-kernel nearest
+      --owner-kernel-support 1.5,1.5
+      --owner-kernel-beta auto
+      --fetch-threads 3
+      --fetch-chunks 1
+      --no-prefetch-next
+      --dm-order tier
+      --no-layer1-device
+      --annulus off
+      --annulus-dir /home/ubuntu/data/psrtrack/annulus
+      --annulus-n1 2048
+      --annulus-r-px auto
       --t-int-search-us ${t_ext_us}
       --chan-sum-factor ${chan_sum_factor}
       --mjd-epoch capture
@@ -261,6 +285,18 @@ routines:
       --bank b3x
       --k1 staged
       --k3b reg
+      --owner-kernel nearest
+      --owner-kernel-support 1.5,1.5
+      --owner-kernel-beta auto
+      --fetch-threads 3
+      --fetch-chunks 1
+      --no-prefetch-next
+      --dm-order tier
+      --no-layer1-device
+      --annulus off
+      --annulus-dir /home/ubuntu/data/psrtrack/annulus
+      --annulus-n1 2048
+      --annulus-r-px auto
       --t-int-search-us ${t_ext_us}
       --chan-sum-factor ${chan_sum_factor}
       --mjd-epoch capture

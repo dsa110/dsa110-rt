@@ -27,6 +27,12 @@ search half (node, GPU), as today.
   ``/mon/search_rt/<cn>/compute/<g>``, ``/mon/search_rt/<cn>/dm/<d>``,
   ``/mon/search_rt/<cn>/cutout/<g>`` (published at <= 2 Hz from the host
   thread; GPU duty from the engine's own CUDA-event timing, no extra sync).
+* gridkern/PLAN.md wiring (K7, Phase O, Phase R): :func:`add_kbring_arguments`,
+  :func:`owner_kernel_from_args`, :func:`engine_config_from_args`,
+  :func:`build_dm_inputs`, :func:`build_annulus_inputs` -- the owner kernel
+  (``--owner-kernel nearest|kb``), the host/GPU overlap flags and the fan-beam
+  annulus mode, shared by :func:`main` and the b8 bench. The defaults (nearest,
+  overlap off, annulus off) are today's search, bit for bit.
 """
 from __future__ import annotations
 
@@ -44,7 +50,9 @@ from .geometry import CYCLE_NATIVE, SEARCH_NODES
 
 __all__ = ["CycleScheduler", "NoCycleYet", "OwnerService", "PrimeRing", "prime_engine",
            "mon_payloads", "c1_rows_for_cycle",
-           "c1_geometry", "MjdClock", "MjdEpochError", "c1_batch_header", "make_c1_emit", "main"]
+           "c1_geometry", "MjdClock", "MjdEpochError", "c1_batch_header", "make_c1_emit", "main",
+           "add_kbring_arguments", "owner_kernel_from_args", "engine_config_from_args",
+           "build_dm_inputs", "build_annulus_inputs", "decode_steps"]
 
 _LOG = logging.getLogger("dsart.x2.search.service")
 NATIVE_S = 32.768e-6
@@ -411,6 +419,51 @@ def _ring_fanin(ring, d: int) -> dict:
                 fanin_rows_lapped_total=int(f["rows_lapped"]))
 
 
+def _status_call(eng, name: str) -> dict:
+    """``eng.<name>()`` as a dict ({} when the engine has no such status; ``error`` when it
+    raises): the mon thread never dies on a status call."""
+    fn = getattr(eng, name, None)
+    if not callable(fn):
+        return {}
+    try:
+        st = fn()
+        return dict(st) if isinstance(st, dict) else {"status": st}
+    except Exception as exc:                                 # noqa: BLE001
+        return {"error": f"{name}: {exc!r}"[:300]}
+
+
+def _kbring_mon(svc: OwnerService) -> dict:
+    """gridkern/PLAN.md mon fields of the compute key: ``owner_kernel`` (label),
+    ``owner_id`` (the CSR's owner id; = its pattern id for nearest), ``overlap`` (the
+    Phase O settings + ``eng.overlap_status()``) and ``annulus`` (mode, set-up error,
+    ``eng.annulus_status()``)."""
+    from .owner_kernel import NEAREST
+
+    eng = svc.eng
+    cfg = eng.cfg
+    ok = getattr(svc, "owner_kernel", None) or NEAREST
+    owner_id = ""
+    for st in getattr(eng, "states", {}).values():
+        csr = st.inp.csr
+        owner_id = str(getattr(csr, "owner_id", None) or getattr(csr, "pattern_id", "") or "")
+        break
+    overlap = dict(fetch_threads=int(getattr(cfg, "fetch_threads", 0)),
+                   fetch_chunks=int(getattr(cfg, "fetch_chunks", 1)),
+                   prefetch_next=bool(getattr(cfg, "prefetch_next", False)),
+                   dm_order=str(getattr(cfg, "dm_order", "tier")),
+                   layer1_device=bool(getattr(cfg, "layer1_device", False)))
+    overlap.update(_status_call(eng, "overlap_status"))
+    annulus = dict(mode=str(getattr(cfg, "annulus_mode", "off")))
+    req = getattr(svc, "annulus_requested", None)
+    if req and req != annulus["mode"]:
+        annulus["requested"] = str(req)
+    err = getattr(svc, "annulus_error", "")
+    if err:
+        annulus["error"] = str(err)[:300]
+    annulus.update(_status_call(eng, "annulus_status"))
+    return dict(owner_kernel=ok.label(), owner_id=owner_id, overlap=overlap, annulus=annulus)
+
+
 def mon_payloads(svc: OwnerService, *, opoint: str) -> Dict[str, dict]:
     """``{etcd key: payload}`` for WS-D's D11 keys (``cn`` = search_node_id)."""
     eng, m = svc.eng, svc.mon
@@ -445,6 +498,7 @@ def mon_payloads(svc: OwnerService, *, opoint: str) -> Dict[str, dict]:
             out[f"{base}/compute/{svc.g}"]["psrtrack"] = tap.status()
         except Exception:                                    # noqa: BLE001
             pass
+    out[f"{base}/compute/{svc.g}"].update(_kbring_mon(svc))
     for s in plan.dms:
         st = eng.states[s.d]
         sk = st.layer2._s_k.detach().cpu().numpy()
@@ -506,6 +560,215 @@ def _etcd_put() -> Callable[[str, dict], None]:
             store = DsaStore()
         store.put_dict(key, payload)
     return put
+
+
+# ---------------------------------------------------------------------------
+# gridkern/PLAN.md wiring: owner kernel (K7), host/GPU overlap (Phase O), annulus (Phase R)
+# ---------------------------------------------------------------------------
+
+ANNULUS_MODES = ("off", "shadow", "emit")
+DM_ORDERS = ("tier", "ready")
+DEFAULT_ANNULUS_DIR = "/home/ubuntu/data/psrtrack/annulus"
+
+
+def _positive_int(v: str) -> int:
+    try:
+        x = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{v!r} is not an integer") from None
+    if x < 1:
+        raise argparse.ArgumentTypeError(f"{x} must be >= 1")
+    return x
+
+
+def _r_px_arg(v: str) -> Optional[float]:
+    """``auto`` (None: the 10 % primary-beam point) or a radius > 0 in pixels."""
+    s = str(v).strip().lower()
+    if s in ("auto", "none", ""):
+        return None
+    try:
+        x = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{v!r}: auto or a radius in pixels") from None
+    if not (np.isfinite(x) and x > 0):
+        raise argparse.ArgumentTypeError(f"{v!r}: the radius must be > 0")
+    return x
+
+
+def add_kbring_arguments(p: argparse.ArgumentParser) -> None:
+    """The gridkern/PLAN.md flags. Every default is today's search, bit for bit: nearest
+    owner kernel, overlap off (the flags left unset keep the ``EngineConfig`` defaults),
+    annulus off."""
+    g = p.add_argument_group("owner kernel (gridkern/PLAN.md K7)")
+    g.add_argument("--owner-kernel", default="nearest", choices=("nearest", "kb"),
+                   help="owner-side gridding of each class value: nearest = its one cell "
+                        "(today); kb = Kaiser-Bessel over --owner-kernel-support cells "
+                        "(baselines op-points only; on a gridded op-point it falls back to "
+                        "nearest, the op-point rollback)")
+    g.add_argument("--owner-kernel-support", default="1.5,1.5", metavar="WU,WV",
+                   help="KB support in cells per axis (one number = both axes); ignored "
+                        "for nearest")
+    g.add_argument("--owner-kernel-beta", default="auto", metavar="auto|BU,BV",
+                   help="KB shape per axis; auto = the study's beta for the support "
+                        "(owner_kernel.DEFAULT_BETA)")
+    o = p.add_argument_group("host/GPU overlap (gridkern/PLAN.md Phase O; candidates unchanged)")
+    o.add_argument("--fetch-threads", type=_positive_int, default=None,
+                   help="ring -> pinned copy threads (O1; unset = EngineConfig, 3)")
+    o.add_argument("--fetch-chunks", type=_positive_int, default=None,
+                   help="copy each DM window in this many stream ranges (O1; unset = 1)")
+    o.add_argument("--prefetch-next", action=argparse.BooleanOptionalAction, default=None,
+                   help="copy cycle k+1's rows while cycle k runs (O2; unset = off)")
+    o.add_argument("--dm-order", choices=DM_ORDERS, default=None,
+                   help="tier = tier A first (today); ready = whichever DM's copy lands first "
+                        "(O3; unset = tier)")
+    o.add_argument("--layer1-device", action=argparse.BooleanOptionalAction, default=None,
+                   help="Layer-1 update on the device, no A->B D2H (O4; unset = off)")
+    r = p.add_argument_group("fan-beam annulus (gridkern/PLAN.md Phase R)")
+    r.add_argument("--annulus", default="off", choices=ANNULUS_MODES,
+                   help="off (today); shadow = detect + log (node log, JSONL under "
+                        "--annulus-dir, mon counts), nothing to C1; emit = also to C1 (needs "
+                        "the h23 side). Baselines op-points only; a set-up failure logs, "
+                        "publishes annulus.error in mon and runs the box search alone")
+    r.add_argument("--annulus-dir", default=DEFAULT_ANNULUS_DIR,
+                   help="shadow-mode candidate log directory")
+    r.add_argument("--annulus-n1", type=_positive_int, default=None,
+                   help="1-D grid cells at 45\" sampling (unset = EngineConfig, 2048)")
+    r.add_argument("--annulus-r-px", type=_r_px_arg, default=None, metavar="auto|PX",
+                   help="disc radius in image pixels (auto = the 10%% primary-beam point, "
+                        "230.4 px at 1405 MHz)")
+
+
+def owner_kernel_from_args(a):
+    """``OwnerKernel`` of ``--owner-kernel / -support / -beta`` (ValueError when invalid)."""
+    from .owner_kernel import parse_owner_kernel
+    return parse_owner_kernel(getattr(a, "owner_kernel", "nearest"),
+                              getattr(a, "owner_kernel_support", None),
+                              getattr(a, "owner_kernel_beta", None))
+
+
+#: EngineConfig fields set from the Phase O / R flags when given (unset = the dataclass default).
+_ENGINE_FLAG_FIELDS = ("fetch_threads", "fetch_chunks", "prefetch_next", "dm_order",
+                       "layer1_device", "annulus_n1", "annulus_r_px")
+
+
+def engine_config_from_args(a, **base):
+    """``EngineConfig(**base)`` plus the Phase O / R flags of ``a``; a flag left unset keeps
+    the dataclass default (today's behaviour), ``--annulus`` sets ``annulus_mode``."""
+    from .engine import EngineConfig
+
+    kw = dict(base)
+    for name in _ENGINE_FLAG_FIELDS:
+        v = getattr(a, name, None)
+        if v is not None:
+            kw[name] = v
+    kw.setdefault("annulus_mode", str(getattr(a, "annulus", "off") or "off"))
+    if kw["annulus_mode"] not in ANNULUS_MODES:
+        raise ValueError(f"annulus mode {kw['annulus_mode']!r}: one of {ANNULUS_MODES}")
+    if kw.get("dm_order", "tier") not in DM_ORDERS:
+        raise ValueError(f"dm_order {kw['dm_order']!r}: one of {DM_ORDERS}")
+    return EngineConfig(**kw)
+
+
+def decode_steps(op) -> tuple:
+    """Frame-v2 decode steps ``(s_main, s_heavy)`` in sigma_hat units (Phase 0):
+    s_main by bits_main (8: 0.3534, 10: 0.1932, 12: 0.1055), s_heavy by n_sub
+    (2: 0.0773, 4: 0.0547)."""
+    s_main = {8: 0.3534, 10: 0.1932, 12: 0.1055}[int(op.bits_main)]
+    s_heavy = {2: 0.0773, 4: 0.0547}[int(op.n_sub)]
+    return s_main, s_heavy
+
+
+def effective_kbring(op, owner_kernel, annulus_mode: str) -> tuple:
+    """``(owner_kernel, annulus_mode, notes)`` actually run on op-point ``op``. KB and the
+    annulus need the exact (u, v) of each class value, so on a gridded op-point (the
+    op-point rollback, which renders the same 2x template) they fall back to nearest / off
+    with a note instead of failing the half."""
+    from .owner_kernel import NEAREST
+
+    notes = []
+    if getattr(op, "value_kind", "baselines") != "baselines":
+        if not owner_kernel.is_nearest:
+            notes.append(f"--owner-kernel {owner_kernel.label()} needs a baselines op-point; "
+                         f"{op.opoint_id} is {op.value_kind}: running nearest")
+            owner_kernel = NEAREST
+        if annulus_mode != "off":
+            notes.append(f"--annulus {annulus_mode} needs a baselines op-point; "
+                         f"{op.opoint_id} is {op.value_kind}: annulus off")
+            annulus_mode = "off"
+    return owner_kernel, annulus_mode, notes
+
+
+def _accepts(fn, name: str) -> bool:
+    import inspect
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in ps or any(p.kind is p.VAR_KEYWORD for p in ps.values())
+
+
+def build_dm_inputs(vm, op, owner_kernel=None):
+    """The half's ``DmInputs`` from the value map: nearest = today's call exactly
+    (bit-identical); kb = MAP's ``dm_inputs_from_value_map(..., owner_kernel=...)`` (KB
+    CSR weights + noise map). RuntimeError when this build cannot honour the kernel."""
+    from .valuemap import dm_inputs_from_value_map
+
+    s_main, s_heavy = decode_steps(op)
+    kw = dict(s_main=s_main, s_heavy=s_heavy, bits_main=op.bits_main)
+    if owner_kernel is None or owner_kernel.is_nearest:
+        return dm_inputs_from_value_map(vm, **kw)
+    if getattr(op, "value_kind", "") != "baselines":
+        raise RuntimeError(f"owner kernel {owner_kernel.label()} needs a baselines op-point, "
+                           f"not {op.opoint_id}")
+    if not _accepts(dm_inputs_from_value_map, "owner_kernel"):
+        raise RuntimeError(f"owner kernel {owner_kernel.label()}: this build's "
+                           "valuemap.dm_inputs_from_value_map takes no owner_kernel "
+                           "(gridkern/PLAN.md K1-MAP is not in it); run --owner-kernel nearest")
+    return dm_inputs_from_value_map(vm, owner_kernel=owner_kernel, **kw)
+
+
+#: Where :func:`build_annulus_inputs` looks for ANN's builder (PLAN §4 R1), in order.
+ANNULUS_BUILDERS = ("AnnulusInputs.from_value_map", "AnnulusInputs.build",
+                    "build_annulus_inputs", "annulus_inputs_from_value_map")
+
+
+def build_annulus_inputs(vm, inp, op, *, mode: str, n1: Optional[int] = None,
+                         r_px: Optional[float] = None, out_dir: Optional[str] = None) -> tuple:
+    """``(AnnulusInputs | None, error)`` for ``DmInputs.annulus`` (PLAN §4 R1). ``mode`` off
+    -> ``(None, "")``. Never raises: a missing module / builder or a failing build comes
+    back as ``(None, reason)`` and the caller runs the box search alone. The builder gets
+    the value map positionally and whichever of ``dm_inputs``, ``n1``, ``r_px``, ``out_dir``
+    it accepts (None values are not passed)."""
+    if mode == "off":
+        return None, ""
+    if getattr(op, "value_kind", "") != "baselines":
+        return None, f"--annulus {mode} needs a baselines op-point, not {op.opoint_id}"
+    try:
+        from . import annulus as ann_mod
+    except ImportError as exc:
+        return None, f"--annulus {mode}: dsart.x2.search.annulus is not in this build ({exc})"
+    builder = None
+    for path in ANNULUS_BUILDERS:
+        obj = ann_mod
+        for part in path.split("."):
+            obj = getattr(obj, part, None)
+            if obj is None:
+                break
+        if callable(obj):
+            builder = obj
+            break
+    if builder is None:
+        return None, (f"--annulus {mode}: dsart.x2.search.annulus has none of "
+                      f"{', '.join(ANNULUS_BUILDERS)}")
+    kw = {}
+    for name, val in (("dm_inputs", inp), ("n1", n1), ("r_px", r_px), ("out_dir", out_dir)):
+        if val is not None and _accepts(builder, name):
+            kw[name] = val
+    try:
+        return builder(vm, **kw), ""
+    except Exception as exc:                                 # noqa: BLE001 -- box search first
+        _LOG.exception("annulus set-up failed")
+        return None, f"--annulus {mode}: set-up failed: {exc!r}"[:500]
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -584,14 +847,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--psrtrack-lag-drop-ms", type=float, default=None,
                    help="deprecated, ignored (2026-12-04: lag pauses the tap, never drops a job)")
     p.add_argument("--log-level", default="INFO")
+    add_kbring_arguments(p)
     a = p.parse_args(argv)                  # strict: a stray (e.g. 1x) argument fails loudly
     logging.basicConfig(level=getattr(logging, a.log_level.upper(), logging.INFO))
+    import dataclasses
+
     from ...x2.opoint import opoint_from_id
     from ..prod_inputs import load_plan, node_index_of_cn
     from .c1_cycle import C1CycleConfig, C1CyclePool
-    from .engine import EngineConfig, OwnerEngine
+    from .engine import OwnerEngine
     from .geometry import owner_plan_from_tiered
-    from .valuemap import dm_inputs_from_value_map
 
     op = opoint_from_id(a.opoint)
     if a.t_int_search_us is not None and abs(a.t_int_search_us - op.t_ext_us) > 1e-6:
@@ -601,25 +866,54 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{op.chan_sum_factor}")
     if a.gpu_half not in (0, 1):
         p.error(f"--gpu-half {a.gpu_half}: 0 or 1")
+    try:
+        okern = owner_kernel_from_args(a)
+    except ValueError as exc:
+        p.error(str(exc))
+    okern, ann_mode, kb_notes = effective_kbring(op, okern, a.annulus)
+    for note in kb_notes:
+        _LOG.warning("x2 %s", note)
+    try:
+        cfg = engine_config_from_args(
+            a, backend="gpu", fft_mode=a.fft_mode,
+            families=("b3x",) if a.bank == "b3x" else ("b",), wait_timeout_s=10.0,
+            k3b_impl=a.k3b, k1_impl=a.k1, annulus_mode=ann_mode)
+    except (TypeError, ValueError) as exc:
+        p.error(str(exc))
     half = node_index_of_cn(a.search_node_id) * 2 + int(a.gpu_half)
     node = SEARCH_NODES[half // 2]
     plan = load_plan(a.plan_path, op, a.plan_id)
     oplan = owner_plan_from_tiered(plan, half=half)
     vm = _value_map_for(op, a.antpos_path, a.obs_dec_deg)
-    s_main = {8: 0.3534, 10: 0.1932, 12: 0.1055}[int(op.bits_main)]
-    s_heavy = {2: 0.0773, 4: 0.0547}[int(op.n_sub)]
-    inp = dm_inputs_from_value_map(vm, s_main=s_main, s_heavy=s_heavy, bits_main=op.bits_main)
+    try:
+        inp = build_dm_inputs(vm, op, okern)
+    except RuntimeError as exc:
+        _LOG.error("x2 half %d: %s", half, exc)
+        return 2
+    ann_err = "; ".join(n for n in kb_notes if "--annulus" in n)
+    if cfg.annulus_mode != "off":
+        ann, why = build_annulus_inputs(vm, inp, op, mode=cfg.annulus_mode, n1=cfg.annulus_n1,
+                                        r_px=cfg.annulus_r_px, out_dir=a.annulus_dir)
+        if ann is None:
+            _LOG.error("x2 half %d: %s -- the box search runs without the annulus", half, why)
+            ann_err = why
+            cfg = dataclasses.replace(cfg, annulus_mode="off")
+        else:
+            inp = dataclasses.replace(inp, annulus=ann)
     from .ring import RingV4Source                           # WS-T reader, SPEC §6
     ring = RingV4Source.open(a.shm_name, owned=[s.d for s in oplan.dms], access=a.ring_access,
                              attach_timeout_s=a.ring_attach_timeout_s)
     inputs = {s.d: inp for s in oplan.dms}
     ring.validate(oplan, inputs, vmap=vm)                    # fail loudly (SPEC §7)
-    cfg = EngineConfig(backend="gpu", fft_mode=a.fft_mode,
-                       families=("b3x",) if a.bank == "b3x" else ("b",), wait_timeout_s=10.0,
-                       k3b_impl=a.k3b, k1_impl=a.k1)
     prime_engine(oplan, inputs, cfg, cycles=a.prime_cycles)
     eng = OwnerEngine(oplan, inputs, ring, cfg)
     _LOG.info("x2 half %d (%s g%d) status: %s", half, node, a.gpu_half, eng.status())
+    _LOG.info("x2 half %d owner kernel %s (owner id %s); overlap fetch_threads=%d "
+              "fetch_chunks=%d prefetch_next=%s dm_order=%s layer1_device=%s; annulus %s%s",
+              half, okern.label(), getattr(inp.csr, "owner_id", None) or inp.csr.pattern_id,
+              cfg.fetch_threads, cfg.fetch_chunks, cfg.prefetch_next, cfg.dm_order,
+              cfg.layer1_device, cfg.annulus_mode,
+              f" (requested {a.annulus}: {ann_err})" if ann_err else "")
     pool = C1CyclePool(C1CycleConfig(chan_sum_factor=int(op.chan_sum_factor),
                                      ext_period_us=float(op.t_ext_us)))
     geom = c1_geometry(vm.cell_lambda, cfg.n_grid)
@@ -667,6 +961,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     svc = OwnerService(eng, search_node_id=a.search_node_id, gpu_half=a.gpu_half, c1_pool=pool,
                        emit=emit, cutout=producer, geom=geom,
                        max_lag_cycles=int(a.max_lag_cycles))
+    svc.owner_kernel = okern                                 # mon: owner_kernel / annulus
+    svc.annulus_requested = a.annulus
+    svc.annulus_error = ann_err
     mon = MonThread(svc, opoint=a.opoint, put=_etcd_put(), interval_s=a.mon_interval_s)
     mon.start()
     tap, tap_link = (start_psr_tap(svc, a, node=node, geom=geom, clock=clock)
