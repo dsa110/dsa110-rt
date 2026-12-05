@@ -201,13 +201,22 @@ def test_gemm_weights_equal_irfft_twin():
     uv[0] = _direct_uv(ann.csr, _weighted(point_source_stream_values(_vm(), 330.0, 70.0)))
     ref = beams_from_uv_np(uv, ann).astype(np.float64)
     sx = 1.0 / 16
-    gw = beam_gemm_weights(ann, sx=sx, nb_pad=512)
-    assert gw["k0p"] % 8 == 0 and gw["k1p"] % 8 == 0 and gw["nbp"] == 512
-    ri = np.stack([uv.real, uv.imag], axis=-1).reshape(6, 2 * A1) * sx
-    e2 = gw["e2"]
-    got = np.stack([ri[:, :e2] @ gw["W"][0][:e2], ri[:, e2:] @ gw["W"][1][:2 * A1 - e2]], axis=1)
-    assert np.all(gw["W"][0][e2:] == 0) and np.all(got[..., ann.NB:] == 0)
-    np.testing.assert_allclose(got[..., :ann.NB], ref, atol=2e-5 * np.abs(ref).max())
+    gw = beam_gemm_weights(ann, sx=sx)
+    assert gw["pe"] % 8 == 0 and gw["pn"] % 8 == 0 and gw["nhp"] % 8 == 0
+    assert gw["offs"] == (0, gw["pe"], 2 * gw["pe"], 2 * gw["pe"] + gw["pn"])
+    ne, H = gw["n_ew"], ann.H
+    re, im = uv.real * sx, uv.imag * sx
+    got = []
+    for a, sl in ((0, slice(0, ne)), (1, slice(ne, A1))):
+        Cw, Sw = gw["W"][2 * a], gw["W"][2 * a + 1]
+        n = sl.stop - sl.start
+        assert Cw.shape == Sw.shape == ((gw["pe"], gw["pn"])[a], gw["nhp"])
+        assert np.all(Cw[n:] == 0) and np.all(Sw[n:] == 0)
+        assert np.all(Cw[:, H + 1:] == 0) and np.all(Sw[:, H + 1:] == 0)
+        C, S = re[:, sl] @ Cw[:n, :H + 1], im[:, sl] @ Sw[:n, :H + 1]
+        got.append(np.concatenate([(C - S)[:, :0:-1], C + S], axis=1))     # offsets -H..H
+    got = np.stack(got, axis=1)
+    np.testing.assert_allclose(got, ref, atol=2e-5 * np.abs(ref).max())
 
 
 @pytest.mark.parametrize("col,row", [(90, 150), (128, 129), (40, 200), (230, 30)])
@@ -421,9 +430,10 @@ def _raw_rows(vm, inp, y):
 
 
 def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, burst=None,
-            seed=3, noise=1.0, ann_out_dir=None):
+            seed=3, noise=1.0, ann_out_dir=None, cfg_kw=None):
     """One tier-A DM (2 fine DMs), 64 streams, the production value map; noise + an
-    optional burst ``(col, row, cycle_row, amp)`` in fine DM 0."""
+    optional burst ``(col, row, cycle_row, amp)`` in fine DM 0. ``cfg_kw``: extra
+    EngineConfig fields."""
     from dataclasses import replace
     from dsart.x2.search.engine import EngineConfig, OwnerEngine
     from dsart.x2.search.geometry import owner_plan_from_tiers
@@ -456,7 +466,8 @@ def _engine(mode, tmp_path=None, backend="cpu", full_disc=False, n_cycles=3, bur
     cfg = EngineConfig(backend=backend, cpu_impl="fast", fft_mode="pruned" if backend == "cpu" else "fused",
                        layer2_n_burnin=0, annulus_mode=mode,
                        annulus_dir=str(tmp_path) if tmp_path is not None else None,
-                       k1_impl="staged", k3b_impl="reg" if backend == "gpu" else "v1")
+                       k1_impl="staged", k3b_impl="reg" if backend == "gpu" else "v1",
+                       **(cfg_kw or {}))
     return OwnerEngine(plan, {spec.d: inp}, ring, cfg), spec
 
 

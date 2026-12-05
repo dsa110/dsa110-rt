@@ -32,14 +32,20 @@ offset ``i`` at irfft output index ``n1/2 + i`` (a contiguous slice).
 R2 beams: K1 -> ``irfft(n=n1)`` of the half-line spectra -> offsets -H..H ->
 ``/ sigma_arm`` (expected per-arm beam noise from the value sigmas) -> fp16 beam ring
 ``[R_img, F, 2, NB]`` (``NB = 2H + 1``), the box image ring's rows and depth. Only NB of
-the n1 outputs are kept, so the GPU computes them as one fp16 tensor-core GEMM per arm
-(:func:`beam_gemm_weights`: the irfft rows of the kept offsets, ``1 / sigma_arm`` folded
-in) instead of scatter + FFT; the twin (:func:`beams_from_uv_np`) is the fp64 irfft.
+the n1 outputs are kept, so the GPU computes them as fp16 tensor-core GEMMs instead of
+scatter + FFT (:func:`beam_gemm_weights`: the irfft rows of the kept offsets, ``1 /
+sigma_arm`` folded in). The cosine part is even and the sine part odd in the offset, so per
+arm ``C = Re(uv) @ Cw`` and ``S = Im(uv) @ Sw`` over offsets 0..H only and beam(+-j) = C
++- S (half the GEMM work of the full [2 A_arm, NB] matrix). The twin
+(:func:`beams_from_uv_np`) is the fp64 irfft.
 
 R3 normalisation: Layer-1 per (fine DM, arm) = clipped std of a fixed subsample of the
 cycle's new rows (same_cycle, floored at ``layer1_floor``); Layer-2 per (arm, filter) =
 :class:`~dsart.noise_norm.layer2.Layer2State` over ``2 K`` kernels (seeds / floors of the
-production bank, EMA tau 30 s, burn-in -> NOISE_WARMUP_FLAG).
+production bank, EMA tau 30 s, burn-in -> NOISE_WARMUP_FLAG), each kernel's sigma the rms
+of ``_L2_SPLIT`` clipped stds over consecutive slices of its (at most ``_L2_MAX``, and
+``layer2_max_samples``) evenly spaced tap samples (one GPU block per slice; the EMA over
+~150 cycles makes 25k samples per cycle ample).
 
 R4 detector (:func:`annulus_detect_twin` / :func:`annulus_detect_cuda`, bit-identical):
 the production filter bank along time on every beam (K3b's lag-set running sums over the
@@ -55,7 +61,7 @@ R5 modes (``EngineConfig.annulus_mode``): ``shadow`` detects, logs (node log + J
 ``EngineConfig.annulus_dir``) and counts (:meth:`AnnulusEngine.status`), never emitting;
 ``emit`` also appends the candidates to the DM's cycle result (C1; the engine merges the
 box and annulus groups separately, ``engine.merge_c1_split``). Host-time caps for RFI
-storms: 64 decoded entries per DM-cycle, 32 JSONL records and 3 node-log lines per cycle.
+storms: 32 decoded entries per DM-cycle, 32 JSONL records and 3 node-log lines per cycle.
 
 Peak S/N of the co-add at a beam centre = ``sqrt(a^2 + b^2) / sqrt(sum n)`` = 0.710 of the
 full image (natural weighting); a source lights its EW row at ``a^2/(a^2+b^2)`` = 0.64 and
@@ -383,68 +389,115 @@ def beams_from_uv_np(uv: np.ndarray, ann: AnnulusInputs) -> np.ndarray:
 
 _GEMM_SX = 1.0 / 16.0        # uv prescale before fp16 (headroom: |uv| up to ~1e6)
 _ROWS_PER_GEMM = 192         # GPU imaging batch (rows; F * rows GEMM rows)
+_L2_SPLIT = 8                # Layer-2: clipped-std slices per (arm, filter), rms-combined
+_L2_MAX = 25000              # Layer-2: tap samples per (arm, filter) per cycle (bandwidth)
+
+
+def _l2_plan(nsm: int, cap: int) -> tuple:
+    """Columns of the ``[2 K, nsm]`` tap matrix the annulus Layer-2 reads (``None``: all,
+    else evenly spaced) and the number of slices per row (each slice's clipped std runs in
+    its own GPU block; the kernel's sigma is their rms)."""
+    m = min(int(nsm), int(cap), _L2_MAX)
+    sp = _L2_SPLIT if m >= 64 * _L2_SPLIT else 1
+    m -= m % sp
+    idx = None if m == nsm else np.linspace(0, nsm - 1, m).astype(np.int64)
+    return idx, sp
+
+
+def _clipstd(x, out, *, stream) -> None:
+    """``kernels_cuda.clipstd_rows`` (per-row clipped sigma of ``x [R, M]`` float32,
+    MUTATED) launched with 256 threads per row when rows are short (more resident blocks;
+    the kernel is block-size generic)."""
+    if int(x.shape[1]) > 4096:
+        from .kernels_cuda import launch_clipstd_rows
+        launch_clipstd_rows(x, out, stream=stream)
+        return
+    import cupy as cp
+
+    from ...image.tiled_combine_cuda import _ptr
+    from .kernels_cuda import get_module
+
+    with cp.cuda.ExternalStream(stream.cuda_stream):
+        get_module().get_function("clipstd_rows")(
+            (int(x.shape[0]),), (256,), (_ptr(x), _ptr(out), np.int32(x.shape[1]),
+                                         np.float32(3.0), np.int32(3)))
 
 
 def _pad8(n: int) -> int:
     return -(-int(n) // 8) * 8
 
 
-def beam_gemm_weights(ann: AnnulusInputs, *, sx: float = 1.0, nb_pad: Optional[int] = None) -> dict:
-    """R2 as a GEMM: the real ``[2 A_arm, NB]`` matrices ``W_arm`` with
-    ``beams[:, arm] = uv_arm @ W_arm / sx`` for ``uv_arm`` the arm's K1 cells as
-    interleaved (re, im) columns -- exactly :func:`beams_from_uv_np` (irfft discards the
-    imaginary part at k = 0 and n1/2). Rows are zero-padded to multiples of 8 and columns
-    to ``nb_pad`` (tensor-core shapes). Returns ``W`` (two float64 arrays), ``e2`` (2
-    A_ew: uv columns of the EW arm), ``k0p`` / ``k1p`` (padded row counts), ``nbp``."""
-    N, nh, NB = ann.n1, ann.n1 // 2, ann.NB
-    nbp = int(nb_pad if nb_pad is not None else _pad8(NB))
-    if nbp < NB:
-        raise ValueError(f"nb_pad={nbp} < NB={NB}")
+def beam_gemm_weights(ann: AnnulusInputs, *, sx: float = 1.0, nh_pad: Optional[int] = None) -> dict:
+    """R2 as GEMMs on the symmetric halves: per arm ``Cw [A_arm, H + 1]`` (cosine rows)
+    and ``Sw`` (minus sine rows; zero at k = 0 and n1/2, where irfft drops the imaginary
+    part) with ``C = Re(uv_arm) @ Cw / sx``, ``S = Im(uv_arm) @ Sw / sx`` and beam offset
+    ``+-j = C[j] +- S[j]`` -- exactly :func:`beams_from_uv_np`. Rows are zero-padded to
+    multiples of 8 and columns to ``nh_pad`` (tensor-core shapes). Returns ``W`` = [Cw_ew,
+    Sw_ew, Cw_ns, Sw_ns] (float64), ``offs`` (column offsets of Re_ew, Im_ew, Re_ns, Im_ns
+    in the packed fp16 row), ``lda``, ``n_ew`` (EW cells), ``pe`` / ``pn`` (padded cell
+    counts), ``nhp``."""
+    N, nh, H = ann.n1, ann.n1 // 2, ann.H
+    nhp = int(nh_pad if nh_pad is not None else _pad8(H + 1))
+    if nhp < H + 1:
+        raise ValueError(f"nh_pad={nhp} < H + 1={H + 1}")
     arm = ann.cell_arm.astype(np.int64)
     if np.any(np.diff(arm) < 0):
         raise ValueError("cells must be sorted by arm")
-    i = np.arange(-ann.H, ann.H + 1, dtype=np.float64)
-    Ws = []
+    j = np.arange(H + 1, dtype=np.float64)
+    Ws, pads = [], []
     for a in (0, 1):
         k = ann.cell_k[arm == a].astype(np.float64)[:, None]
         edge = (k == 0) | (k == nh)
         w = np.where(edge, 1.0, 2.0) / (N * float(ann.sigma_arm[a]) * float(sx))
-        th = 2.0 * np.pi * np.mod(k * (nh + i[None, :]), N) / N
-        W = np.zeros((_pad8(2 * k.shape[0]), nbp))
-        W[0:2 * k.shape[0]:2, :NB] = w * np.cos(th)
-        W[1:2 * k.shape[0]:2, :NB] = np.where(edge, 0.0, -w * np.sin(th))
-        Ws.append(W)
-    return dict(W=Ws, e2=2 * int(np.count_nonzero(arm == 0)), k0p=Ws[0].shape[0],
-                k1p=Ws[1].shape[0], nbp=nbp)
+        th = 2.0 * np.pi * np.mod(k * (nh + j[None, :]), N) / N
+        pa = _pad8(k.shape[0])
+        C = np.zeros((pa, nhp))
+        S = np.zeros((pa, nhp))
+        C[:k.shape[0], :H + 1] = w * np.cos(th)
+        S[:k.shape[0], :H + 1] = np.where(edge, 0.0, -w * np.sin(th))
+        Ws += [C, S]
+        pads.append(pa)
+    pe, pn = pads
+    return dict(W=Ws, offs=(0, pe, 2 * pe, 2 * pe + pn), lda=2 * (pe + pn),
+                n_ew=int(np.count_nonzero(arm == 0)), pe=pe, pn=pn, nhp=nhp)
 
 
 _IMG_SRC = r"""
 #include <cuda_fp16.h>
-extern "C" __global__ void ann_pack16(const float* __restrict__ uv, __half* __restrict__ u16,
-                                      int A2, int E2, int K0p, int LDA, float sx)
+extern "C" __global__ void ann_pack16(const float2* __restrict__ uv, __half* __restrict__ u16,
+                                      int NA, int NE, int PE, int PN, int LDA, float sx)
 {
-    /* row b = blockIdx.y: u16[b, 0:E2] = uv[b, 0:E2]; u16[b, K0p:K0p + A2 - E2] =
-       uv[b, E2:A2]; zero elsewhere; scaled by sx, round-to-nearest fp16 */
+    /* row b = blockIdx.y, cell slot c in [0, PE + PN): uv [B, NA] (re, im), cells sorted
+       by arm (NE EW cells first) -> planar fp16 row [Re_ew PE | Im_ew PE | Re_ns PN |
+       Im_ns PN], zero-padded, scaled by sx, round-to-nearest */
     const long long b = blockIdx.y;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < LDA; j += gridDim.x * blockDim.x) {
-        int s = (j < E2) ? j : ((j >= K0p) ? j - K0p + E2 : -1);
-        if (s >= A2) s = -1;
-        const float v = (s >= 0) ? uv[b * A2 + s] : 0.0f;
-        u16[b * LDA + j] = __float2half_rn(v * sx);
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < PE + PN; c += gridDim.x * blockDim.x) {
+        const int arm = c >= PE;
+        const int cl = c - (arm ? PE : 0);
+        const bool ok = arm ? (cl < NA - NE) : (cl < NE);
+        const float2 v = ok ? uv[b * NA + (arm ? NE + cl : cl)] : make_float2(0.0f, 0.0f);
+        const long long o = b * LDA + (arm ? 2 * PE : 0) + cl;
+        u16[o] = __float2half_rn(v.x * sx);
+        u16[o + (arm ? PN : PE)] = __float2half_rn(v.y * sx);
     }
 }
 
 extern "C" __global__ void ann_ring_write(const __half* __restrict__ g, __half* __restrict__ ring,
-                                          int F, int n, int NB, int NBP, int R, int s0)
+                                          int F, int n, int H, int NHP, int R, int s0)
 {
-    /* g [2, F * n, NBP] (GEMM rows f * n + t) -> ring[(s0 + t) % R][f][arm][0:NB] */
+    /* g [4, F * n, NHP] = (C_ew, S_ew, C_ns, S_ns) (GEMM rows f * n + t) ->
+       ring[(s0 + t) % R][f][arm][H + i] = fp16(C[|i|] + sign(i) S[|i|]) */
     const int t = blockIdx.y, f = blockIdx.z;
     const int sl = (s0 + t) % R;
-    const long long B = (long long)F * n;
+    const int NB = 2 * H + 1;
+    const long long B = (long long)F * n, row = (long long)f * n + t;
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < 2 * NB; e += gridDim.x * blockDim.x) {
-        const int arm = e >= NB, q = e - arm * NB;
-        ring[(((long long)sl * F + f) * 2 + arm) * NB + q] =
-            g[((long long)arm * B + (long long)f * n + t) * NBP + q];
+        const int arm = e >= NB, i = e - arm * NB - H;
+        const int j = i < 0 ? -i : i;
+        const float c = __half2float(g[((2 * arm) * B + row) * NHP + j]);
+        const float sv = __half2float(g[((2 * arm + 1) * B + row) * NHP + j]);
+        ring[(((long long)sl * F + f) * 2 + arm) * NB + H + i] =
+            __float2half_rn(i < 0 ? c - sv : c + sv);
     }
 }
 
@@ -1209,7 +1262,7 @@ class AnnulusEngine:
 
     MAX_LOG_PER_CYCLE = 32           # JSONL records per cycle (all DMs)
     MAX_NODE_LOG_PER_CYCLE = 3       # node-log lines per cycle (the brightest)
-    MAX_DECODE_PER_DM = 64           # above-threshold entries decoded per DM-cycle
+    MAX_DECODE_PER_DM = 32           # above-threshold entries decoded per DM-cycle
     MAX_JSONL_BYTES = 256 << 20      # JSONL rotated to .1 beyond this (one generation kept)
 
     def __init__(self, eng) -> None:
@@ -1387,9 +1440,12 @@ class AnnulusEngine:
             s_inv=s_inv, bank=eng.bank, ann=ann, clip=cfg.clip_sigma, chunk=cfg.chunk,
             tap_beams=x.tap_beams)
         flat = taps.reshape(2 * x.K, -1)
-        if flat.shape[1] > cfg.layer2_max_samples:
-            flat = flat[:, np.linspace(0, flat.shape[1] - 1, cfg.layer2_max_samples).astype(np.int64)]
-        sig_k = sigma_clipped_std_batched(torch.from_numpy(np.ascontiguousarray(flat)))
+        l2i, sp = _l2_plan(flat.shape[1], cfg.layer2_max_samples)
+        if l2i is not None:
+            flat = flat[:, l2i]
+        sg = sigma_clipped_std_batched(
+            torch.from_numpy(np.ascontiguousarray(flat).reshape(2 * x.K * sp, -1)))
+        sig_k = torch.sqrt(torch.square(sg).reshape(2 * x.K, sp).mean(dim=1))
         _sk, warming = x.layer2.update_and_query(
             per_kernel_sigma=sig_k, valid=res.valid_fraction >= cfg.layer2_valid_min_fraction)
         self.warming = bool(warming)
@@ -1424,7 +1480,7 @@ class AnnulusEngine:
             x.n_act = int(ct["n_act"])
             key = id(ann)
             if key not in wcache:
-                gw = beam_gemm_weights(ann, sx=_GEMM_SX, nb_pad=(512 if ann.NB <= 512 else None))
+                gw = beam_gemm_weights(ann, sx=_GEMM_SX)
                 gw["W16"] = [torch.as_tensor(W, dtype=torch.float16, device=dev) for W in gw["W"]]
                 del gw["W"]
                 wcache[key] = gw
@@ -1494,9 +1550,8 @@ class AnnulusEngine:
         stream = gpu.compute
         nb = max(cfg.rows_per_batch, _ROWS_PER_GEMM)
         gw = x.gw
-        W0, W1 = gw["W16"]
-        k0p, k1p, e2, nbp = gw["k0p"], gw["k1p"], gw["e2"], gw["nbp"]
-        lda = k0p + k1p
+        Ws, offs, lda, nhp = gw["W16"], gw["offs"], gw["lda"], gw["nhp"]
+        pe, pn = gw["pe"], gw["pn"]
         pack, ring_write, l1_gather = _img_kernels()
         cst = cp.cuda.ExternalStream(stream.cuda_stream)
         with _OnStream(stream):
@@ -1510,17 +1565,17 @@ class AnnulusEngine:
                               offset=float(st.inp.offset), w_v=bx.w_v, geom=g, out=uv[f0:f1],
                               stream=stream)
                 u16 = torch.empty((B, lda), dtype=torch.float16, device=gpu.dev)
-                gout = torch.empty((2, B, nbp), dtype=torch.float16, device=gpu.dev)
+                gout = torch.empty((4, B, nhp), dtype=torch.float16, device=gpu.dev)
                 with cst:
-                    pack((-(-lda // 256), B), (256,),
-                         (_ptr(uv), _ptr(u16), np.int32(2 * x.n_act), np.int32(e2),
-                          np.int32(k0p), np.int32(lda), np.float32(_GEMM_SX)))
-                torch.mm(u16[:, :k0p], W0, out=gout[0])
-                torch.mm(u16[:, k0p:], W1, out=gout[1])
+                    pack((-(-(pe + pn) // 256), B), (256,),
+                         (_ptr(uv), _ptr(u16), np.int32(x.n_act), np.int32(gw["n_ew"]),
+                          np.int32(pe), np.int32(pn), np.int32(lda), np.float32(_GEMM_SX)))
+                for q in range(4):
+                    torch.mm(u16[:, offs[q]:offs[q] + Ws[q].shape[0]], Ws[q], out=gout[q])
                 with cst:
                     ring_write((-(-2 * ann.NB // 256), n, x.F), (256,),
                                (_ptr(gout), _ptr(x.ring_dev), np.int32(x.F), np.int32(n),
-                                np.int32(ann.NB), np.int32(nbp), np.int32(x.R),
+                                np.int32(ann.H), np.int32(nhp), np.int32(x.R),
                                 np.int32(r0 % x.R)))
             x.image_hi = t1 if x.image_hi is None else max(x.image_hi, t1)
             M = int(x.l1_smp.shape[1])
@@ -1556,7 +1611,6 @@ class AnnulusEngine:
         import torch
 
         from .gpu_backend import _OnStream
-        from .kernels_cuda import launch_clipstd_rows
 
         gpu, eng, cfg, spec = self._gpu, self.eng, self.eng.cfg, st.spec
         t0 = spec.cycle_rows(k)[0]
@@ -1583,17 +1637,15 @@ class AnnulusEngine:
             es = beste.view(-1)[idx]
             K2 = 2 * x.K
             tf = taps.view(K2, -1)
-            nsm = int(tf.shape[1])
-            if nsm > cfg.layer2_max_samples:
-                key = (nsm, int(cfg.layer2_max_samples))
-                if getattr(x, "l2_idx", (None, None))[0] != key:
-                    x.l2_idx = (key, torch.as_tensor(np.linspace(0, nsm - 1, cfg.layer2_max_samples)
-                                                     .astype(np.int64), device=gpu.dev))
-                work = tf[:, x.l2_idx[1]].contiguous()
-            else:
-                work = tf.clone()
-            l2 = torch.empty(K2, dtype=torch.float32, device=gpu.dev)
-            launch_clipstd_rows(work, l2, stream=stream)
+            key = (int(tf.shape[1]), int(cfg.layer2_max_samples))
+            if getattr(x, "l2_plan", (None,))[0] != key:
+                l2i, sp = _l2_plan(*key)
+                x.l2_plan = (key, None if l2i is None else torch.as_tensor(l2i, device=gpu.dev), sp)
+            _key, l2i, sp = x.l2_plan
+            work = tf[:, l2i].contiguous() if l2i is not None else tf.clone()
+            l2s = torch.empty(K2 * sp, dtype=torch.float32, device=gpu.dev)
+            _clipstd(work.view(K2 * sp, -1), l2s, stream=stream)
+            l2 = torch.sqrt(torch.square(l2s).view(K2, sp).mean(dim=1))
             gpu._mark(spec.d, "ann_det", ea, gpu._ev(stream))
         return (vals, idx, pks, es, l2, x.sig_dev)
 
