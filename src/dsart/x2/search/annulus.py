@@ -1376,7 +1376,10 @@ class AnnulusEngine:
             ghosts_total=int(self.totals["ghosts"]),
             cycles=int(self.totals["cycles"]), errors=int(self.totals["errors"]),
             last_error=self.last_error, warming=bool(self.warming),
-            sigma_l1_med=([float(np.median([s[:, a] for s in sig])) for a in (0, 1)]
+            # per-DM sigma arrays have different row counts (fine DMs per tier: 35 / 30):
+            # concatenate, never np.median of a ragged list
+            sigma_l1_med=([float(np.median(np.concatenate([np.asarray(s)[:, a].ravel()
+                                                           for s in sig]))) for a in (0, 1)]
                           if sig else None),
             expected_ratio=(any_ann.expected_ratio if any_ann else None),
             n_pixels=(any_ann.n_pixels() if any_ann else None),
