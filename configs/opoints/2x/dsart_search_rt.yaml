@@ -256,34 +256,32 @@ routines:
       --psrtrack-dir /home/ubuntu/data/psrtrack
       --psrtrack-budget-ms 3.0
       --psrtrack-max-jobs 8
+      --gil-switch-ms 0.5
+      --stream-poll-ms 2
+      --stream-max-sleep-ms 8
       --log-level INFO
-    # 2026-12-05 live per-node A/B (gridkern RESULTS §6; both halves of a node alike, so
-    # test_g2_wiring holds; the support override wins, argparse last-one):
-    #   round 3 (12:50): GIL switch 0.5 ms + stream poll 2-8 ms on n01/n02/n09 (RESULTS §6.4),
-    #   n13 the drift control;
-    #   n01 KB 1.5^2, annulus OFF (h0 owns coarse DM 0 = the psrfold transits: no lag pauses)
-    #   n02 KB 1.75^2 + annulus;  n09 KB 1.5^2 + annulus;  n13 KB 1.75^2, annulus OFF
-    #   round 4 (14:42): hostargs as round 3; ring copy C on half 0, numpy on half 1
-    #   round 5 (15:25): hostargs as round 3; ring copy C on every half
-    # Revert = drop the trailing flags in both halves' hostargs.
+    # 2026-12-05 decision (gridkern RESULTS §1): the user picked KB 1.75^2. The per-node A/B
+    # of rounds 1-5 is retired: every node runs KB 1.75^2 + annulus shadow + the GIL/poll
+    # knobs (round 3, live on n01/n02/n09 since 12:52) + the C ring copy. hostargs carry only
+    # the per-node cutout bind address. A/B again = add trailing flags to BOTH halves'
+    # hostargs (argparse last-one wins; tests/x2/test_g2_wiring.py checks the halves match).
     hostargs:
-      lxd110h01: --cutout-bind-host 10.41.0.205 --annulus off --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      lxd110h02: --cutout-bind-host 10.41.0.222 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      lxd110h09: --cutout-bind-host 10.41.0.253 --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      lxd110h13: --cutout-bind-host 10.41.0.238 --annulus off
-      n01: --cutout-bind-host 10.41.0.205 --annulus off --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      n02: --cutout-bind-host 10.41.0.222 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      n09: --cutout-bind-host 10.41.0.253 --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      n13: --cutout-bind-host 10.41.0.238 --annulus off
+      lxd110h01: --cutout-bind-host 10.41.0.205
+      lxd110h02: --cutout-bind-host 10.41.0.222
+      lxd110h09: --cutout-bind-host 10.41.0.253
+      lxd110h13: --cutout-bind-host 10.41.0.238
+      n01: --cutout-bind-host 10.41.0.205
+      n02: --cutout-bind-host 10.41.0.222
+      n09: --cutout-bind-host 10.41.0.253
+      n13: --cutout-bind-host 10.41.0.238
     env:
       # half 0 -> physical GPU 0 (logical cuda:0 inside this process)
       CUDA_VISIBLE_DEVICES: "0"
       OMP_NUM_THREADS: "1"
-      # 2026-12-05 A/B (gridkern RESULTS §6.2): the listed GPU halves gc.freeze() their
-      # start-up heap (dsart.x2.search.gcmon); both halves carry the same value, so "1" =
-      # half 1 frozen, half 0 as before. Collector pauses are in mon compute/<g> "gc".
-      # "all" freezes both; "" restores the old behaviour everywhere.
-      DSART_X2_GC_FREEZE_HALVES: "1"
+      # gc.freeze() of the start-up heap (dsart.x2.search.gcmon): the listed GPU halves,
+      # same value on both halves. Half 1 ran frozen 11:27-16:40 on 12-05 (RESULTS §6.2: no
+      # latency effect, collector pauses in mon compute/<g> "gc"); "all" = both, "" = none.
+      DSART_X2_GC_FREEZE_HALVES: "all"
       # Ring copy (gridkern RESULTS §6.6): unset DSART_X2_RING_C_HALVES = every half copies
       # with rx4_pread_copy (one GIL-free C call) wherever the _recv_ring .so has it (built
       # per search node: fleet_update does not rebuild C; the start-up log says "ring copy
@@ -343,30 +341,25 @@ routines:
       --psrtrack-dir /home/ubuntu/data/psrtrack
       --psrtrack-budget-ms 3.0
       --psrtrack-max-jobs 8
+      --gil-switch-ms 0.5
+      --stream-poll-ms 2
+      --stream-max-sleep-ms 8
       --log-level INFO
-    # 2026-12-05 live per-node A/B (gridkern RESULTS §6; both halves of a node alike, so
-    # test_g2_wiring holds; the support override wins, argparse last-one):
-    #   round 3 (12:50): GIL switch 0.5 ms + stream poll 2-8 ms on n01/n02/n09 (RESULTS §6.4),
-    #   n13 the drift control;
-    #   n01 KB 1.5^2, annulus OFF (h0 owns coarse DM 0 = the psrfold transits: no lag pauses)
-    #   n02 KB 1.75^2 + annulus;  n09 KB 1.5^2 + annulus;  n13 KB 1.75^2, annulus OFF
-    #   round 4 (14:42): hostargs as round 3; ring copy C on half 0, numpy on half 1
-    #   round 5 (15:25): hostargs as round 3; ring copy C on every half
-    # Revert = drop the trailing flags in both halves' hostargs.
+    # see search_compute_0: KB 1.75^2 fleet-wide since 2026-12-05; hostargs = bind address only
     hostargs:
-      lxd110h01: --cutout-bind-host 10.41.0.205 --annulus off --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      lxd110h02: --cutout-bind-host 10.41.0.222 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      lxd110h09: --cutout-bind-host 10.41.0.253 --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      lxd110h13: --cutout-bind-host 10.41.0.238 --annulus off
-      n01: --cutout-bind-host 10.41.0.205 --annulus off --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      n02: --cutout-bind-host 10.41.0.222 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      n09: --cutout-bind-host 10.41.0.253 --owner-kernel-support 1.5,1.5 --gil-switch-ms 0.5 --stream-poll-ms 2 --stream-max-sleep-ms 8
-      n13: --cutout-bind-host 10.41.0.238 --annulus off
+      lxd110h01: --cutout-bind-host 10.41.0.205
+      lxd110h02: --cutout-bind-host 10.41.0.222
+      lxd110h09: --cutout-bind-host 10.41.0.253
+      lxd110h13: --cutout-bind-host 10.41.0.238
+      n01: --cutout-bind-host 10.41.0.205
+      n02: --cutout-bind-host 10.41.0.222
+      n09: --cutout-bind-host 10.41.0.253
+      n13: --cutout-bind-host 10.41.0.238
     env:
       # half 1 -> physical GPU 1 (logical cuda:0 inside this process)
       CUDA_VISIBLE_DEVICES: "1"
       OMP_NUM_THREADS: "1"
-      DSART_X2_GC_FREEZE_HALVES: "1"                 # see search_compute_0 (gc A/B)
+      DSART_X2_GC_FREEZE_HALVES: "all"               # see search_compute_0 (gc.freeze)
 
 # ---------------------------------------------------------------------------
 # M7.4 C1 stage config (locked schema; see docs/c1c2/C1C2_WIRE_SCHEMA.md §3
