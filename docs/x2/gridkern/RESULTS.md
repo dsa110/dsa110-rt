@@ -432,9 +432,35 @@ processes that already loaded the old `.so` keep its inode.
   code is safe to roll out first.
 - `DSART_X2_RING_C_HALVES` (one value on both halves) selects which GPU halves use C.
 
-**Round 4** (2c0355f, after the B1133+16 fold) runs C on GPU half 0 and numpy on half 1, with
-round 3's hostargs. That gives a same-time, within-node A/B: the change in each node's h1 − h0
-gap against round 3. Results: PENDING.
+**Round 4** (6a40b75, armed 14:43:50) runs C on GPU half 0 and numpy on half 1, with round 3's
+hostargs. That gives a same-time, within-node A/B: the change in each node's h1 − h0 gap
+against round 3. Every half logged the intended path (`ring copy pread-c` on h0,
+`pread-numpy` on h1), with no errors and 0 seeks.
+
+**Mechanism (py-spy, both halves profiled concurrently, 14:47–14:50):**
+
+| | fetch threads' GIL share, C h0 / numpy h1 | main thread waiting for data (`next_cycle`), C h0 / numpy h1 |
+|---|---|---|
+| n13 (default 5 ms switch) | 31.5 % / 40.8 % | 27.4 % / 21.7 % |
+| n02 (0.5 ms switch) | 23.5 % / 31.5 % | 23.6 % / 18.7 % |
+
+The C copy cuts the fetch threads' GIL share by about a quarter. The cycle thread finishes ~5
+points of wall earlier and waits for data instead: ~10 ms per 201 ms cycle.
+
+The reduction is smaller than the micro-bench's because the copy is no longer the main cost.
+On n13 h0, of the fetch threads' 29.7 % of wall:
+- ~7 % is the `rx4_pread_copy` wrapper (ctypes argument marshalling, allocations, counters);
+- ~11 % is `wait_window_into`'s per-call checks (`_ct` heads read + sort, validity sums, an
+  `inspect.signature` per call);
+- ~10 % is `_stream_chunk`'s own loop (`_stream_avail`, `_stream_step`, run splitting).
+
+The streamed prefetch makes many small copy calls: geometric increments × runs of streams at
+the same row, and jitter fragments the runs. **The next lever is fewer, larger calls:**
+- a ragged per-stream `[lo, hi)` copy in one C call per increment;
+- skipping the redundant heads read when the caller already knows the rows are takeable;
+- caching `supports_stream_ranges`.
+
+Results of the latency A/B: PENDING.
 
 ## 7. Transits
 
