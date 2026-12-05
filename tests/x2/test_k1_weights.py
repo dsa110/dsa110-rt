@@ -332,12 +332,21 @@ def test_gpu_k1_160_entries():
 @_gpu
 @pytest.mark.parametrize("support", [None, (1.5, 1.5), (1.75, 1.75)])
 def test_gpu_k1_on_the_2x_map(support):
-    """Production 2x baselines map (fold auto = row), nearest and spread by the
-    synthetic KB footprints: staged CUDA == Triton == k1_fast on 2 rows of 3
-    fine DMs (k1_fast == k1_twin is proven above)."""
+    """Production 2x baselines map (fold auto), nearest and KB -- the MAP
+    builder's production CSR (``owner_kernel.owner_csr``: up to 159 entries per
+    cell at 1.75) when the tree has it, else the synthetic footprints: staged
+    CUDA == Triton == k1_fast on 2 rows of 3 fine DMs (k1_fast == k1_twin is
+    proven above)."""
     _op, vm, inp = _map("2x-baselines-ns4-cint4")
     csr = inp.csr
-    if support is not None:
+    try:
+        from dsart.x2.search.owner_kernel import OwnerKernel, owner_csr
+    except ImportError:
+        owner_csr = None
+    if support is not None and owner_csr is not None:
+        csr = owner_csr(vm, OwnerKernel("kb", *support))[0]
+        assert csr.ent_weight is not None and csr.max_entries > 64
+    elif support is not None:
         N = csr.n_grid
         cells = [np.asarray(sv.cell_row, np.int64) * N + np.asarray(sv.cell_col, np.int64)
                  for sv in vm.streams]
