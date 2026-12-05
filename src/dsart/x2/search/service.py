@@ -873,6 +873,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     okern, ann_mode, kb_notes = effective_kbring(op, okern, a.annulus)
     for note in kb_notes:
         _LOG.warning("x2 %s", note)
+    a.owner_kernel_requested, a.owner_kernel = a.owner_kernel, okern   # psr tap: the EFFECTIVE kernel
     try:
         cfg = engine_config_from_args(
             a, backend="gpu", fft_mode=a.fft_mode,

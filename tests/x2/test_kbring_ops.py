@@ -309,13 +309,21 @@ def test_main_annulus_failure_runs_the_box_search(wired):
     assert all(v.annulus is None for v in c["inputs"].values())
 
 
-def test_main_gridded_rollback_ignores_kb_and_annulus(wired):
-    run, _ = wired
+def test_main_gridded_rollback_ignores_kb_and_annulus(wired, monkeypatch):
+    run, calls = wired
+    real = xs.engine_config_from_args
+
+    def spy(a, **base):
+        calls["args"] = a
+        return real(a, **base)
+    monkeypatch.setattr(xs, "engine_config_from_args", spy)
     argv = list(REQ)
     argv[argv.index(PROD)] = GRID
     c = run(argv + ["--owner-kernel", "kb", "--annulus", "shadow"])
     assert c["build_dm_inputs"] == ("VM", GRID, NEAREST)
     assert "build_annulus_inputs" not in c and c["cfg"].annulus_mode == "off"
+    # the psr tap reads a.owner_kernel: it must get the EFFECTIVE kernel, not the request
+    assert c["args"].owner_kernel == NEAREST and c["args"].owner_kernel_requested == "kb"
 
 
 def test_main_refuses_kb_this_build_cannot_run(wired, monkeypatch):
