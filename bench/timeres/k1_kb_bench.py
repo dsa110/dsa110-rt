@@ -7,9 +7,11 @@ map (ns4-cint4, fold auto) at the production plan's tier-A and tier-B DM
 shapes (the worst half's DMs: ``n_fdm``, ``shifts``), for
 
 * ``nearest``: today's CSR (``ent_weight=None``);
-* ``kb1.5`` / ``kb1.75``: SYNTHETIC KB CSRs (``csr.synthetic_kb_entries``:
+* ``kb1.5`` / ``kb1.75``: the production KB CSRs (``owner_kernel.owner_csr``,
+  MAP's builder, fixed-shape weights) when the tree has it;
+* ``synkb1.5`` / ``synkb1.75``: SYNTHETIC KB CSRs (``csr.synthetic_kb_entries``:
   each value at its nearest cell + a uniform sub-cell offset, spread with
-  separable KB weights; the MAP item's real builder supersedes them);
+  separable KB weights);
 
 and every K1 variant given (``--variants``). Each timing is checked bit for
 bit against ``cpu_fast.k1_fast`` on a 2-row x 3-fine-DM subset.
@@ -65,21 +67,33 @@ def _inputs(fid: str, dec: float):
     return op, vm, inp
 
 
-def _csrs(vm, inp, kinds, seed=0) -> dict:
+def _csrs(vm, inp, kinds, seed=0, fold="auto") -> dict:
+    """``nearest`` / ``kbX``: the production builders (``owner_kernel.owner_csr``:
+    today's CSR and MAP's ``build_kb_csr``, fixed-shape KB weights); ``synkbX``:
+    the SYNTHETIC footprints (``csr.synthetic_kb_entries``), for trees without
+    the MAP builder (``kbX`` falls back to them, labelled ``synkbX``)."""
     from dsart.x2.search.csr import csr_from_entries, synthetic_kb_entries
 
+    try:
+        from dsart.x2.search.owner_kernel import NEAREST, OwnerKernel, owner_csr
+    except ImportError:                                  # pre-MAP tree
+        owner_csr = None
     N = inp.csr.n_grid
     cells = [np.asarray(sv.cell_row, np.int64) * N + np.asarray(sv.cell_col, np.int64)
              for sv in vm.streams]
     out = {}
     for k in kinds:
         if k == "nearest":
-            out[k] = inp.csr
+            out[k] = owner_csr(vm, NEAREST, fold=fold)[0] if owner_csr else inp.csr
             continue
-        x = float(k[2:])
+        x = float(k.replace("syn", "")[2:])
+        if k.startswith("kb") and owner_csr is not None:
+            out[k] = owner_csr(vm, OwnerKernel("kb", x, x), fold=fold)[0]
+            continue
         st, va, ce, wt = synthetic_kb_entries(cells, n_grid=N, support=(x, x), seed=seed)
-        out[k] = csr_from_entries(st, va, ce, wt, n_values=[len(c) for c in cells], n_grid=N,
-                                  fold=inp.csr.fold, extra_id=f"synthetic-kb{x}")
+        f = inp.csr.fold if fold == "auto" else fold
+        out[f"synkb{x:g}"] = csr_from_entries(st, va, ce, wt, n_values=[len(c) for c in cells],
+                                              n_grid=N, fold=f, extra_id=f"synthetic-kb{x}")
     return out
 
 
@@ -106,6 +120,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dec", type=float, default=71.63)
     ap.add_argument("--csr", default="nearest,kb1.5,kb1.75")
     ap.add_argument("--variants", default="staged")
+    ap.add_argument("--fold", default="auto", help="owner CSR fold: auto | col | row")
     ap.add_argument("--fdm-per-pass", type=int, default=24)
     ap.add_argument("--n-t", type=int, default=64)
     ap.add_argument("--reps", type=int, default=30)
@@ -124,8 +139,8 @@ def main(argv=None) -> int:
     t0 = time.time()
     op, vm, inp = _inputs(a.format, a.dec)
     wh, oplan, specs = _tier_specs(a.plan, op)
-    csrs = _csrs(vm, inp, [k for k in a.csr.split(",") if k])
-    kb_keys = [k for k in csrs if k.startswith("kb")]
+    csrs = _csrs(vm, inp, [k for k in a.csr.split(",") if k], fold=a.fold)
+    kb_keys = [k for k in csrs if "kb" in k]
     for eps in [float(e) for e in a.drop_eps.split(",") if e]:
         for k in kb_keys:
             if True:
@@ -195,7 +210,8 @@ def main(argv=None) -> int:
                         exact = None                        # a cost reference only
                     ms = _cuda_ms(run, reps=a.reps)
                     us = 1e3 * ms / (F * n_t)
-                    r = dict(csr=ck, tier=tier, variant=var, n_fdm=F, hop=int(spec.hop),
+                    r = dict(csr=ck, fold=csr.fold, tier=tier, variant=var, n_fdm=F,
+                             hop=int(spec.hop),
                              n_entries=summ["n_entries"], n_active=summ["n_active"],
                              max_entries=summ["max_entries"], us_per_image=round(us, 4),
                              ns_per_entry_image=round(1e3 * us / summ["n_entries"], 4),
