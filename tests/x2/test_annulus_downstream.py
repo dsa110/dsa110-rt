@@ -116,13 +116,58 @@ def test_c2_build_request_keeps_an_annulus_peak_pixel():
     a negative pixel, so no request was sent at all)."""
     from dsart.coinc.wire import CutoutRequest as WireReq
 
-    for lp, mp in ((-40, 300), (300, 5), (-1, 200), (128, -230)):
+    for lp, mp in ((-40, 300), (300, 5), (-1, 200), (128, -230), (-1, -1)):
         req = WireReq(event_name="261205annw", request_id=1, t_peak_ext=2000, t0_ext=1744,
                       n_t=512, flags=1, l_pix=lp, m_pix=mp, l_rad=0.04, m_rad=-0.02)
         req.validate()
-        assert req.has_pixel
+        assert req.has_pixel and not req.is_manual
+    # "no pixel" is the MANUAL flag, never the value
     assert not WireReq(event_name="261205annx", request_id=1, t_peak_ext=2000, t0_ext=1744,
-                       n_t=512, flags=1).has_pixel                  # MANUAL sentinel
+                       n_t=512, flags=1 | 8).has_pixel
+
+
+def test_minus_one_minus_one_is_an_annulus_pixel_end_to_end():
+    """(-1, -1) = beam offsets (-129, -129): inside the 230-px disc, outside the box, so
+    a real annulus candidate can sit there. C2's request for it must carry the pixel
+    (``has_pixel``), the search side must re-centre on it (not treat it as MANUAL), and
+    only the MANUAL flag means "no pixel"."""
+    from dsart.coinc.wire import CUTOUT_FLAG_CUTOUT, CUTOUT_FLAG_MANUAL
+    from dsart.coinc.wire import CutoutRequest as WireReq
+    from dsart.x2.search.annulus import R10_PX
+
+    off = -1 - N // 2
+    assert off * off * 2 <= R10_PX ** 2 and not (-125 <= off <= 124)
+    req = WireReq(event_name="261205anny", request_id=1, t_peak_ext=2000, t0_ext=1744,
+                  n_t=512, flags=CUTOUT_FLAG_CUTOUT, l_pix=-1, m_pix=-1,
+                  l_rad=CELL * off, m_rad=CELL * off)
+    req.validate()
+    assert req.has_pixel and not req.is_manual
+    from dsart.x2.search.cutout_service import decode_request
+    got = decode_request(_encode(req))
+    assert (got.l_pix, got.m_pix) == (-1, -1) and not got.is_manual
+    man = replace(req, flags=CUTOUT_FLAG_CUTOUT | CUTOUT_FLAG_MANUAL)
+    assert man.is_manual and not man.has_pixel
+
+
+def test_plotter_labels_manual_by_flag_not_by_pixel_value():
+    from dsart.coinc import plotter_cutouts as PC
+    from dsart.coinc.wire import CUTOUT_FLAG_CUTOUT, CUTOUT_FLAG_MANUAL
+
+    class _Cut:
+        def __init__(self, flags):
+            self.flags = flags
+
+        def scalar(self, key):
+            if key != "request_flags":
+                raise KeyError(key)
+            return self.flags
+    assert PC._is_manual(_Cut(CUTOUT_FLAG_CUTOUT | CUTOUT_FLAG_MANUAL))
+    assert not PC._is_manual(_Cut(CUTOUT_FLAG_CUTOUT))
+
+    class _Old:
+        def scalar(self, key):
+            raise KeyError(key)
+    assert not PC._is_manual(_Old())
 
 
 def test_sidereal_veto_matches_annulus_positions():

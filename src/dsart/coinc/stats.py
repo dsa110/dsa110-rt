@@ -16,6 +16,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .annulus_policy import is_annulus
 from .window import WindowEntry
 
 __all__ = [
@@ -41,6 +42,14 @@ class ClusterStats:
     dm_median: float
     dm_iqr: float
 
+    #: Cluster position. The member median for a box-only cluster; the PEAK
+    #: (max-S/N) member's (l, m) for any cluster with a fan-beam annulus member
+    #: (ANNULUS_FLAG). Mixed box + annulus: the two positions of one
+    #: time-coincident cluster are unrelated pixels (an annulus source and its
+    #: box alias, or a box source and an annulus ghost) and their median is a
+    #: position no member has. Annulus-only: a half's C1 cap keeps its 2
+    #: brightest, which can be the source and a fan-beam sidelobe -- the median
+    #: of two is their midpoint.
     l_median: float
     m_median: float
     lm_diag_rad: float
@@ -122,6 +131,10 @@ def compute_stats(
 
     peak_idx = int(np.argmax(snrs))
     peak = members[peak_idx]
+    if any(is_annulus(m) for m in members):
+        l_pos, m_pos = float(peak.l_rad), float(peak.m_rad)
+    else:
+        l_pos, m_pos = float(np.median(ls)), float(np.median(ms))
 
     # Quartile helpers — numpy.quantile is well-defined for small arrays.
     q1 = float(np.quantile(dms, 0.25)) if len(dms) >= 2 else float(dms[0])
@@ -153,8 +166,8 @@ def compute_stats(
         dm_max=float(dms.max()),
         dm_median=dm_med,
         dm_iqr=q3 - q1,
-        l_median=float(np.median(ls)),
-        m_median=float(np.median(ms)),
+        l_median=l_pos,
+        m_median=m_pos,
         lm_diag_rad=float(
             math.hypot(ls.max() - ls.min(), ms.max() - ms.min()),
         ),
