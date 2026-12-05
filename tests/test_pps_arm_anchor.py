@@ -95,7 +95,10 @@ def _orch(store) -> RtOrchestrator:
     o = object.__new__(RtOrchestrator)
     o._store = store
     o._armed_at = None
-    o._send_utc_udp = lambda payload: None
+    o._send_utc_udp = lambda payload, ports=None: None
+    # The capture-arm confirmation reads the host's real /dev/shm; keep
+    # these anchor tests off it (covered in test_dsart_rt_arm_confirm.py).
+    o._confirm_utc_start = lambda seq, payload: None
     return o
 
 

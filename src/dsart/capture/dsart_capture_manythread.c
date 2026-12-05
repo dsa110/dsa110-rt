@@ -473,7 +473,19 @@ void stats_thread(void *arg)
  *
  * The orchestrator (dsart_rt.py::_verb_utc_start) sends these by
  * routing the legacy `utc_start` etcd verb to UDP 127.0.0.1:<cPort>.
- * Format is unchanged from upstream. */
+ * Format is unchanged from upstream.
+ *
+ * DSART (2026-12-05): the socket is bound ONCE and kept for the
+ * process lifetime. The previous loop closed and re-bound it after
+ * every message and every 500 ms idle timeout; a datagram arriving
+ * while it was unbound got ICMP port-unreachable, and one arriving
+ * between recvfrom()'s last queue check and close() was discarded
+ * with the socket. Both captures on a node go deaf at the SAME instant:
+ * the kernel rounds the 500 ms SO_RCVTIMEO to a 512 ms timer-wheel
+ * slot on a common 32 ms grid, so captures started together wake on
+ * the same tick (measured on n03: P(cap_b deaf | cap_a deaf) = 0.83).
+ * That is how both n10 captures missed UTC_START-6493796012 at the
+ * 10:57 UTC 2026-12-05 arm (docs/x2/gridkern/RESULTS.md §6.1). */
 void control_thread(void *arg)
 {
     (void)arg;
@@ -500,51 +512,58 @@ void control_thread(void *arg)
 
     int fd = -1;
     struct sockaddr_storage src_addr;
-    socklen_t src_addr_len = sizeof(src_addr);
+    socklen_t src_addr_len;
     char *endptr;
 
-    syslog(LOG_INFO, "control_thread: created socket on port %d", port);
-
     while (!quit_threads) {
-        fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
         if (fd < 0) {
-            syslog(LOG_ERR, "control_thread: socket() failed: %s",
-                   strerror(errno));
-            sleep(1);
-            continue;
-        }
-        if (bind(fd, res->ai_addr, res->ai_addrlen) < 0) {
-            syslog(LOG_ERR, "control_thread: bind(%d) failed: %s",
-                   port, strerror(errno));
-            close(fd);
-            sleep(1);
-            continue;
-        }
-        /* DSART: SO_RCVTIMEO so the thread wakes up periodically and
-         * gets a chance to observe quit_threads on shutdown. Without
-         * this the join() hangs forever on SIGTERM. 500 ms is a
-         * good balance between shutdown latency and idle wakeups. */
-        struct timeval rcv_to;
-        rcv_to.tv_sec  = 0;
-        rcv_to.tv_usec = 500 * 1000;
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
-                       &rcv_to, sizeof(rcv_to)) != 0) {
-            syslog(LOG_WARNING,
-                   "control_thread: setsockopt(SO_RCVTIMEO) failed: %s",
-                   strerror(errno));
+            fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+            if (fd < 0) {
+                syslog(LOG_ERR, "control_thread: socket() failed: %s",
+                       strerror(errno));
+                sleep(1);
+                continue;
+            }
+            if (bind(fd, res->ai_addr, res->ai_addrlen) < 0) {
+                syslog(LOG_ERR, "control_thread: bind(%s:%d) failed: %s",
+                       iP, port, strerror(errno));
+                close(fd);
+                fd = -1;
+                sleep(1);
+                continue;
+            }
+            /* DSART: SO_RCVTIMEO so the thread wakes up periodically
+             * and gets a chance to observe quit_threads on shutdown.
+             * Without this the join() hangs forever on SIGTERM. The
+             * timeout no longer touches the socket (it stays bound). */
+            struct timeval rcv_to;
+            rcv_to.tv_sec  = 0;
+            rcv_to.tv_usec = 500 * 1000;
+            if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                           &rcv_to, sizeof(rcv_to)) != 0) {
+                syslog(LOG_WARNING,
+                       "control_thread: setsockopt(SO_RCVTIMEO) failed: %s",
+                       strerror(errno));
+            }
+            syslog(LOG_INFO,
+                   "control_thread: bound %s:%d (kept bound for the "
+                   "process lifetime)", iP, port);
         }
         /* DSART: full bufsize zero, not sizeof(char*) = 8. */
         memset(buffer, '\0', (size_t)bufsize);
+        src_addr_len = sizeof(src_addr);
         ssize_t ct = recvfrom(fd, buffer, (size_t)(bufsize - 1), 0,
                               (struct sockaddr *)&src_addr, &src_addr_len);
         if (ct < 0) {
             int errsv = errno;
-            close(fd);
-            if (errsv == EAGAIN || errsv == EWOULDBLOCK) {
-                continue;  /* idle timeout; loop to re-check quit_threads */
+            if (errsv == EAGAIN || errsv == EWOULDBLOCK || errsv == EINTR) {
+                continue;  /* idle timeout / signal; re-check quit_threads */
             }
+            /* Keep the socket: a transient error must not open a deaf
+             * window. Back off so a persistent error cannot spin. */
             syslog(LOG_WARNING, "control_thread: recvfrom failed: %s",
                    strerror(errsv));
+            usleep(100 * 1000);
             continue;
         }
         buffer[ct] = '\0';
@@ -556,7 +575,6 @@ void control_thread(void *arg)
         char *val = strtok_r(rest, "-", &rest);
         if (cmd == NULL || val == NULL) {
             syslog(LOG_WARNING, "control_thread: malformed message %s", buffer);
-            close(fd);
             continue;
         }
         syslog(LOG_INFO,
@@ -605,9 +623,9 @@ void control_thread(void *arg)
             syslog(LOG_NOTICE,
                    "control_thread: ARMED UTC_STOP=%" PRIu64, UTC_STOP);
         }
-        close(fd);
     }
 
+    if (fd >= 0) close(fd);
     free(buffer);
     if (res) freeaddrinfo(res);
     syslog(LOG_INFO, "control_thread: exiting");

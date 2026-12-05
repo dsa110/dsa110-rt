@@ -1458,6 +1458,41 @@ def control_system_state():
     return jsonify(st)
 
 
+@app.route("/control/arm_check", methods=["GET"])
+def control_arm_check():
+    """Post-arm verification (docs/x2/gridkern/RESULTS.md §6.1, §9 item 5).
+
+    Read-only. Both captures on every corr node writing for the current arm
+    seq, and every search DM at full fan-in (sampled ``samples`` times,
+    ``interval_s`` apart; ~4 s with the defaults). ``verdict`` is one of
+    pass / warn / fail / pending / idle; see ``arm_check.py``. Query params:
+    ``samples`` (1-10), ``interval_s`` (0.5-5), ``settle_s`` (0-600).
+    """
+    import arm_check                                               # local
+
+    def _num(name: str, default: float, lo: float, hi: float) -> float:
+        try:
+            v = float(request.args.get(name, default))
+        except (TypeError, ValueError):
+            v = default
+        return min(hi, max(lo, v))
+
+    try:
+        res = arm_check.check_post_arm(
+            control_store,
+            samples=int(_num("samples", arm_check.DEFAULT_SAMPLES, 1, 10)),
+            interval_s=_num("interval_s", arm_check.DEFAULT_INTERVAL_S, 0.5, 5.0),
+            settle_s=_num("settle_s", arm_check.DEFAULT_SETTLE_S, 0.0, 600.0),
+        )
+    except Exception as exc:                                       # noqa: BLE001
+        LOG.exception("arm_check failed")
+        return jsonify({
+            "ok": False, "verdict": "error",
+            "summary": f"arm check failed: {type(exc).__name__}: {exc}",
+        }), 200
+    return jsonify(res)
+
+
 def _control_json_or_error(handler, **kwargs):
     """Wrap a control_store helper, converting exceptions into a
     JSON error payload + audit row so the UI doesn't blow up on a

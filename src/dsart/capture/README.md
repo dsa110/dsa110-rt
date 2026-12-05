@@ -12,7 +12,7 @@ fleet-deploy lifecycle.
 
 | File | Upstream | dsart changes |
 |---|---|---|
-| `dsart_capture_manythread.c` | `dsaX_capture_manythread.c` | (1) `recvmmsg(64)` batch receive in `recv_thread`; (2) deterministic arming (legacy auto-arm gated behind `DSART_CAPTURE_LEGACY_AUTOARM=1`); (3) explicit `SO_RCVBUF=256 MiB` + read-back; (4) POSIX-shm mon publisher; (5) bug-fixes (`return EXIT_FAILURE` from `void` thread function -> `pthread_exit(NULL)`; `memset(buf, 0, sizeof(buf))` where `buf` is a `char *` -> proper `bufsize`). |
+| `dsart_capture_manythread.c` | `dsaX_capture_manythread.c` | (1) `recvmmsg(64)` batch receive in `recv_thread`; (2) deterministic arming (legacy auto-arm gated behind `DSART_CAPTURE_LEGACY_AUTOARM=1`); (3) explicit `SO_RCVBUF=256 MiB` + read-back; (4) POSIX-shm mon publisher; (5) bug-fixes (`return EXIT_FAILURE` from `void` thread function -> `pthread_exit(NULL)`; `memset(buf, 0, sizeof(buf))` where `buf` is a `char *` -> proper `bufsize`); (6) the UDP control socket is bound once for the process lifetime (2026-12-05; it used to close + re-bind after every message and every 500 ms idle timeout, which dropped a `UTC_START` landing in the gap, on both captures of a node at once). |
 | `dsart_capture_manythread.h` | `dsaX_capture_manythread.h` | renamed types (`dsaX_*` -> `dsart_*`); pruned to symbols actually used. |
 | `dsart_capture_def.h` | subset of `dsaX_def.h` | only the SNAP wire-format + topology constants this binary references. |
 | `dsart_capture_mon.{h,c}` | (new) | POSIX-shm mon publisher consumed by the Python sidecar `control.py`. |
@@ -50,6 +50,10 @@ The legacy `UTC_START-<seq>` / `UTC_STOP-<seq>` UDP control messages
 are unchanged. dsart-rt routes the etcd `utc_start` / `utc_stop`
 verbs through `dsart_rt._send_utc_udp` to the binary's control
 thread on ports 11223 (cap_a / dada) and 11224 (cap_b / eada).
+After each `UTC_START` the orchestrator reads both captures' mon shm
+(`utc_start_specnum`, `arm_state`) and re-sends the poke to any capture
+that has not echoed the seq (`dsart_rt._confirm_utc_start`; outcome at
+`/mon/corr_rt/<n>/arm_verify`).
 
 ## Environment overrides
 
