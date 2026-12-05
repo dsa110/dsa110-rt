@@ -3461,7 +3461,10 @@ def control_update_dsart_post():
 
     # Per-host timeout × 4 ssh calls / max_workers across 20 hosts is
     # well under the spec's 60 s synchronous-response ceiling at the
-    # default max_workers=8.
+    # default max_workers=8. The post-pull C-extension rebuild (step 7)
+    # is a sub-second no-op unless the pull changed transport C
+    # sources; then it adds ~10-30 s per host (3 waves of 8), so an
+    # apply that ships C can take a minute or two.
     return _control_json_or_error(
         fleet_update.update_fleet,
         dry_run=dry_run,

@@ -392,7 +392,11 @@
                 use <code>git reset --hard origin/&lt;branch&gt;</code>
                 (discards local edits on the node). Apply requires the
                 literal text <code>update_dsart</code> in the confirm box;
-                dry run does not.
+                dry run does not. After the pull each node runs
+                <code>tools/ops/rebuild_c_ext.sh</code>, which rebuilds only
+                the transport C extensions whose sources changed (shown in the
+                <em>C ext</em> column); running services keep the old build
+                until their next restart.
             </div>
             <div id="resp-update-dsart" class="response"></div>
         </form>
@@ -2857,6 +2861,7 @@ async function submitUpdateDsart(ev, dryRun) {
             "<span class='err'>n_failed=" + s.n_failed + "</span> | " +
             "n_dirty=" + s.n_dirty + " | " +
             "n_changed=" + s.n_changed + " | " +
+            "n_c_rebuilt=" + (s.n_c_rebuilt === undefined ? "-" : s.n_c_rebuilt) + " | " +
             "dry_run=" + s.dry_run + " | " +
             "force=" + s.force + " | " +
             "branch=" + (s.branch || "per-host") +
@@ -2874,6 +2879,9 @@ async function submitUpdateDsart(ev, dryRun) {
                   h.dirty_files.join(", ").replace(/</g, "&lt;").slice(0, 80) +
                   "</span>"
                 : "-";
+            const cextTxt = h.c_ext
+                ? String(h.c_ext).replace(/</g, "&lt;").slice(0, 120)
+                : "-";
             const errTxt = h.error
                 ? "<span class='err'>" + String(h.error).replace(/</g, "&lt;").slice(0, 120) + "</span>"
                 : "-";
@@ -2885,6 +2893,7 @@ async function submitUpdateDsart(ev, dryRun) {
                 "<td><code>" + postShort + "</code></td>" +
                 "<td>" + changedTxt + "</td>" +
                 "<td>" + dirtyTxt + "</td>" +
+                "<td>" + cextTxt + "</td>" +
                 "<td>" + errTxt + "</td>" +
                 "</tr>";
         });
@@ -2892,7 +2901,7 @@ async function submitUpdateDsart(ev, dryRun) {
             "<thead><tr>" +
             "<th>host</th><th>ok</th><th>branch</th>" +
             "<th>pre</th><th>post</th><th>changed</th>" +
-            "<th>dirty</th><th>error</th>" +
+            "<th>dirty</th><th>C ext</th><th>error</th>" +
             "</tr></thead><tbody>" + rows + "</tbody></table>";
     }
     respEl.innerHTML = html;

@@ -86,12 +86,14 @@ def _completed(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.Co
 
 
 def _classify_remote(remote: str) -> str:
-    """Bucket a remote-command string into one of the four step kinds
-    so tests can target a precise response per step.
+    """Bucket a remote-command string into one of the step kinds so
+    tests can target a precise response per step.
     """
     # Order matters: 'git fetch' must be classified before 'git reset'
     # because the reset command also contains 'origin/' but never
     # 'git fetch'.
+    if "rebuild_c_ext" in remote:
+        return "step7_c_ext"
     if "git status --porcelain" in remote:
         return "step1_prestate"
     if "git fetch" in remote:
@@ -170,6 +172,9 @@ CLEAN_FETCH = _completed(0, "", "")
 CLEAN_PULL = _completed(0, "Already up to date.\n", "")
 CLEAN_POST_SAME = _completed(0, "abc123abc123\n", "")
 CLEAN_POST_NEW = _completed(0, "def456def456\n", "")
+C_EXT_UP_TO_DATE = _completed(
+    0, "rebuild_c_ext: up-to-date (.cpython-311-x86_64-linux-gnu.so)\n", "",
+)
 
 
 def _wire_clean_host(fr: FakeSubprocessRunner, host: str, *,
@@ -180,6 +185,7 @@ def _wire_clean_host(fr: FakeSubprocessRunner, host: str, *,
         "step5_pull": CLEAN_PULL,
         "step5_reset": _completed(0, "HEAD is now at " + post_sha, ""),
         "step6_postsha": _completed(0, post_sha + "\n", ""),
+        "step7_c_ext": C_EXT_UP_TO_DATE,
     })
 
 
@@ -227,8 +233,9 @@ class TestPerHostHappyPath:
         assert res["branch"] == "m7/c1c2-coincidencer"
         assert res["dirty_files"] == []
         assert res["error"] is None
-        # 4 ssh calls in the happy apply path.
-        assert len(fr.calls) == 4
+        # 5 ssh calls in the happy apply path (step 7 = C rebuild hook).
+        assert len(fr.calls) == 5
+        assert res["c_ext"].startswith("up-to-date")
         cmds = fr.all_commands()
         assert any("git pull --ff-only origin m7/c1c2-coincidencer" in c for c in cmds)
         # No reset on the apply-clean path.
@@ -254,6 +261,9 @@ class TestPerHostHappyPath:
         # Pin: dry_run NEVER calls git pull or git reset.
         assert not any("git pull" in c for c in cmds)
         assert not any("git reset" in c for c in cmds)
+        # ... nor the C rebuild (nothing was pulled).
+        assert not any("rebuild_c_ext" in c for c in cmds)
+        assert res["c_ext"] is None
 
     def test_branch_detection_from_host(self):
         """branch=None → uses the branch git reports per-host."""
@@ -448,6 +458,106 @@ class TestPerHostErrorSurfaces:
             )
         assert res["ok"] is False
         assert "git_update_failed" in res["error"]
+
+
+# ---------------------------------------------------------------------------
+# _per_host_update — step 7: post-pull C-extension rebuild hook
+# ---------------------------------------------------------------------------
+
+
+class TestCExtRebuildHook:
+    def _apply(self, fr):
+        with mock.patch.object(subprocess, "run", side_effect=fr):
+            return fleet_update._per_host_update(
+                "n03.pro.pvt", dry_run=False, force=False, branch=None,
+            )
+
+    def test_runs_after_post_sha_from_checkout(self):
+        fr = FakeSubprocessRunner()
+        _wire_clean_host(fr, "n03.pro.pvt", post_sha="def456def456")
+        res = self._apply(fr)
+        cmds = fr.all_commands()
+        assert _classify_remote(cmds[-1]) == "step7_c_ext"
+        assert _classify_remote(cmds[-2]) == "step6_postsha"
+        assert cmds[-1].startswith(f"cd {fleet_update.REMOTE_CHECKOUT_PATH} && ")
+        assert fleet_update.REBUILD_C_EXT_SCRIPT in cmds[-1]
+        assert res["ok"] is True and res["error"] is None
+
+    def test_rebuilt_summary_reported_and_counted(self, fake_store_pair):
+        cs, _ = fake_store_pair
+        fr = FakeSubprocessRunner()
+        for h in ("nA", "nB"):
+            _wire_clean_host(fr, h, post_sha="def456def456")
+        fr.set_host_step("nA", "step7_c_ext", _completed(
+            0,
+            "some compiler chatter\n"
+            "rebuild_c_ext: rebuilt _recv_ring _recv_epoll[2 proc keep old "
+            "until restart] (_recv_ring(recv_ring.c newer) "
+            "_recv_epoll(recv_ring.c newer))\n",
+            "",
+        ))
+        with mock.patch.object(subprocess, "run", side_effect=fr):
+            out = fleet_update.update_fleet(
+                cs, dry_run=False, hosts=["nA", "nB"], max_workers=2, user="ops",
+            )
+        by = {r["host"]: r for r in out["hosts"]}
+        assert by["nA"]["c_ext"].startswith("rebuilt _recv_ring _recv_epoll")
+        assert by["nB"]["c_ext"].startswith("up-to-date")
+        assert out["ok"] is True
+        assert out["summary"]["n_c_rebuilt"] == 1
+
+    def test_failed_rebuild_fails_the_host_but_keeps_post_sha(self):
+        fr = FakeSubprocessRunner()
+        _wire_clean_host(fr, "n03.pro.pvt", post_sha="def456def456")
+        fr.set_host_step("n03.pro.pvt", "step7_c_ext", _completed(
+            1, "rebuild_c_ext: FAILED build (_recv_ring(recv_ring.c newer)); "
+               "old .so left in place\n", "recv_ring.c:12: error: ...",
+        ))
+        res = self._apply(fr)
+        assert res["ok"] is False
+        assert res["error"].startswith("c_ext_rebuild_failed: rc=1")
+        assert res["c_ext"].startswith("FAILED build")
+        assert res["post_sha"] == "def456def456" and res["changed"] is True
+
+    def test_timeout_uses_the_longer_rebuild_timeout(self):
+        fr = FakeSubprocessRunner()
+        _wire_clean_host(fr, "n03.pro.pvt")
+        seen = {}
+
+        def _step7(args, **kw):
+            seen["timeout"] = kw.get("timeout")
+            raise subprocess.TimeoutExpired(cmd="ssh", timeout=kw.get("timeout"))
+
+        fr.set_host_step("n03.pro.pvt", "step7_c_ext", _step7)
+        res = self._apply(fr)
+        assert seen["timeout"] == fleet_update.C_EXT_TIMEOUT_S
+        assert seen["timeout"] > fleet_update.DEFAULT_HOST_TIMEOUT_S
+        assert res["ok"] is False
+        assert res["error"] == "c_ext_rebuild_timeout"
+
+    def test_branch_without_script_reports_absent_and_is_ok(self):
+        fr = FakeSubprocessRunner()
+        _wire_clean_host(fr, "n03.pro.pvt")
+        fr.set_host_step("n03.pro.pvt", "step7_c_ext", _completed(
+            0, "rebuild_c_ext: absent (tools/ops/rebuild_c_ext.sh not in this "
+               "checkout)\n", "",
+        ))
+        res = self._apply(fr)
+        assert res["ok"] is True
+        assert res["c_ext"].startswith("absent")
+        # The remote command guards on the script being executable.
+        assert "if [ -x tools/ops/rebuild_c_ext.sh ]" in fr.all_commands()[-1]
+
+    def test_failed_pull_never_rebuilds(self):
+        fr = FakeSubprocessRunner()
+        _wire_clean_host(fr, "n03.pro.pvt")
+        fr.set_host_step(
+            "n03.pro.pvt", "step5_pull",
+            _completed(1, "", "fatal: not possible to fast-forward"),
+        )
+        res = self._apply(fr)
+        assert res["ok"] is False
+        assert not any("rebuild_c_ext" in c for c in fr.all_commands())
 
 
 # ---------------------------------------------------------------------------
