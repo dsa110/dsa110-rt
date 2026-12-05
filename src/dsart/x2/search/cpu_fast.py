@@ -9,9 +9,9 @@ offline replays and CPU end-to-end runs (promoted from I1's ``i1_util``):
 
 * :func:`k1_fast` -- BIT-EXACT with ``k1_twin``: every stream's rows are
   decoded once with the twin's fp32 operations ``((code + off) * c_v) *
-  w_v`` (with an owner-kernel CSR, ``csr.ent_weight``: ``(code + off) *
-  c_v`` once, then ``x W_e`` per entry, ``W_e = fl32(w_v * w_e)`` -- the
-  twin's two roundings); per fine DM each CSR entry's shifted window is a contiguous slice
+  w_v`` (with an owner-kernel CSR, ``csr.ent_weight``: ``code + off``
+  once, then ``x K_e`` per entry, ``K_e = fl32(fl32(c_v * w_v) * w_e)`` --
+  the twin's KB decode); per fine DM each CSR entry's shifted window is a contiguous slice
   (a sliding-window view, gathered by (entry, offset)); the accumulation
   runs over entry position ``j`` in CSR order exactly as the twin (cells
   without a ``j``-th entry are skipped: the twin adds ``+0.0`` to an
@@ -73,7 +73,7 @@ def k1_fast(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr, shifts: n
     smax = sh.max(axis=0)
     n_u = n_t + int((smax - sh.min(axis=0)).max(initial=0))
     # decoded window per stream: absolute row t_lo - smax[s] + u, u < n_u
-    # (owner-kernel CSR: the first rounding only; x W_e per entry below)
+    # (owner-kernel CSR: code + off only; x K_e per entry below)
     xr = np.empty((S, V, n_u), np.float32)
     xi = np.empty((S, V, n_u), np.float32)
     for s in range(S):
@@ -83,12 +83,12 @@ def k1_fast(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr, shifts: n
             xr[s] = ((c[..., 0].astype(np.float32) + off) * cv[s][:, None]) * wv[s][:, None]
             xi[s] = ((c[..., 1].astype(np.float32) + off) * cv[s][:, None]) * wv[s][:, None]
         else:
-            xr[s] = (c[..., 0].astype(np.float32) + off) * cv[s][:, None]
-            xi[s] = (c[..., 1].astype(np.float32) + off) * cv[s][:, None]
+            xr[s] = c[..., 0].astype(np.float32) + off
+            xi[s] = c[..., 1].astype(np.float32) + off
     win_r = np.lib.stride_tricks.sliding_window_view(xr.reshape(S * V, n_u), n_t, axis=1)
     win_i = np.lib.stride_tricks.sliding_window_view(xi.reshape(S * V, n_u), n_t, axis=1)
     tabs = _k1_tables(csr, V)
-    wflat = wv.reshape(-1)
+    cvf, wflat = cv.reshape(-1), wv.reshape(-1)
     k = (np.float32(0.5) * csr.sign)[None, None, :]
     out = np.empty((F, n_t, n_act), np.complex64)
     for f in range(F):
@@ -101,9 +101,9 @@ def k1_fast(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr, shifts: n
                 acc_re[cells] += win_r[col, oe]
                 vim = win_i[col, oe]
             else:
-                W = (wflat[col] * ew[e])[:, None]                    # W_e = fl32(w_v * w_e)
-                acc_re[cells] += win_r[col, oe] * W
-                vim = win_i[col, oe] * W
+                K = ((cvf[col] * wflat[col]) * ew[e])[:, None]       # K_e
+                acc_re[cells] += win_r[col, oe] * K
+                vim = win_i[col, oe] * K
             vim[cj] = -vim[cj]
             acc_im[cells] += vim
         re = acc_re.T[None] * k

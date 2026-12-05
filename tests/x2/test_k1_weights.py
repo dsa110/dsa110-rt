@@ -158,7 +158,11 @@ def test_160_entries_per_cell():
     assert _eq(k1_staged_twin(codes, **kw), want)
 
 
-def test_unit_weights_are_todays_decode_bit_for_bit():
+def test_nearest_is_todays_decode_and_unit_weights_agree():
+    """``ent_weight=None`` is today's decode (two roundings, bit for bit with
+    the original CSR arrays); unit KB weights give the KB decode
+    ``(code + off) * fl32(c_v * w_v)``, within one fp32 rounding per value of
+    it, and every twin agrees with every other bit for bit on both."""
     rng = np.random.default_rng(2)
     N, S, V = 16, 5, 30
     cells = _cells(rng, N, S, V, heavy=True)
@@ -169,10 +173,12 @@ def test_unit_weights_are_todays_decode_bit_for_bit():
     cv = rng.uniform(0.05, 0.4, size=(S, V)).astype(np.float32)
     wv = np.sqrt(rng.integers(1, 4000, size=(S, V)).astype(np.float64)).astype(np.float32)
     shifts = rng.integers(0, 30, size=(4, S)).astype(np.int32)
-    for fn in (k1_twin, k1_fast, k1_staged_twin):
-        a = fn(codes, c_v=cv, offset=0.0, csr=csr0, shifts=shifts, t_lo=60, n_t=40, w_v=wv)
-        b = fn(codes, c_v=cv, offset=0.0, csr=csr1, shifts=shifts, t_lo=60, n_t=40, w_v=wv)
-        assert _eq(a, b), fn.__name__
+    kw = dict(c_v=cv, offset=0.0, shifts=shifts, t_lo=60, n_t=40, w_v=wv)
+    a0, b0 = k1_twin(codes, csr=csr0, **kw), k1_twin(codes, csr=csr1, **kw)
+    for fn in (k1_fast, k1_staged_twin):
+        assert _eq(fn(codes, csr=csr0, **kw), a0), fn.__name__
+        assert _eq(fn(codes, csr=csr1, **kw), b0), fn.__name__
+    assert np.max(np.abs(a0 - b0)) <= 1e-5 * np.max(np.abs(a0))
 
 
 def test_weighted_decode_vs_float64():

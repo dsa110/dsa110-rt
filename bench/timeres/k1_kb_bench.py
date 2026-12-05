@@ -168,7 +168,18 @@ def main(argv=None) -> int:
                         k1_combine(codes, cv, ct, shifts_t, t_lo=2000, n_t=n_t,
                                    offset=inp.offset, w_v=wv, out=uv)
                 else:
-                    kw = {} if var == "staged" else dict(variant=var)
+                    # staged: production default (KB CSR -> k1_staged_kb); staged-legacy:
+                    # the nearest kernel on the same entries (ent_weight stripped: the
+                    # unpacked per-entry path = "without K3b"; not bit-exact for KB);
+                    # staged+mbN: k1_staged_kb with __launch_bounds__ min blocks N
+                    import dsart.x2.search.k1_staged as k1s
+                    var_b, *opts = var.split("+")
+                    k1s.KB_DEFINES = tuple(("K1KB_MINB", int(o[2:])) for o in opts
+                                           if o.startswith("mb"))
+                    kw = {}
+                    if var_b == "staged-legacy":
+                        for p_ in passes:
+                            p_[4]["ent_weight"] = None
 
                     def run():
                         for f0, f1, shp, g, c in passes:
@@ -180,6 +191,8 @@ def main(argv=None) -> int:
                     got = uv[:3, :2].cpu().numpy()
                     exact = bool(np.array_equal(got[..., 0], want.real)
                                  and np.array_equal(got[..., 1], want.imag))
+                    if var == "staged-legacy" and csr.ent_weight is not None:
+                        exact = None                        # a cost reference only
                     ms = _cuda_ms(run, reps=a.reps)
                     us = 1e3 * ms / (F * n_t)
                     r = dict(csr=ck, tier=tier, variant=var, n_fdm=F, hop=int(spec.hop),
@@ -193,7 +206,7 @@ def main(argv=None) -> int:
                 print(json.dumps(r), flush=True)
     if a.out:
         Path(a.out).write_text(json.dumps(dict(rows=rows, worst_half=wh), indent=1))
-    return 0 if all(r.get("bit_exact") for r in rows) else 1
+    return 0 if all(r.get("bit_exact") is not False and "error" not in r for r in rows) else 1
 
 
 if __name__ == "__main__":
