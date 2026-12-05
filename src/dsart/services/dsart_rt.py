@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import glob
 import hashlib
 import json
 import logging
@@ -136,7 +137,99 @@ def compute_pps_armed_mjd(
 
 from dsautils.dsa_store import DsaStore
 
+from dsart.capture import mon_shm
+
 LOG = logging.getLogger("dsart.services.dsart_rt")
+
+# ---------------------------------------------------------------------------
+# Capture arm confirmation (2026-12-05, docs/x2/gridkern/RESULTS.md §6.1)
+# ---------------------------------------------------------------------------
+# A UTC_START poke is one loopback UDP datagram per capture. At the 10:57 UTC
+# 2026-12-05 arm both n10 captures lost theirs (the capture control thread
+# used to close + re-bind its socket on every 500 ms idle timeout, and both
+# captures on a node go deaf at the same instant), and nothing noticed for
+# 16 min. After every poke the orchestrator now reads each capture's mon shm
+# (/dev/shm/dsart-capture-<udp_port>; the control thread stamps the armed seq
+# there the moment it parses the datagram) and re-sends to any port that has
+# not echoed the seq. Re-sending the same UTC_START-<seq> is idempotent.
+
+#: Wait this long for each capture to echo the seq before re-sending (s).
+ARM_CONFIRM_WAIT_S: float = 0.25
+#: Total sends per capture port, including the first (worst case ~1.25 s).
+ARM_CONFIRM_MAX_SENDS: int = 5
+#: Mon-shm poll interval while waiting (s).
+ARM_CONFIRM_POLL_S: float = 0.01
+#: Basename of the capture binary, to count the capture routines we spawned.
+CAPTURE_BINARY_NAME: str = "dsart_capture_manythread"
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if ``pid`` names a live process (ours or another user's)."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def utc_start_echoed(snap: "mon_shm.CaptureMonSnapshot", seq: int) -> bool:
+    """True if a capture's mon snapshot shows it armed for ``seq``.
+
+    The control thread may lift the value into the capture's unwrapped
+    sequence era (``seq + k * 2^35``), so compare modulo the wrap.
+    """
+    return (
+        snap.arm_state in (mon_shm.ArmState.ARMED, mon_shm.ArmState.WRITING)
+        and (int(snap.utc_start_specnum) - int(seq)) % SNAP_SEQ_WRAP == 0
+    )
+
+
+def discover_capture_lanes(
+    control_ports: "tuple[int, ...]",
+) -> "dict[int, mon_shm.MonShm]":
+    """``{control_port: open MonShm}`` for each live capture we poke.
+
+    Scans ``mon_shm._SHM_DIR`` for ``dsart-capture-<udp_port>`` segments
+    and keeps those whose recorded pid is alive and whose control port is
+    one of ``control_ports``. A stale segment left by a SIGKILLed capture
+    (dead pid) is ignored. If two live segments claim one control port the
+    most recently started one wins. The caller closes the handles.
+    """
+    lanes: dict[int, mon_shm.MonShm] = {}
+    started: dict[int, int] = {}
+    pattern = os.path.join(mon_shm._SHM_DIR, "dsart-capture-*")
+    for path in sorted(glob.glob(pattern)):
+        try:
+            udp_port = int(path.rsplit("-", 1)[1])
+        except ValueError:
+            continue
+        try:
+            m = mon_shm.MonShm.open(udp_port)
+        except Exception as exc:                       # noqa: BLE001
+            LOG.debug("capture shm %s not usable: %s", path, exc)
+            continue
+        try:
+            snap = m.snapshot()
+        except Exception as exc:                       # noqa: BLE001
+            LOG.debug("capture shm %s snapshot failed: %s", path, exc)
+            m.close()
+            continue
+        cport = int(snap.control_port)
+        if cport not in control_ports or not _pid_alive(int(snap.pid)):
+            m.close()
+            continue
+        if cport in lanes:
+            if snap.startup_utc_ns <= started[cport]:
+                m.close()
+                continue
+            lanes[cport].close()
+        lanes[cport] = m
+        started[cport] = int(snap.startup_utc_ns)
+    return lanes
 
 # ---------------------------------------------------------------------------
 # Spectral-line (SPL) mode
@@ -607,6 +700,9 @@ class RtOrchestrator:
         # Scoped to this process's lifetime so it bounds session/agent
         # observations without surprising-stopping pre-existing recording.
         self._armed_at: Optional[float] = None
+        # Outcome of the last UTC_START capture-arm confirmation
+        # (see _confirm_utc_start); mirrored into the mon dict.
+        self._last_arm_verify: Optional[dict[str, Any]] = None
         self._obs_cap_cache: tuple[float, int] = (0.0, 0)
         self._stop_evt = threading.Event()
         self._watch_ids: list[int] = []
@@ -953,9 +1049,18 @@ class RtOrchestrator:
 
     def _verb_utc_start(self, val: Any) -> None:
         seq = int(val) if val is not None else 0
-        self._send_utc_udp(f"UTC_START-{seq}")
+        payload = f"UTC_START-{seq}"
+        self._send_utc_udp(payload)
         # operator-integration: arm the observation-time watchdog.
         self._armed_at = time.time()
+        # Confirm every capture took the poke; re-send to any that did not
+        # (2026-12-05 n10 lost arm). Bounded (~1.25 s worst case) and never
+        # allowed to block the arm-record writes below.
+        try:
+            self._confirm_utc_start(seq, payload)
+        except Exception:  # noqa: BLE001
+            LOG.exception("utc_start: capture arm confirmation failed "
+                          "(continuing)")
         # Persist the trigger sequence into the mon namespace.
         #
         # Two keyspaces, two consumer populations:
@@ -1054,6 +1159,8 @@ class RtOrchestrator:
 
     def _verb_utc_stop(self, val: Any) -> None:
         seq = int(val) if val is not None else 0
+        # Not confirmed like UTC_START: the capture binary only stores
+        # UTC_STOP (mon utc_stop_specnum); no recv path acts on it.
         self._send_utc_udp(f"UTC_STOP-{seq}")
         # operator-integration: disarm the observation-time watchdog.
         self._armed_at = None
@@ -1433,18 +1540,174 @@ class RtOrchestrator:
 
     # ---- utc UDP poke -------------------------------------------------
 
-    def _send_utc_udp(self, payload: str) -> None:
+    def _send_utc_udp(
+        self, payload: str, ports: Optional[tuple[int, ...]] = None,
+    ) -> None:
         # Legacy convention (REALTIME_FRB_SEARCH.md §8): UTC_*-<seq>
         # blast to 127.0.0.1:11223 AND :11224 (one port per capture).
         # In junkdb mode there's no listener; the send is still safe
-        # (UDP -> ICMP unreachable is silently dropped).
+        # (UDP -> ICMP unreachable is silently dropped). ``ports``
+        # narrows a re-send to the captures that did not echo.
+        ports = tuple(ports) if ports is not None else tuple(self.utc_udp_ports)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            for port in self.utc_udp_ports:
+            for port in ports:
                 sock.sendto(payload.encode("ascii"), ("127.0.0.1", port))
         finally:
             sock.close()
-        LOG.info("UTC poke %r -> 127.0.0.1:%s", payload, self.utc_udp_ports)
+        LOG.info("UTC poke %r -> 127.0.0.1:%s", payload, ports)
+
+    def _n_capture_children(self) -> int:
+        """Live capture-binary routines this orchestrator spawned."""
+        n = 0
+        for proc in list(getattr(self, "_children", {}).values()):
+            args = getattr(proc, "args", None)
+            if isinstance(args, (list, tuple)):
+                argv = [str(a) for a in args]
+            elif args is not None:
+                argv = shlex.split(str(args))
+            else:
+                argv = []
+            if not any(os.path.basename(a) == CAPTURE_BINARY_NAME for a in argv):
+                continue
+            try:
+                alive = proc.poll() is None
+            except Exception:  # noqa: BLE001
+                alive = False
+            n += int(alive)
+        return n
+
+    def _confirm_utc_start(self, seq: int, payload: str) -> Optional[dict[str, Any]]:
+        """Check every local capture echoed ``UTC_START-<seq>``; re-send if not.
+
+        Reads each capture's mon shm (``utc_start_specnum`` + ``arm_state``,
+        both stamped by the control thread as it parses the datagram). A
+        capture that has not echoed the seq after ``ARM_CONFIRM_WAIT_S`` gets
+        the poke again, up to ``ARM_CONFIRM_MAX_SENDS`` sends in total; every
+        re-send is a WARNING and a capture that never confirms is an ERROR.
+        The outcome is published to ``<mon_key>/arm_verify`` (and mirrored
+        into the mon dict as ``arm_verify``) for the dashboard post-arm check.
+
+        Returns the published record, or None on a node with no capture
+        (search node, junkdb mode), where there is nothing to confirm.
+        """
+        ports = tuple(getattr(self, "utc_udp_ports", (11223, 11224)))
+        t0 = time.monotonic()
+        lanes = discover_capture_lanes(ports)
+        n_children = self._n_capture_children()
+        if not lanes and n_children == 0:
+            LOG.debug("utc_start: no capture on this node; nothing to confirm")
+            return None
+        sends = {p: 1 for p in lanes}
+        confirmed_ms: dict[int, float] = {}
+        last: dict[int, Any] = {}
+        try:
+            for attempt in range(1, ARM_CONFIRM_MAX_SENDS + 1):
+                if attempt > 1:
+                    pending = tuple(p for p in sorted(lanes) if p not in confirmed_ms)
+                    LOG.warning(
+                        "ARM POKE NOT ECHOED: capture control port(s) %s did not "
+                        "confirm %r within %.0f ms; re-sending (send %d/%d)",
+                        list(pending), payload,
+                        1e3 * (time.monotonic() - t0), attempt,
+                        ARM_CONFIRM_MAX_SENDS,
+                    )
+                    self._send_utc_udp(payload, ports=pending)
+                    for p in pending:
+                        sends[p] += 1
+                t_end = time.monotonic() + ARM_CONFIRM_WAIT_S
+                while True:
+                    for p, m in lanes.items():
+                        if p in confirmed_ms:
+                            continue
+                        try:
+                            snap = m.snapshot()
+                        except Exception as exc:  # noqa: BLE001
+                            LOG.warning("capture port %d: mon shm read failed: %s",
+                                        p, exc)
+                            continue
+                        last[p] = snap
+                        if utc_start_echoed(snap, seq):
+                            confirmed_ms[p] = 1e3 * (time.monotonic() - t0)
+                    if len(confirmed_ms) == len(lanes) or time.monotonic() >= t_end:
+                        break
+                    time.sleep(ARM_CONFIRM_POLL_S)
+                if len(confirmed_ms) == len(lanes):
+                    break
+        finally:
+            for m in lanes.values():
+                try:
+                    m.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        lane_doc: dict[str, Any] = {}
+        unconfirmed: list[int] = []
+        for p in sorted(lanes):
+            snap = last.get(p)
+            doc: dict[str, Any] = {
+                "confirmed": p in confirmed_ms,
+                "sends": sends[p],
+                "confirm_ms": (round(confirmed_ms[p], 1)
+                               if p in confirmed_ms else None),
+            }
+            if snap is not None:
+                doc.update(
+                    udp_port=int(snap.udp_port), pid=int(snap.pid),
+                    arm_state=snap.arm_state.name,
+                    utc_start_specnum=int(snap.utc_start_specnum),
+                )
+            lane_doc[str(p)] = doc
+            if p not in confirmed_ms:
+                unconfirmed.append(p)
+                LOG.error(
+                    "ARM FAILED: capture control port %d (udp %s, pid %s) never "
+                    "echoed %r after %d sends over %.1f s (arm_state=%s "
+                    "utc_start_specnum=%s). This node's sub-band will be MISSING "
+                    "from every search DM until it is re-armed.",
+                    p, doc.get("udp_port"), doc.get("pid"), payload, sends[p],
+                    time.monotonic() - t0, doc.get("arm_state"),
+                    doc.get("utc_start_specnum"),
+                )
+            elif sends[p] > 1:
+                LOG.warning(
+                    "ARM RECOVERED: capture control port %d confirmed %r after "
+                    "%d sends (%.0f ms)", p, payload, sends[p], confirmed_ms[p],
+                )
+        # Captures we spawned whose shm we could not find cannot be verified.
+        n_unverifiable = max(0, n_children - len(lanes))
+        if n_unverifiable:
+            LOG.error(
+                "ARM UNVERIFIABLE: %d capture process(es) running but only %d "
+                "capture mon shm(s) with a control port in %s were found; "
+                "their arm state is unknown", n_children, len(lanes), list(ports),
+            )
+        ok = not unconfirmed and n_unverifiable == 0
+        if ok:
+            LOG.info(
+                "utc_start: all %d capture(s) echoed %r (%s)", len(lanes), payload,
+                ", ".join(f"{p}: {confirmed_ms[p]:.1f} ms" for p in sorted(lanes)),
+            )
+        record: dict[str, Any] = {
+            "verb": "utc_start",
+            "seq": int(seq),
+            "ok": ok,
+            "t_unix": time.time(),
+            "elapsed_ms": round(1e3 * (time.monotonic() - t0), 1),
+            "host": getattr(self, "fqdn", socket.gethostname()),
+            "capture_children": n_children,
+            "lanes": lane_doc,
+            "unconfirmed": unconfirmed,
+            "n_unverifiable": n_unverifiable,
+        }
+        self._last_arm_verify = record
+        mon_key = getattr(self, "mon_key", None)
+        if mon_key:
+            try:
+                self._store.put_dict(f"{mon_key}/arm_verify", record)
+            except Exception:  # noqa: BLE001
+                LOG.exception("could not publish %s/arm_verify", mon_key)
+        return record
 
     # ---- mon publish --------------------------------------------------
 
@@ -1506,6 +1769,9 @@ class RtOrchestrator:
                 "buffers": buffers_snap,
                 "last_verb": last_verb,
                 "spectral_line": dict(self._spl),
+                # Last UTC_START capture-arm confirmation (also at
+                # <mon_key>/arm_verify); None until the first arm.
+                "arm_verify": getattr(self, "_last_arm_verify", None),
             }
         finally:
             self._lock.release()

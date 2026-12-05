@@ -109,6 +109,29 @@
     .ss-observing { border-left-color:#1abc9c; } .ss-observing .dot{background:#1dd1a1;box-shadow:0 0 0 4px rgba(29,209,161,.35);animation:sspulse 1.6s infinite;} .ss-observing .label{color:#5ee7c8;}
     @keyframes sspulse { 0%{opacity:1;} 50%{opacity:.30;} 100%{opacity:1;} }
 
+    /* ---- Post-arm check banner (under the system state) ------------- */
+    .armcheck {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+        border-radius: 10px; padding: 10px 18px; margin: -10px 0 22px;
+        background: #1b2630; border: 1px solid #33485a;
+        border-left: 8px solid #7f8c8d;
+    }
+    .armcheck .ac-pill {
+        font-weight: 800; letter-spacing: .04em; font-size: 14px;
+        padding: 3px 10px; border-radius: 999px; background: #0d1419;
+        border: 1px solid #33485a; color: #aebcc7; white-space: nowrap;
+    }
+    .armcheck .ac-summary { font-size: 13px; color: #cfd8e0; flex: 1 1 320px; }
+    .armcheck .ac-age { font-size: 11px; color: #7f8c8d; font-family: monospace; }
+    .armcheck details { flex-basis: 100%; }
+    .armcheck details summary { cursor: pointer; font-size: 12px; color: #9fb0bd; }
+    .armcheck pre { font-size: 11px; color: #d4dde4; white-space: pre-wrap; margin: 6px 0 0; }
+    .ac-pass    { border-left-color:#2ecc71; } .ac-pass    .ac-pill{color:#67e29a;border-color:#2ecc71;}
+    .ac-warn    { border-left-color:#f39c12; } .ac-warn    .ac-pill{color:#ffc861;border-color:#f39c12;}
+    .ac-pending { border-left-color:#3498db; } .ac-pending .ac-pill{color:#7fc4f5;border-color:#3498db;animation:sspulse 1.6s infinite;}
+    .ac-fail    { border-left-color:#e74c3c; background:#2a1b1b; } .ac-fail .ac-pill{color:#ff8b7e;border-color:#e74c3c;animation:sspulse 1.2s infinite;}
+    .ac-error   { border-left-color:#e74c3c; } .ac-error   .ac-pill{color:#ff8b7e;border-color:#e74c3c;}
+
     /* ---- banner chips: switch positions + pointing ----------------- */
     .ss-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:7px; }
     .ss-chip {
@@ -202,6 +225,18 @@
         <div class="ss-chips" id="ss-chips"></div>
     </div>
     <div class="counts" id="ss-counts"></div>
+</div>
+
+<!-- Post-arm check (2026-12-05: n10's captures missed the arm poke and
+     every search DM ran on 60/64 streams for 16 min unnoticed). Both
+     captures on all 16 corr nodes writing for the current arm, and every
+     search DM at full fan-in. Polls /control/arm_check (read-only). -->
+<div id="armcheck" class="armcheck ac-idle">
+    <span class="ac-pill" id="ac-pill">POST-ARM CHECK …</span>
+    <span class="ac-summary" id="ac-summary">checking…</span>
+    <span class="ac-age" id="ac-age"></span>
+    <button type="button" id="ac-recheck" onclick="refreshArmCheck();">re-check</button>
+    <details id="ac-details"><summary>details</summary><pre id="ac-detail"></pre></details>
 </div>
 
 <div>
@@ -3067,6 +3102,66 @@ document.addEventListener("DOMContentLoaded", function () {
     refreshSystemState();
     setInterval(refreshSystemState, 4000);
 });
+
+// ---- Post-arm check banner ------------------------------------------------
+// /control/arm_check samples the search fan-in for ~4 s, so one request at a
+// time; re-poll every 20 s, every 8 s while an arm is still settling.
+const _AC_CLASSES = ["ac-idle","ac-pass","ac-warn","ac-pending","ac-fail","ac-error"];
+const _AC_LABEL = {
+    pass: "POST-ARM CHECK: PASS", warn: "POST-ARM CHECK: PASS (warnings)",
+    fail: "POST-ARM CHECK: FAIL", pending: "POST-ARM CHECK: SETTLING",
+    idle: "POST-ARM CHECK: not armed", error: "POST-ARM CHECK: ERROR",
+};
+let _acBusy = false, _acTimer = null;
+
+function _renderArmCheck(j) {
+    const box = document.getElementById("armcheck");
+    if (!box) return "idle";
+    const v = (j && j.verdict) || "error";
+    _AC_CLASSES.forEach(c => box.classList.remove(c));
+    box.classList.add("ac-" + (_AC_LABEL[v] ? v : "error"));
+    document.getElementById("ac-pill").textContent = _AC_LABEL[v] || ("POST-ARM CHECK: " + v);
+    document.getElementById("ac-summary").textContent = (j && j.summary) || "";
+    const age = (j && j.arm_age_s !== undefined && j.arm_age_s !== null)
+        ? "armed " + Math.round(j.arm_age_s) + " s ago (seq " + j.arm_seq + ")" : "";
+    document.getElementById("ac-age").textContent = age;
+    const lines = [];
+    const caps = j && j.captures;
+    if (caps) {
+        lines.push("captures writing: " + caps.n_writing + "/" + caps.n_total);
+        (caps.bad || []).forEach(r => lines.push("  " + r.node + ":" + r.port + "  " + (r.reason || "")));
+        (caps.notes || []).forEach(n => lines.push("  note: " + n));
+    }
+    const st = j && j.streams;
+    if (st) {
+        lines.push("search DMs: " + st.n_dms + " reporting, " + st.n_short +
+                   " short in all " + st.samples + " samples" +
+                   (st.corr_side_loss ? "  <-- every DM on every node short (corr side)" : ""));
+        (st.silent_search_nodes || []).forEach(s => lines.push("  search node " + s + " not reporting"));
+        (st.short || []).forEach(d => lines.push("  " + d.key + "  present " + d.min + ".." + d.max + "/" + d.expected));
+        (st.errors || []).forEach(e => lines.push("  error: " + e));
+    }
+    document.getElementById("ac-detail").textContent = lines.join("\n");
+    return v;
+}
+
+async function refreshArmCheck() {
+    if (_acBusy) return;
+    _acBusy = true;
+    let v = "error";
+    try {
+        const r = await fetch("/control/arm_check?samples=3&interval_s=2", {cache: "no-store"});
+        v = _renderArmCheck(await r.json());
+    } catch (e) {
+        v = _renderArmCheck({verdict: "error", summary: "could not reach /control/arm_check: " + e});
+    } finally {
+        _acBusy = false;
+    }
+    if (_acTimer) clearTimeout(_acTimer);
+    _acTimer = setTimeout(refreshArmCheck, v === "pending" ? 8000 : 20000);
+}
+
+document.addEventListener("DOMContentLoaded", refreshArmCheck);
 
 
 // ---------------------------------------------------------------------
