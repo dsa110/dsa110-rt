@@ -1854,7 +1854,8 @@ class RxRingV4Reader:
         info = self.dm_info(dm)
         self._check_rows(info, n_rows)
         ns, rb = self.fmt.n_stream, self.fmt.row_bytes
-        if streams is not None and (int(streams[0]), int(streams[1])) != (0, ns):
+        if streams is not None and ((int(streams[0]), int(streams[1])) != (0, ns)
+                                    or (out is not None and not out.flags["C_CONTIGUOUS"])):
             return self._copy_streams(info, int(t_first), int(n_rows), int(streams[0]),
                                       int(streams[1]), out, with_steps)
         shape = (ns, n_rows, rb)
@@ -1902,8 +1903,9 @@ class RxRingV4Reader:
         shape = (s1 - s0, n_rows, rb)
         if out is None:
             out = np.empty(shape, dtype=np.uint8)
-        elif out.shape != shape or out.dtype != np.uint8 or not out.flags["C_CONTIGUOUS"]:
-            raise ValueError(f"out must be C-contiguous uint8 {shape}")
+        elif (out.shape != shape or out.dtype != np.uint8
+              or tuple(out.strides[1:]) != (rb, 1)):
+            raise ValueError(f"out must be uint8 {shape}, contiguous per stream")
         steps = np.empty((s1 - s0, n_rows, 2), np.float32) if with_steps else None
         d = self._dmd[info.local]
         me = self.heads(info.dm)["max_end"][s0:s1]

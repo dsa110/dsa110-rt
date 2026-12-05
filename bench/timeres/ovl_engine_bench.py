@@ -45,6 +45,8 @@ VARIANTS = {
     "o1o3": dict(fetch_chunks=4, fetch_threads=12, dm_order="ready"),
     "o2": dict(prefetch_next=True),
     "all": dict(fetch_chunks=4, fetch_threads=12, dm_order="ready", prefetch_next=True),
+    "all_c2": dict(fetch_chunks=2, fetch_threads=12, dm_order="ready", prefetch_next=True),
+    "all_c1": dict(fetch_chunks=1, fetch_threads=12, dm_order="ready", prefetch_next=True),
 }
 
 
@@ -166,9 +168,11 @@ def run_half(a, half: int, vname: str, kw: dict, seconds: float) -> dict:
     ring = cls(oplan, fmts, loss=a.loss)
     try:
         eng = OwnerEngine(oplan, inputs, ring, cfg)
-        sched = CycleScheduler(oplan, ring, max_lag_cycles=8)
+        sched = CycleScheduler(oplan, ring, max_lag_cycles=(1 << 30) if a.backlog else 8)
         eng.next_cycle_hint = sched.peek_next
         ring.t0 = time.monotonic()                    # pacing starts now (after the builds)
+        if a.backlog:                                  # capacity: always behind, never seeks
+            ring.t0 -= 1000.0 * CYCLE_S
         rec = []
         t_first = None
         while True:
@@ -230,6 +234,9 @@ def main(argv=None) -> int:
     p.add_argument("--input", default="pread", choices=("pread", "memcpy"))
     p.add_argument("--t-buf", dest="t_buf", type=int, default=4096)
     p.add_argument("--loss", type=float, default=0.0)
+    p.add_argument("--backlog", action="store_true",
+                   help="capacity mode: the ring is 1000 cycles ahead (the engine is always "
+                        "behind: every cycle's rows are released, no seeks)")
     p.add_argument("--out", default="ovl_out")
     p.add_argument("--child", default=None, help=argparse.SUPPRESS)
     a = p.parse_args(argv)
@@ -242,8 +249,10 @@ def main(argv=None) -> int:
         return 0
     halves = [int(h) for h in a.halves.split(",") if h]
     gpus = [g for g in a.gpus.split(",") if g]
-    summary = dict(opoint=a.opoint, input=a.input, seconds=a.seconds, results=[])
-    for tok in [t for t in a.variants.split(",") if t]:
+    summary = dict(opoint=a.opoint, input=a.input, seconds=a.seconds, backlog=a.backlog,
+                   results=[])
+    sep = ";" if ";" in a.variants else ","        # ';' when a custom name:k=v,k=v is given
+    for tok in [t for t in a.variants.split(sep) if t]:
         vname, kw = _parse_variant(tok)
         procs = []
         for h, g in zip(halves, gpus):
@@ -251,7 +260,7 @@ def main(argv=None) -> int:
             cmd = [sys.executable, __file__, "--child", f"{h}|{vname}|{json.dumps(kw)}",
                    "--opoint", a.opoint, "--plan", a.plan, "--seconds", str(a.seconds),
                    "--input", a.input, "--t-buf", str(a.t_buf), "--loss", str(a.loss),
-                   "--out", str(out)]
+                   "--out", str(out)] + (["--backlog"] if a.backlog else [])
             procs.append((h, subprocess.Popen(cmd, env=env)))
         for h, pr in procs:
             pr.wait()

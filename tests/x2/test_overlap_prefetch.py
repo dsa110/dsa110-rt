@@ -179,11 +179,12 @@ def test_each_flag_alone_bit_identical(kw):
 
 
 def test_prefetch_miss_when_rows_not_released():
-    """The release edge sits exactly at each cycle's own need while it runs: nothing for
-    k + 1 is released, so nothing is prefetched (counted not_ready) and every cycle
-    copies its own rows -- same results."""
+    """A ring without stream ranges (no streaming prefetch): the release edge sits exactly
+    at each cycle's own need while it runs, nothing for k + 1 is released, so nothing is
+    prefetched (counted not_ready) and every cycle copies its own rows -- same results."""
     ks = list(range(0, 5))
     plan, inputs, ring = _setup(last_cycle=6)
+    ring.supports_stream_ranges = False
     off = _run(OwnerEngine(plan, inputs, ring, _cfg()), ks)
     eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
     on = []
@@ -197,10 +198,183 @@ def test_prefetch_miss_when_rows_not_released():
     assert st["prefetch_hits_total"] == 0 and st["prefetch_submitted_total"] == 0
     assert st["prefetch_not_ready_total"] == len(plan.dms) * len(ks)
     assert st["prefetch_misses_total"] == len(plan.dms) * len(ks)
+    assert st["prefetch_streamed_total"] == 0
+    eng.close()
+
+
+def test_streaming_prefetch_when_caught_up():
+    """Caught up (k + 1's rows not released while cycle k runs): with stream ranges the
+    prefetch STREAMS -- each chunk copies rows as the edge advances (a release thread
+    moves it in steps) -- and the next cycle takes the job; bit-identical."""
+    ks = list(range(0, 6))
+    plan, inputs, ring = _setup(last_cycle=7)
+    off = _run(OwnerEngine(plan, inputs, ring, _cfg()), ks)
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
+    on = []
+    for k in ks:
+        for s in plan.dms:
+            ring.limit[s.d] = (k + 1) * s.hop + s.max_neg
+        on.append(eng.process_cycle(k, keep_maps=True))
+        # cycle k + 1's rows arrive in 8 steps after cycle k ended
+        for step in range(1, 9):
+            for s in plan.dms:
+                ring.limit[s.d] = (k + 1) * s.hop + s.max_neg + (s.hop * step) // 8
+            time.sleep(0.004)
+    for a, b in zip(off, on):
+        _same(a, b)
+    st = eng.overlap_status()
+    n_dm = len(plan.dms)
+    assert st["prefetch_streamed_total"] == n_dm * len(ks)
+    assert st["prefetch_hits_total"] == n_dm * (len(ks) - 1)
+    assert st["prefetch_stale_total"] == 0
+    # increments: a window was copied in several row pieces
+    by_win = {}
+    for d, t, n, s0, s1, _p in ring.calls:
+        by_win.setdefault((d, s0), []).append(n)
+    assert any(len(v) > len(ks) + 1 for v in by_win.values())
+    eng.close()
+    assert not eng._pending
+
+
+def test_streaming_prefetch_drained_on_close_and_seek():
+    plan, inputs, ring = _setup(last_cycle=9)
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
+    for s in plan.dms:
+        ring.limit[s.d] = 1 * s.hop + s.max_neg
+    eng.process_cycle(0)
+    assert all(j.streaming for j in eng._pending.values()) and eng._pending
+    # a seek to cycle 6 (its rows released): the streaming jobs are drained promptly
+    for s in plan.dms:
+        ring.limit[s.d] = 7 * s.hop + s.max_neg
+    t = time.monotonic()
+    ref = OwnerEngine(plan, inputs, ring, _cfg())
+    ref.process_cycle(0)
+    _same(ref.process_cycle(6, keep_maps=True), eng.process_cycle(6, keep_maps=True))
+    assert time.monotonic() - t < 5.0
+    assert eng.ovl.counts["seek_discard"] == len(plan.dms)
+    for s in plan.dms:
+        ring.limit[s.d] = 7 * s.hop + s.max_neg        # cycle 7 not released: streaming again
+    eng.discard_prefetch()
+    eng._prefetch(6, [eng.states[s.d] for s in eng.order_dms()])
+    assert eng._pending and all(j.streaming for j in eng._pending.values())
+    t = time.monotonic()
+    eng.close()
+    assert time.monotonic() - t < 1.0 and not eng._pending
+    assert not any(any(st.busy) for st in eng._cpu_stage.values())
+
+
+class CtRing(FakeRing):
+    """FakeRing + per-stream ``complete_through`` (``stuck``: streams held at row 0, as a
+    dead / lagging sender's would be)."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.stuck = set()
+
+    def complete_through(self, d):
+        ct = np.full(self._S, MemoryRing.write_pos(self, d), np.int64)
+        ct[list(self.stuck)] = 0
+        return ct
+
+    def wait_window_into(self, d, t_first, n_rows, *, streams_final=False, **kw):
+        return super().wait_window_into(d, t_first, n_rows, **kw)
+
+
+def test_streaming_per_chunk_complete_edge():
+    """A dead stream holds back only ITS chunk of a streamed prefetch: the other chunks
+    copy their rows before the window is released, the dead stream's chunk copies all
+    of its rows once the release rule releases them; bit-identical."""
+    ks = list(range(0, 4))
+    plan, inputs, ring = _setup(last_cycle=5, ring_cls=CtRing)
+    off = _run(OwnerEngine(plan, inputs, ring, _cfg()), ks)
+    ring.stuck = {S - 1}
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
+    parts = chunk_bounds(S, ON["fetch_chunks"])
+    on = []
+    for k in ks:
+        for s in plan.dms:
+            ring.limit[s.d] = (k + 1) * s.hop + s.max_neg
+        on.append(eng.process_cycle(k, keep_maps=True))
+        jobs = list(eng._pending.values())
+        assert jobs and all(j.streaming for j in jobs)
+        t = time.monotonic()
+        while time.monotonic() - t < 5.0 and not all(
+                j.cdone[:-1] == [j.n] * (len(parts) - 1) for j in jobs):
+            time.sleep(0.005)
+        for j in jobs:                        # live chunks done, the dead stream's untouched
+            assert j.cdone[:-1] == [j.n] * (len(parts) - 1) and j.cdone[-1] == 0
+            assert not j.done()
+    for a, b in zip(off, on):
+        _same(a, b)
+    assert eng.overlap_status()["prefetch_hits_total"] == len(plan.dms) * (len(ks) - 1)
+    # the dead stream's chunk: each prefetched window in ONE call, at release
+    s0 = parts[-1][0]
+    n_calls = {}
+    for d, t, n, a, b, _p in ring.calls:
+        if a == s0:
+            n_calls[(d, t)] = n_calls.get((d, t), 0) + 1
+    assert set(n_calls.values()) == {1}
+    eng.close()
+
+
+def test_streaming_chunk_failure_stops_the_job():
+    """One chunk's streamed copy raises: every chunk of the job stops at once (none waits
+    out its give-up), the cycle copies afresh; identical."""
+    plan, inputs, ring = _setup(last_cycle=6)
+    parts = chunk_bounds(S, ON["fetch_chunks"])
+    bad = {"s0": parts[-1][0], "on": True}
+    orig = ring.wait_window_into
+
+    def flaky(d, t_first, n_rows, **kw):
+        st = kw.get("streams")
+        if bad["on"] and st is not None and int(st[0]) == bad["s0"] and kw.get("out") is not None \
+                and not kw["out"].flags["C_CONTIGUOUS"]:
+            raise RingTimeout("injected: streamed increment")
+        return orig(d, t_first, n_rows, **kw)
+
+    ring.wait_window_into = flaky
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
+    for s in plan.dms:
+        ring.limit[s.d] = 1 * s.hop + s.max_neg
+    eng.process_cycle(0)
+    jobs = list(eng._pending.values())
+    assert jobs and all(j.streaming for j in jobs)
+    for s in plan.dms:                                  # half of cycle 1 arrives
+        ring.limit[s.d] = 1 * s.hop + s.max_neg + s.hop // 2 + 1
+    t = time.monotonic()
+    while time.monotonic() - t < 2.0 and not all(j.done() for j in jobs):
+        time.sleep(0.005)
+    assert all(j.done() and j.incomplete for j in jobs)
+    assert time.monotonic() - t < 1.5
+    bad["on"] = False
+    ring.limit.clear()
+    ref = OwnerEngine(plan, inputs, ring, _cfg())
+    ref.process_cycle(0)
+    _same(ref.process_cycle(1, keep_maps=True), eng.process_cycle(1, keep_maps=True))
+    assert eng.ovl.counts["stale"] == len(plan.dms)
+    eng.close()
+
+
+def test_streaming_gives_up_and_cycle_copies_afresh(monkeypatch):
+    plan, inputs, ring = _setup(last_cycle=6)
+    monkeypatch.setattr(OwnerEngine, "STREAM_GIVE_UP_S", 0.05)
+    eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
+    for s in plan.dms:
+        ring.limit[s.d] = 1 * s.hop + s.max_neg
+    eng.process_cycle(0)
+    time.sleep(0.3)                                       # every streaming chunk gave up
+    assert all(j.done() and j.incomplete for j in eng._pending.values())
+    ring.limit.clear()
+    ref = OwnerEngine(plan, inputs, ring, _cfg())
+    ref.process_cycle(0)
+    _same(ref.process_cycle(1, keep_maps=True), eng.process_cycle(1, keep_maps=True))
+    assert eng.ovl.counts["stale"] == len(plan.dms)
+    eng.close()
 
 
 def test_partial_release_prefetches_only_released_dms():
     plan, inputs, ring = _setup(last_cycle=6)
+    ring.supports_stream_ranges = False
     eng = OwnerEngine(plan, inputs, ring, _cfg(**ON))
     a, b = plan.dms[0], plan.dms[1]
     ring.limit[a.d] = 1 * a.hop + a.max_neg            # DM a: cycle 1 not released
@@ -211,6 +385,7 @@ def test_partial_release_prefetches_only_released_dms():
     st = eng.overlap_status()
     assert st["prefetch_hits_total"] == 1               # DM b
     assert st["prefetch_misses_total"] == len(plan.dms) + 1   # cycle 0 both, cycle 1 DM a
+    eng.close()
 
 
 def test_seek_discards_prefetch_and_matches_off():
@@ -373,6 +548,8 @@ def test_scheduler_peek_next_and_hint():
     eng.discard_prefetch()
     eng._prefetch(k, [eng.states[s.d] for s in eng.order_dms()])
     assert set(eng._pending) == {s.d for s in plan.dms}
+    assert not any(j.streaming for j in eng._pending.values())
+    eng.close()
 
 
 def test_service_step_uses_prefetch():
@@ -390,6 +567,7 @@ def test_service_step_uses_prefetch():
         r = ref.process_cycle(k)
         assert _key(r) == _key(res)
     assert eng.overlap_status()["prefetch_hits_total"] >= len(plan.dms) * 3
+    eng.close()
 
 
 def test_fetchjob_drain_cancels_and_waits():

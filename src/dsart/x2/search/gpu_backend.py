@@ -210,24 +210,22 @@ class GpuBackend:
         size = S * int(n) * int(row_bytes)
         return self.dm[st.spec.d].stage.view(0, size).reshape(S, int(n), int(row_bytes))
 
-    def k0(self, st, raw: np.ndarray, valid: np.ndarray, start: int):
-        """H2D (copy stream, pinned) + K0 unpack into the device code ring. Returns the
-        H2D's end event: a staging slot ``raw`` came from may be rewritten after it."""
-        from .kernels_cuda import get_module
-
+    def h2d_ahead(self, st, raw: np.ndarray, valid: np.ndarray):
+        """PLAN §2 O2: enqueue the H2D of a window that already landed in a staging slot
+        NOW (copy stream; e.g. cycle k + 1's prefetched rows while cycle k decodes), so
+        :meth:`k0` (``pre=``) launches K0 without waiting for it. Returns the handle
+        ``(draw, dval, start event, end event)`` (None when ``raw`` is not a staging
+        slot). Device buffers come from the copy stream's cached blocks (the previous
+        cycle's H2D buffers, free by then)."""
         x = self.dm[st.spec.d]
         S, n, rb = raw.shape
         slot = x.stage.slot_of(raw.ctypes.data) if raw.flags["C_CONTIGUOUS"] else None
-        if slot is not None:
-            hraw = x.stage.bufs[slot][0][:raw.size].view(S, n, rb)   # the ring copied into it
-        else:
-            if x.pinned_ev is not None:
-                x.pinned_ev.synchronize()             # previous H2D done with the buffer
-                x.pinned_ev = None
-            if x.pinned is None or x.pinned.numel() < raw.size:
-                x.pinned = torch.empty(raw.size, dtype=torch.uint8, pin_memory=True)
-            hraw = x.pinned[:raw.size].view(S, n, rb)
-            hraw.copy_(torch.from_numpy(np.ascontiguousarray(raw)))
+        if slot is None:
+            return None
+        hraw = x.stage.bufs[slot][0][:raw.size].view(S, n, rb)
+        return self._h2d(hraw, valid)
+
+    def _h2d(self, hraw: torch.Tensor, valid: np.ndarray) -> tuple:
         # validity pinned too: a pageable H2D may serialise the host with the copy stream
         hval = torch.from_numpy(np.ascontiguousarray(valid, dtype=np.uint8)).pin_memory()
         with _OnStream(self.copy):
@@ -236,9 +234,35 @@ class GpuBackend:
             dval = hval.to(self.dev, non_blocking=True)
             ev = torch.cuda.Event(enable_timing=True)
             ev.record(self.copy)
+        return draw, dval, h0, ev
+
+    def k0(self, st, raw: np.ndarray, valid: np.ndarray, start: int, pre=None):
+        """H2D (copy stream, pinned) + K0 unpack into the device code ring. Returns the
+        H2D's end event: a staging slot ``raw`` came from may be rewritten after it.
+        ``pre``: the :meth:`h2d_ahead` handle of exactly this ``raw`` (H2D already
+        enqueued)."""
+        from .kernels_cuda import get_module
+
+        x = self.dm[st.spec.d]
+        S, n, rb = raw.shape
+        slot = x.stage.slot_of(raw.ctypes.data) if raw.flags["C_CONTIGUOUS"] else None
+        if pre is not None:
+            draw, dval, h0, ev = pre
+        else:
+            if slot is not None:
+                hraw = x.stage.bufs[slot][0][:raw.size].view(S, n, rb)   # the ring copied into it
+            else:
+                if x.pinned_ev is not None:
+                    x.pinned_ev.synchronize()             # previous H2D done with the buffer
+                    x.pinned_ev = None
+                if x.pinned is None or x.pinned.numel() < raw.size:
+                    x.pinned = torch.empty(raw.size, dtype=torch.uint8, pin_memory=True)
+                hraw = x.pinned[:raw.size].view(S, n, rb)
+                hraw.copy_(torch.from_numpy(np.ascontiguousarray(raw)))
+            draw, dval, h0, ev = self._h2d(hraw, valid)
+            if slot is None:
+                x.pinned_ev = ev
         self._mark(st.spec.d, "h2d", h0, ev)
-        if slot is None:
-            x.pinned_ev = ev
         self.compute.wait_event(ev)
         mod = get_module()
         # torch work (K0's scratch zero-fill) must be on the compute stream too

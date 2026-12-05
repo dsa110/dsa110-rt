@@ -42,6 +42,7 @@ stream (+ a copy stream for H2D and a low-priority stream for cutouts).
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -450,14 +451,30 @@ class OwnerEngine:
         return S * int(st.R_s) * rb, S * int(st.spec.hop) * rb
 
     def _ring_streams(self) -> bool:
-        """The ring copies stream ranges (``wait_window_into(..., streams=)``)."""
+        """The ring copies stream ranges (``wait_window_into(..., streams=)``) into
+        per-stream-contiguous ``out`` (a row range of a staging window)."""
         return bool(getattr(self.ring, "supports_stream_ranges", False))
 
+    def _ring_kw(self, name: str) -> bool:
+        """``wait_window_into`` takes keyword ``name`` (RingV4Source: ``count_window``,
+        its fan-in window counter; ``streams_final``, rows final on the requested streams
+        may be taken before the DM-wide release)."""
+        kws = self.__dict__.setdefault("_ring_kws", {})
+        if name not in kws:
+            import inspect
+            try:
+                kws[name] = name in inspect.signature(self.ring.wait_window_into).parameters
+            except (TypeError, ValueError, AttributeError):
+                kws[name] = False
+        return kws[name]
+
     def _submit_fetch(self, st: DmState, k: int, win: tuple, *, prefetched: bool = False,
-                      inline: bool = False) -> FetchJob:
+                      inline: bool = False, streaming: bool = False) -> FetchJob:
         """Submit the copy of ring rows ``win = (start, n)`` of ``st`` (cycle ``k``) to the
         pool: into a staging slot, in ``fetch_chunks`` stream ranges when the ring can.
-        ``inline``: run it on this thread now (the serial path's own fetch)."""
+        ``inline``: run it on this thread now (the serial path's own fetch).
+        ``streaming`` (prefetch of a window not yet released; needs stream-range
+        support): each chunk copies rows as the ring releases them."""
         start, n = int(win[0]), int(win[1])
         d, S = st.spec.d, st.spec.n_stream
         pool = _InlinePool if inline else self._prefetch_pool()
@@ -474,9 +491,145 @@ class OwnerEngine:
         parts = (chunk_bounds(S, self.cfg.fetch_chunks)
                  if int(self.cfg.fetch_chunks) > 1 and self._ring_streams() else [(0, S)])
         ranged = len(parts) > 1
+        if streaming:
+            job.streaming = True
+            job.valid = np.zeros((S, n), dtype=bool)
+            job.cond = threading.Condition()
+            job.avail = [0] * len(parts)
+            job.cdone = [0] * len(parts)
+            row_s = float(st.spec.t_native) * 32.768e-6
+            for ci in range(len(parts)):
+                job.futs.append(pool.submit(self._stream_chunk, job, ci, parts, row_s))
+            return job
         for s0, s1 in parts:
             job.futs.append(pool.submit(self._copy_chunk, job, s0, s1, ranged))
         return job
+
+    # streaming prefetch: polling cadence bounds, smallest increment, give-up bound
+    STREAM_POLL_S = 0.001
+    STREAM_MAX_SLEEP_S = 0.004
+    STREAM_MIN_FRAC = 1.0 / 16.0
+    STREAM_GIVE_UP_S = 10.0
+
+    def _stream_avail(self, job: FetchJob, parts: list) -> List[int]:
+        """Rows of the job's window each chunk may take now: all of them once the window
+        is released (``write_pos``); before that, rows final on every stream OF THE
+        CHUNK (``complete_through`` per stream, copied with ``streams_final``; else the
+        ring's ``complete_pos``; else ``write_pos``: a ring whose released rows are final)
+        -- a lagging or dead stream holds back its own chunk only."""
+        n, start, d = job.n, job.start, job.d
+        if int(self.ring.write_pos(d)) - start >= n:
+            return [n] * len(parts)
+        ctf = getattr(self.ring, "complete_through", None)
+        if ctf is not None and self._ring_kw("streams_final"):
+            ct = np.asarray(ctf(d), dtype=np.int64)
+            return [max(0, min(int(ct[a:b].min()) - start, n)) for a, b in parts]
+        cpf = getattr(self.ring, "complete_pos", None) or self.ring.write_pos
+        return [max(0, min(int(cpf(d)) - start, n))] * len(parts)
+
+    def _stream_chunk(self, job: FetchJob, ci: int, parts: list, row_s: float) -> tuple:
+        """One pool task of a streaming prefetch: streams ``parts[ci]`` of the job's
+        window, copied in row increments as the ring releases them -- geometric: half
+        of what is left, but >= 1/16 of the window, so ~5 calls with a 1/16 tail (each
+        call costs per-stream preads under the GIL) -- each a ``wait_window_into`` of rows
+        already takeable (:meth:`_stream_avail`) into the slot's rows ``[done, avail)``.
+        Before the window is released only rows final on every stream of the chunk are
+        taken; the rows the fan-in grace / deadline rules release come with the last
+        increment, as a whole-window copy would take them. Chunk 0 polls the ring
+        (non-blocking; sleeping until the next increment's rows are due at ``row_s`` per
+        row, 1-4 ms) for every chunk until all are done, and publishes; the others wait
+        on the job's condition (no GIL traffic from idle copy threads). Stops when the
+        job is drained; gives up after ``STREAM_GIVE_UP_S`` (``job.incomplete``: the
+        cycle copies afresh) -- never raises a timeout into a cycle it may not belong
+        to."""
+        s0, s1 = parts[ci]
+        buf = job.staging.view(job.slot, job.nbytes).reshape(job.shape)
+        n, start, d = job.n, job.start, job.d
+        min_rows = max(1, int(n * self.STREAM_MIN_FRAC))
+        lead = ci == 0
+        cond = job.cond
+        done = 0
+        t_end = time.monotonic() + self.STREAM_GIVE_UP_S
+        busy = 0.0
+
+        def step_of(dn: int) -> int:                   # geometric: few calls, small tail
+            return max(min_rows, (n - dn) // 2)
+
+        while True:
+            if job.cancel.is_set():
+                job.incomplete = True
+                return buf[s0:s1], job.valid[s0:s1]
+            if lead:
+                try:
+                    av = self._stream_avail(job, parts)
+                except Exception:              # noqa: BLE001 -- the cycle copies afresh
+                    _LOG.warning("streamed prefetch of dm %d: ring poll failed", d,
+                                 exc_info=True)
+                    self._stream_abort(job)
+                    return buf[s0:s1], job.valid[s0:s1]
+                with cond:
+                    if any(a > b for a, b in zip(av, job.avail)):
+                        job.avail = [max(a, b) for a, b in zip(av, job.avail)]
+                        cond.notify_all()
+                    av = list(job.avail)
+                    cdone = list(job.cdone)
+                if all(c >= n for c in cdone):
+                    note = getattr(self.ring, "note_window", None)
+                    if note is not None:       # the window's fan-in status, counted once
+                        try:
+                            note(d, start, n)
+                        except Exception:          # noqa: BLE001 -- telemetry only
+                            pass
+                    break
+            avail = job.avail[ci]
+            if done < n and avail > done and (avail == n or avail - done >= step_of(done)):
+                a = time.perf_counter()
+                kw = {k: v for k, v in (("count_window", False), ("streams_final", True))
+                      if self._ring_kw(k)}
+                try:
+                    _o, v = self.ring.wait_window_into(
+                        d, start + done, avail - done, out=buf[s0:s1, done:avail],
+                        timeout_s=0.0, streams=(s0, s1), **kw)
+                except Exception:              # noqa: BLE001 -- the cycle copies afresh
+                    _LOG.warning("streamed copy of dm %d rows [%d, %d) failed (the cycle "
+                                 "copies afresh)", d, start + done, start + avail,
+                                 exc_info=True)
+                    self._stream_abort(job)
+                    return buf[s0:s1], job.valid[s0:s1]
+                job.valid[s0:s1, done:avail] = v
+                busy += time.perf_counter() - a
+                done = avail
+                with cond:
+                    job.cdone[ci] = done
+                    if done >= n:
+                        cond.notify_all()
+                if done >= n and not lead:
+                    break
+                continue
+            if time.monotonic() >= t_end:
+                self._stream_abort(job)
+                return buf[s0:s1], job.valid[s0:s1]
+            if lead:
+                need = min((min(n, c + step_of(c)) - a for a, c in zip(av, cdone) if c < n),
+                           default=1)
+                time.sleep(min(max(self.STREAM_POLL_S, need * row_s), self.STREAM_MAX_SLEEP_S))
+            else:
+                with cond:
+                    if job.avail[ci] == avail and not job.cancel.is_set():
+                        cond.wait(timeout=0.05)
+        b = time.perf_counter()
+        self.ovl.chunk_done((s1 - s0) * n * job.shape[2], busy)
+        job.t_done = b if job.t_done is None else max(job.t_done, b)
+        return buf[s0:s1], job.valid[s0:s1]
+
+    @staticmethod
+    def _stream_abort(job: FetchJob) -> None:
+        """A streaming chunk failed or gave up: stop every chunk of the job now (the
+        cycle sees ``incomplete`` and copies afresh) -- none waits out its give-up."""
+        job.incomplete = True
+        job.cancel.set()
+        with job.cond:
+            job.cond.notify_all()
 
     def _copy_plain(self, job: FetchJob) -> tuple:
         a = time.perf_counter()
@@ -507,7 +660,8 @@ class OwnerEngine:
         copy is left writing into its slot, then free the slot."""
         job.drain()
         if job.slot is not None:
-            job.staging.release(job.slot)
+            job.staging.release(job.slot, job.h2d_event())   # an enqueued H2D still reads it
+        job.dev = None
         self.ovl.add(why)
         self.ovl.add("drained")
 
@@ -529,7 +683,8 @@ class OwnerEngine:
                 job.staging.release(job.slot)
             raise
         if job.t_done is not None:
-            self.ovl.job_done(job.t_done - job.t_submit)
+            self.ovl.job_done(job.t_done - job.t_submit, job.d,
+                              job.t_done - getattr(self, "_t_cycle0", job.t_done))
         return out
 
     def _fetch_copy(self, st: DmState, start: int, n: int) -> tuple:
@@ -561,21 +716,28 @@ class OwnerEngine:
                 and (copied[0], copied[1]) == (start, n):
             raw, valid = copied[2].result()
         else:
+            if job is not None:
+                raw, valid = self._consume(job)
+                if job.incomplete:                     # a streaming prefetch gave up
+                    self._discard(job, "stale")
+                    job = None
             if job is None:
                 job = self._submit_fetch(st, -1, (start, n), inline=True)
-            raw, valid = self._consume(job)
+                raw, valid = self._consume(job)
         ev = None
         try:
-            if self._gpu is not None:
-                ev = self._gpu.k0(st, raw, valid, start)      # codes live on the device
+            if self._gpu is not None:                      # codes live on the device
+                ev = self._gpu.k0(st, raw, valid, start,
+                                  pre=job.dev if job is not None else None)
                 sr.valid[:, sr.slots(np.arange(start, start + n))] = np.asarray(valid, bool)
             else:
                 k0_rows_to_ring(sr, raw, valid, row0=int(start), fmt=st.inp.fmt)
         finally:
             if job is not None:
                 job.consumed = True
-                if job.slot is not None:
-                    job.staging.release(job.slot, ev)          # next writer waits for the H2D
+                if job.slot is not None:                       # next writer waits for the H2D
+                    job.staging.release(job.slot, ev if ev is not None else job.h2d_event())
+                job.dev = None
         sr.loaded_hi = hi
         sr.loaded_lo = max(sr.loaded_lo, hi - sr.n_slots)
 
@@ -638,29 +800,62 @@ class OwnerEngine:
             d = st.spec.d
             if d in self._pending:
                 continue
-            win = self._cycle_window(st, kn)
-            if win is None:
+            try:
+                win = self._cycle_window(st, kn)
+                if win is None:
+                    continue
+                if int(wp(d)) < win[0] + win[1]:
+                    if self._ring_streams() and self._staging(st) is not None:
+                        # caught up: copy the rows as they are released
+                        self._pending[d] = self._submit_fetch(st, kn, win, prefetched=True,
+                                                              streaming=True)
+                        self.ovl.add("streamed")
+                    elif final:
+                        self.ovl.add("not_ready")
+                    continue
+                self._pending[d] = self._submit_fetch(st, kn, win, prefetched=True)
+            except Exception:                      # noqa: BLE001 -- a prefetch never breaks a cycle
+                _LOG.warning("prefetch of dm %d cycle %d failed (ignored)", d, kn, exc_info=True)
                 continue
-            if int(wp(d)) < win[0] + win[1]:
-                if final:
-                    self.ovl.add("not_ready")
-                continue
-            self._pending[d] = self._submit_fetch(st, kn, win, prefetched=True)
             self.ovl.add("submitted")
             n += 1
         return n
 
+    def _upload_landed(self) -> int:
+        """GPU, O2: enqueue the H2D of every prefetched window that has landed (cycle
+        ``k + 1``'s rows while cycle ``k`` decodes; the copy stream is idle then), so
+        the next cycle's K0 does not wait for it. Returns the number enqueued."""
+        if self._gpu is None or not self._pending:
+            return 0
+        n = 0
+        for d, job in self._pending.items():
+            if job.dev is not None or job.slot is None or not job.done() or job.incomplete:
+                continue
+            if any(f.exception() is not None for f in job.futs):
+                continue                                  # the cycle's consume raises it
+            try:
+                raw, valid = job.result()
+                job.dev = self._gpu.h2d_ahead(self.states[d], raw, valid)
+            except Exception:                             # noqa: BLE001 -- k0 does it later
+                _LOG.warning("h2d ahead of dm %d failed (ignored)", d, exc_info=True)
+                job.dev = None
+                continue
+            n += job.dev is not None
+        return n
+
     def _next_dm(self, todo: List[DmState], jobs: Dict[int, FetchJob]) -> DmState:
-        """O3: the first DM of ``todo`` (tier order) whose copy has landed (one with
-        nothing to fetch is ready); blocks until one has. ``dm_order="tier"``:
+        """O3: a DM of ``todo`` whose copy has landed (one with nothing to fetch is
+        ready) -- of several, the smallest window first (its H2D, the GPU's first wait,
+        is shortest), ties in tier order; blocks until one has. ``dm_order="tier"``:
         ``todo[0]``."""
         if self.cfg.dm_order != "ready":
             return todo[0]
         while True:
-            for st in todo:
-                j = jobs.get(st.spec.d)
-                if j is None or j.done():
-                    return st
+            done = [st for st in todo
+                    if st.spec.d not in jobs or jobs[st.spec.d].done()]
+            if done:
+                return min(done, key=lambda st: (jobs[st.spec.d].nbytes
+                                                 if st.spec.d in jobs else -1))
             wait_first_done([jobs[st.spec.d] for st in todo])
 
     def _drain_jobs(self, jobs: Dict[int, FetchJob]) -> None:
@@ -941,6 +1136,7 @@ class OwnerEngine:
         rows, l1_dev = {}, {}
         # the ring copies (host memcpy / pread into each DM's pinned staging)
         # run on the prefetch pool, ahead of the main thread's launches
+        self._t_cycle0 = t_ph
         jobs = self._collect_jobs(k, order)
         try:
             todo = list(order)
@@ -992,6 +1188,7 @@ class OwnerEngine:
         sync_ms += ph["b_sync"]
         if self.cfg.prefetch_next:
             self._prefetch(k, order)
+            self._upload_landed()
             pf_ms += 1e3 * (time.perf_counter() - t_ph)
             t_ph = time.perf_counter()
         out = {}
@@ -1009,6 +1206,7 @@ class OwnerEngine:
         if self.cfg.prefetch_next:
             a = time.perf_counter()
             self._prefetch(k, order, final=True)
+            self._upload_landed()
             pf_ms += 1e3 * (time.perf_counter() - a)
             ph["prefetch"] = pf_ms
         for key in ("k0_ms", "image_ms", "layer1_ms", "k3b_ms", "decode_ms"):

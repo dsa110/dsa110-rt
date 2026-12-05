@@ -285,6 +285,18 @@ class RingV4Source:
         """Exclusive release edge (rows below it may be taken now)."""
         return self._edge(self._ct(d), d)
 
+    def complete_through(self, d: int) -> np.ndarray:
+        """Per stream: rows below are final (a streamed prefetch's chunk copies rows
+        final on all of ITS streams before the window's release)."""
+        return self._ct(d)
+
+    def complete_pos(self, d: int) -> int:
+        """Rows final on EVERY stream (``min complete_through``): what a streamed
+        prefetch copies before the window's release (rows the fan-in grace / deadline
+        rules release are copied with the window's last increment, as a whole-window
+        copy would)."""
+        return int(self._ct(d).min())
+
     def quorum_pos(self, d: int) -> int:
         """Rows final on at least ``min_streams`` streams (the scheduler's
         start: never a cycle only the deadline rule releases)."""
@@ -310,23 +322,33 @@ class RingV4Source:
     def wait_window_into(self, d: int, t_first: int, n_rows: int, *,
                          out: Optional[np.ndarray] = None,
                          timeout_s: Optional[float] = None,
-                         streams: Optional[Tuple[int, int]] = None
-                         ) -> Tuple[np.ndarray, np.ndarray]:
+                         streams: Optional[Tuple[int, int]] = None,
+                         count_window: bool = True,
+                         streams_final: bool = False) -> Tuple[np.ndarray, np.ndarray]:
         """As :meth:`wait_window`, copied into ``out`` (e.g. pinned staging).
         ``streams=(s0, s1)``: only those streams (``out [s1 - s0, n_rows, row_bytes]``,
         ``valid [s1 - s0, n_rows]``; :attr:`supports_stream_ranges`). The release rule is
         the DM's (every stream's ``complete_through``) whatever the range; the fan-in
         window counters count the range holding stream 0 only, the row counters add
-        up over ranges."""
+        up over ranges. With ``streams`` given, ``out`` need only be contiguous per
+        stream (``out[j]`` = rows x bytes: a row range of a larger staging window).
+        ``count_window=False``: an increment of a streamed window (row counters only;
+        :meth:`note_window` counts the window). ``streams_final`` (with ``streams``): the
+        rows may also be taken once final on every stream of the range, before the
+        DM-wide release (their classification cannot change any more)."""
         end = int(t_first) + int(n_rows)
-        part = streams is not None and (int(streams[0]), int(streams[1])) != (0, self.n_stream)
+        part = streams is not None and ((int(streams[0]), int(streams[1])) != (0, self.n_stream)
+                                        or (out is not None and not out.flags["C_CONTIGUOUS"]))
         if part and not self.supports_stream_ranges:
             raise ValueError(f"stream ranges need pread access (access={self.access})")
         t0 = time.monotonic()
         fan = self.fan[d]
+        rs = ((int(streams[0]), int(streams[1])) if streams_final and streams is not None
+              else None)
         while True:
             ct = self._ct(d)
-            if self._edge(ct, d) >= end:
+            if self._edge(ct, d) >= end or (rs is not None
+                                             and int(ct[rs[0]:rs[1]].min()) >= end):
                 break
             if timeout_s is not None and time.monotonic() - t0 >= float(timeout_s):
                 fan["timeouts"] += 1
@@ -350,7 +372,7 @@ class RingV4Source:
         valid = (v & RV_PRESENT) != 0
         npres = int(valid.sum())
         with self._fan_lock:
-            if s0 == 0:
+            if s0 == 0 and count_window:
                 fan["windows"][status] = fan["windows"].get(status, 0) + 1
                 fan["last_status"], fan["last_n_final"] = status, n_final
                 fan["last_waited_ms"] = 1e3 * (time.monotonic() - t0)
@@ -358,6 +380,22 @@ class RingV4Source:
             fan["rows_missing"] += int(valid.size - npres)
             fan["rows_lapped"] += int(np.count_nonzero(v & RV_LAPPED))
         return w.view, valid
+
+    def note_window(self, d: int, t_first: int, n_rows: int) -> str:
+        """Count window ``[t_first, t_first + n_rows)`` in the fan-in window counters as
+        a ``count_window`` copy would, at the ring's state now (a streamed prefetch: its
+        increments do not count it). Returns the status."""
+        end = int(t_first) + int(n_rows)
+        ct = self._ct(d)
+        n_final = int((ct >= end).sum())
+        status = ("complete" if n_final == ct.size else
+                  "fan_in" if n_final >= self.need else "deadline")
+        fan = self.fan[d]
+        with self._fan_lock:
+            fan["windows"][status] = fan["windows"].get(status, 0) + 1
+            fan["last_status"], fan["last_n_final"] = status, n_final
+            fan["last_waited_ms"] = 0.0
+        return status
 
     def fan_in(self, d: int) -> dict:
         f = self.fan[d]

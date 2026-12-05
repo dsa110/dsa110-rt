@@ -163,3 +163,58 @@ def test_overlap_on_equals_off_bit_for_bit(fid):
     assert st["prefetch_hits_total"] == n_dm * (len(ks) - 2)       # all but first + jump
     assert st["prefetch_seek_discards_total"] == n_dm
     print(f"\n{fid}: {len(ks)} cycles, {n_c} candidates identical; overlap {st}")
+
+
+class PacedDetRing(DetRing):
+    """:class:`DetRing` whose rows are released at the real-time rate (the engine is
+    caught up: cycle k + 1's rows arrive while cycle k runs -> streaming prefetch)."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        import time
+        self._time = time.monotonic
+        self.t0 = self._time()
+        self.start_cycle = 64
+
+    def write_pos(self, d):
+        spec = self.plan.by_d(d)
+        cyc = self.start_cycle + (self._time() - self.t0) / (6144 * 32.768e-6)
+        return int(cyc * spec.hop)
+
+    def complete_pos(self, d):
+        return self.write_pos(d)
+
+
+@_gpu
+def test_streaming_prefetch_on_equals_off_paced():
+    """Real-time paced ring, scheduler-driven (OwnerService wiring of the hint): the ON
+    engine streams cycle k + 1's rows while cycle k runs; the cycles it ran, re-run by
+    an OFF engine on the static ring, give bit-identical candidates."""
+    from dsart.x2.search.service import CycleScheduler
+
+    fid = OPOINTS[0]
+    eng = _engine(fid, ring_cls=PacedDetRing, fetch_chunks=4, prefetch_next=True,
+                  dm_order="ready", fetch_threads=12)
+    sched = CycleScheduler(eng.plan, eng.ring, max_lag_cycles=8)
+    eng.next_cycle_hint = sched.peek_next
+    eng.ring.t0 = eng.ring._time()
+    got = []
+    while len(got) < max(30, CYCLES // 2):
+        k = sched.next_cycle(timeout_s=5.0)
+        r = eng.process_cycle(k)
+        got.append((k, [_key(c) for c in r.candidates]))
+    st = eng.overlap_status()
+    eng.close()
+    del eng, r
+    gc.collect()
+    torch.cuda.empty_cache()
+    off = _engine(fid)
+    n_c = 0
+    for k, cands in got:
+        want = [_key(c) for c in off.process_cycle(k).candidates]
+        assert cands == want, f"cycle {k}"
+        n_c += len(want)
+    assert n_c > 0
+    assert st["prefetch_streamed_total"] > 0
+    assert st["prefetch_hit_fraction"] > 0.8
+    print(f"\npaced {fid}: {len(got)} cycles, {n_c} candidates identical; overlap {st}")
