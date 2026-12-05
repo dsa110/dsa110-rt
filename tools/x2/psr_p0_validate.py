@@ -22,6 +22,10 @@ Usage (h23)::
     PYTHONPATH=src $PY tools/x2/psr_p0_validate.py fold --vm vm.npz --events 261127ofby ... --out /tmp/fold.json
     PYTHONPATH=src $PY tools/x2/psr_p0_validate.py summary /tmp/fold.json
     # value map export (search node, needs torch): ... export-vm --out vm.npz
+    # a KB owner kernel (gridkern PLAN.md K5): the export carries the engine CSR's
+    # per-value footprints, which beam_ref then uses (multi-cell phasors):
+    #   ... export-vm --opoint 2x-baselines-ns4-cint4 --owner-kernel kb \
+    #       --owner-kernel-support 1.75,1.75 --out vm_kb175.npz
 """
 from __future__ import annotations
 
@@ -430,12 +434,31 @@ def run_fold_event(ev: str, *, plan, vm, dm=B1933_DM, nbin=128, grid_px=3, grid_
     return res
 
 
+def owner_csr_for(vm, kern):
+    """The engine's owner CSR for a multi-cell owner kernel (None for nearest: the
+    value cells are the footprints). Needs the gridkern K1-MAP builder (the
+    ``owner_kernel`` keyword of ``valuemap.dm_inputs_from_value_map``)."""
+    if kern.is_nearest:
+        return None
+    from dsart.x2.search.valuemap import dm_inputs_from_value_map
+    try:
+        inp = dm_inputs_from_value_map(vm, owner_kernel=kern)
+    except TypeError as exc:
+        raise SystemExit(f"this checkout's dm_inputs_from_value_map has no owner_kernel "
+                         f"support (gridkern K1-MAP not merged): {exc}")
+    if getattr(inp.csr, "ent_weight", None) is None:
+        raise SystemExit(f"owner kernel {kern.label()}: the CSR carries no entry weights")
+    return inp.csr
+
+
 def check_against_reference(slab, vm, *, d, f, plan, evdir, sid, g, n_rows=48) -> dict:
     """beam_ref (sum of the 64 stream beams with fine f's stage-2 shifts) vs
     search2x_ref.reimage_from_raw at integer pixels, and vs the engine's cutout stamp."""
     from dsart.x2.psr import beam_ref as B
     from dsart.x2.ref import search2x_ref as R
-    out = {}
+    kern = str(getattr(vm, "owner_kernel", "nearest") or "nearest")
+    flat = kern != "nearest"          # KB engine images are noise-flattened per pixel (K4)
+    out = {"owner_kernel": kern}
     f_loc = int(np.flatnonzero(np.asarray(slab.fine_global) == f)[0])
     sh = np.asarray(slab.shifts)[f_loc].astype(np.int64)
     out["slab_shifts_eq_plan"] = bool(np.array_equal(sh, np.asarray(plan.stage2_bins[f])))
@@ -468,7 +491,8 @@ def check_against_reference(slab, vm, *, d, f, plan, evdir, sid, g, n_rows=48) -
     pix = [(prow, pcol), (129, 128), (prow + 5, pcol - 7), (100, 200)]   # (128,128) = DC: masked
     errs, mags = [], []
     for (r, c) in pix:
-        bm, vd = B.stream_beams(slab, vm, lo=lo, n=n, rows=float(r), cols=float(c))
+        bm, vd = B.stream_beams(slab, vm, lo=lo, n=n, rows=float(r), cols=float(c),
+                                flatten=flat)
         s, _ = B.dedisperse(bm, vd, sh, lo=lo, out_rows=rows)
         errs.append(float(np.max(np.abs(s - img[:, r, c]))))
         mags.append(float(np.max(np.abs(img[:, r, c]))))
@@ -491,7 +515,8 @@ def check_against_reference(slab, vm, *, d, f, plan, evdir, sid, g, n_rows=48) -
                 int(np.flatnonzero(fg == f)[0])]
             res_e = []
             for (dy, dx) in [(0, 0), (3, -2), (-5, 4), (8, 8)]:
-                bm, vd = B.stream_beams(slab, vm, lo=lo, n=n, rows=float(prow + dy), cols=float(pcol + dx))
+                bm, vd = B.stream_beams(slab, vm, lo=lo, n=n, rows=float(prow + dy),
+                                        cols=float(pcol + dx), flatten=flat)
                 s, _ = B.dedisperse(bm, vd, sh, lo=lo, out_rows=srows)
                 e = st[:, hp + dy, hp + dx]
                 mine = s / sig
@@ -645,6 +670,9 @@ def main(argv=None) -> int:
     e.add_argument("--opoint", default="2x-gridded-ns4-cint4")
     e.add_argument("--antpos", default="/home/ubuntu/proj/dsa110-shell/dsa110-xengine/utils/antennas.out")
     e.add_argument("--dec", type=float, default=DEFAULT_PDEC)
+    e.add_argument("--owner-kernel", default="nearest", help="nearest | kb (gridkern K5)")
+    e.add_argument("--owner-kernel-support", default=None, help="WU,WV (kb), e.g. 1.75,1.75")
+    e.add_argument("--owner-kernel-beta", default=None, help="BU,BV | auto (kb)")
     e.add_argument("--out", required=True)
     fo = sub.add_parser("fold")
     fo.add_argument("--events", nargs="+", required=True)
@@ -674,9 +702,14 @@ def main(argv=None) -> int:
         from dsart.x2.opoint import opoint_from_id
         from dsart.x2.prod_inputs import value_map_for
         from dsart.x2.psr.beam_ref import value_map_to_npz
+        from dsart.x2.search.owner_kernel import parse_owner_kernel
+        kern = parse_owner_kernel(args.owner_kernel, args.owner_kernel_support,
+                                  args.owner_kernel_beta)
         vm = value_map_for(opoint_from_id(args.opoint), args.antpos, args.dec)
-        value_map_to_npz(vm, args.out)
-        print(f"pattern_id {int(vm.pattern_id)} streams {len(vm.streams)} -> {args.out}")
+        csr = owner_csr_for(vm, kern)
+        value_map_to_npz(vm, args.out, csr=csr, owner_kernel=kern.label())
+        print(f"pattern_id {int(vm.pattern_id)} streams {len(vm.streams)} owner kernel "
+              f"{kern.label()} -> {args.out}")
         return 0
     if args.cmd == "astrometry":
         t0 = time.time()

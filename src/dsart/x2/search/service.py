@@ -1001,8 +1001,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def start_psr_tap(svc: "OwnerService", a, *, node: str, geom: dict, clock: "MjdClock") -> tuple:
-    """Attach the pulsar track tap to the half's engine: ``(PsrTap, EtcdLink)``,
-    or ``(None, None)`` when the set-up fails (logged; the search runs on)."""
+    """Attach the pulsar track tap to the half's engine: ``(PsrTap, EtcdLink)``.
+
+    A set-up failure is LOUD (gridkern PLAN.md K5): logged at ERROR, and a
+    :class:`~dsart.x2.psr.tap.FailedTap` takes the tap's place so the half's mon
+    payload (``/mon/search_rt/<sid>/compute/<g>``) carries ``psrtrack.error`` (and
+    ``psrtrack.enabled = False``); the search runs on. Returns ``(FailedTap, None)``
+    then. A running tap publishes ``psrtrack.error`` too: "" or the DMs whose tap
+    tables failed (their jobs fail with that error)."""
+    link = None
     try:
         from ..psr.jobs import EtcdLink
         from ..psr.tap import PsrTap, TapConfig
@@ -1013,6 +1020,14 @@ def start_psr_tap(svc: "OwnerService", a, *, node: str, geom: dict, clock: "MjdC
         def lag():
             return float(max(m.lag_ms.values(), default=0.0)), int(sched.n_seeks)
 
+        kern = getattr(a, "owner_kernel", None)
+        if kern is not None and not hasattr(kern, "label"):
+            try:
+                from .owner_kernel import parse_owner_kernel
+                kern = parse_owner_kernel(str(kern), getattr(a, "owner_kernel_support", None),
+                                          getattr(a, "owner_kernel_beta", None))
+            except Exception:                                # noqa: BLE001
+                kern = str(kern)
         tap = PsrTap(svc.eng, cfg=TapConfig(out_dir=a.psrtrack_dir,
                                             budget_ms=float(a.psrtrack_budget_ms),
                                             max_jobs=int(a.psrtrack_max_jobs),
@@ -1020,16 +1035,28 @@ def start_psr_tap(svc: "OwnerService", a, *, node: str, geom: dict, clock: "MjdC
                                             resume_lag_ms=float(a.psrtrack_resume_lag_ms)),
                      sid=svc.sid, g=svc.g, host=node, cell_rad=float(geom["cell_l_rad"]),
                      mjd_of_native=clock.mjd_of_native, jobs=link.snapshot,
-                     publish=link.publish, lag_fn=lag)
+                     publish=link.publish, lag_fn=lag, owner_kernel=kern,
+                     opoint=getattr(a, "opoint", None))
         link.start()
         tap.start()
         svc.eng.psr_tap = tap
-        _LOG.info("psrtrack tap on: dir %s, budget %.1f ms, max %d jobs", a.psrtrack_dir,
-                  a.psrtrack_budget_ms, a.psrtrack_max_jobs)
+        _LOG.info("psrtrack tap on: dir %s, budget %.1f ms, max %d jobs, owner kernel %s "
+                  "(%d cell(s) per value)%s", a.psrtrack_dir, a.psrtrack_budget_ms,
+                  a.psrtrack_max_jobs, tap.owner_kernel, tap.n_slots,
+                  f"; ERRORS: {tap.status()['error']}" if tap.geom_errors else "")
         return tap, link
-    except Exception:                                        # noqa: BLE001 -- search first
-        _LOG.exception("psrtrack tap set-up failed; the search runs without it")
-        return None, None
+    except Exception as exc:                                 # noqa: BLE001 -- search first
+        _LOG.error("psrtrack tap set-up FAILED; the search runs without it (mon "
+                   "psrtrack.error): %r", exc, exc_info=True)
+        if link is not None and link.is_alive():
+            try:
+                link.stop()
+            except Exception:                                # noqa: BLE001
+                pass
+        from ..psr.tap import FailedTap
+        failed = FailedTap(f"set-up failed: {exc!r}"[:500])
+        svc.eng.psr_tap = failed
+        return failed, None
 
 
 def _value_map_for(op, antpos_path: str, dec_deg: float):

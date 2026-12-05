@@ -82,6 +82,11 @@ Tracks stay within |l|, |m| <= 0.48 * N * cell (inside the imaged field).
 ```
 
 `sid` is the search node id (1, 2, 9, 13 -> hosts n01, n02, n09, n13 = `nNN.pro.pvt`), `g` the GPU half.
+Since gridkern K5 (2026-12-05) the status also carries `owner_kernel` (`OwnerKernel.label()`,
+e.g. `nearest`, `kb1.75x1.75b2.69,3.06`; `kb?...` when the tap could not name it) and
+`opoint`. The half's own mon payload (`/mon/search_rt/<sid>/compute/<g>`) carries
+`psrtrack = {enabled, error, owner_kernel, n_slots, ...}`; a failed tap set-up shows
+`psrtrack.enabled = false` and `psrtrack.error` (the search runs on without the tap).
 
 ## Node output -- `/home/ubuntu/data/psrtrack/<job_id>/`
 
@@ -98,7 +103,12 @@ Tracks stay within |l|, |m| <= 0.48 * N * cell (inside the imaged field).
 * `beam.json`: job copy (without `track`), `coarse_d`, `tier`, `t_native`,
   `n_samples`, `valid_frac_per_chan[64]`, `ref_freqs_mhz[64]`, `cell_rad`,
   `positions` (decimated `[mjd, row, col]`), `tap_ms_max`, `dropped_rows`,
-  `code_version`.
+  `code_version`; since gridkern K5 also `owner_kernel`, `opoint`, `owner_id`,
+  `n_slots` (owner cells per value: 1 nearest, <= 4 KB) and `pix_scale_ratio`
+  (`[min, max]` along the track of the per-pixel image scale / `image_scale`; null
+  for a uniform map). psrfold's expected S/N uses the exact response map of
+  `owner_kernel` on the op-point's format (gridkern K8,
+  `configs/x2/gridkern_response/`).
 * `DONE`: empty file written last, after beam.fil is closed.
 
 ## h23 products -- `/dataz/dsa110/operations/psrfold/<YYYYMMDD>/<job_id>/`

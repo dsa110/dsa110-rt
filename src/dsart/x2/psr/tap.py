@@ -13,13 +13,22 @@ stream ``s`` contributed, BEFORE the stage-2 (inter-sub-band) shifts:
   (row/v axis, col/u axis; recovered from the owner CSR entries: a ``conj``
   entry sits at the mirror of the value's cell), ``y' = row - N/2``,
   ``x' = col - N/2`` (fractional);
-* ``A = image_scale / N^2`` -- the engine image's own normalisation, so
+* ``A = image_scale(pixel) / N^2`` -- the engine image's own normalisation
+  (the per-pixel scale of ``DmState.mask_scaled`` at the job's pixel, bilinear
+  between pixels: the KB noise-flattening map, gridkern PLAN.md K4; a uniform
+  map gives today's scalar ``image_scale`` exactly), so
   ``sum_s tap[s, t - shifts[f, s]]`` at an integer pixel IS the engine's
   image value of fine DM ``f`` at row ``t`` (tests/x2/test_psr_tap.py pins
   this against the engine on the CPU path). The edge mask's checkerboard
   ``(-1)^(x+y)`` is exactly the DC-at-centre phase the signed ``(U, W)``
   carry, so the tap uses the mask's magnitude 1 (it does NOT zero the DC
   pixel or the edge ring -- a pulsar crossing the phase centre stays visible);
+* multi-cell owner kernels (KB, gridkern PLAN.md K5): a value spread over
+  several cells by the owner CSR's per-entry ``ent_weight`` contributes
+  ``Re(val * P_v)``, ``P_v = sum_k a_vk exp(2 pi i (U_vk y' + W_vk x') / N)``
+  over its own cells (:mod:`.footprint`: separable, <= 2 x 2 cells at KB 1.75);
+  nearest (``ent_weight`` None) has one cell of weight exactly 1 and runs
+  today's kernels unchanged (bit-identical phasors and folds);
 * stage 2: output row ``t`` of fine DM ``f`` reads stream ``s`` at row
   ``t - shifts[f, s]`` (``shifts >= 0`` = delay from the sub-band reference
   down to nu_bot), so tap channel ``s`` holds arrival times at the stream's
@@ -57,13 +66,15 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 
 from .filwriter import FilterbankWriter
+from .footprint import csr_footprints
 from .jobs import TrackJob, status_key
 
-__all__ = ["TapConfig", "DmTapGeom", "PsrTap", "tap_rows", "tap_phasors", "TAP_CODE_VERSION"]
+__all__ = ["TapConfig", "DmTapGeom", "PsrTap", "FailedTap", "tap_rows", "tap_phasors",
+           "TAP_CODE_VERSION"]
 
 _LOG = logging.getLogger("dsart.x2.psr.tap")
 
-TAP_CODE_VERSION = "psrtap-1 (2026-12-04)"
+TAP_CODE_VERSION = "psrtap-2 (2026-12-05: multi-cell owner kernels, per-pixel scale)"
 NATIVE_S = 32.768e-6
 CYCLE_NATIVE = 6144
 
@@ -103,21 +114,37 @@ def tap_rows(codes, q, t0: int, n: int, *, max_tmp_bytes: int = 32 << 20):
     return out
 
 
-def tap_phasors(U, W, amp, yx, n_grid: int):
+def tap_phasors(U, W, amp, yx, n_grid: int, jscale=None):
     """``q [S, J, V, 2]`` float32 for pixel positions ``yx [J, 2]`` (fractional
     ``(row, col)``): ``amp * (cos phi, -sin phi)``, ``phi = 2 pi (U y' + W x') / N``,
     computed in float64 with the phase reduced mod 2 pi before the cos/sin.
-    ``U, W, amp``: float64 ``[S, V]`` (``amp = 0`` for unused values)."""
+    ``U, W, amp``: float64 ``[S, V]`` (one cell per value; ``amp = 0`` for unused
+    values) or ``[S, V, M]`` (multi-cell footprints: ``q = sum_m amp_m (cos, -sin)``,
+    unused slots ``amp = 0``). ``jscale``: optional float64 ``[J]`` per-job factor
+    (the per-pixel image-scale ratio; None = 1, bit-identical)."""
     import torch
 
     N = float(n_grid)
     yx = yx.to(torch.float64)
+    if U.dim() == 3:
+        yp = (yx[:, 0] - N / 2.0)[None, :, None, None]
+        xp = (yx[:, 1] - N / 2.0)[None, :, None, None]
+        p = (U[:, None] * yp + W[:, None] * xp) / N               # [S, J, V, M]
+        p = p - torch.floor(p)
+        ph = (2.0 * np.pi) * p
+        a = amp[:, None]
+        if jscale is not None:
+            a = a * torch.as_tensor(jscale, dtype=torch.float64, device=a.device)[None, :, None, None]
+        return torch.stack(((a * torch.cos(ph)).sum(-1), -(a * torch.sin(ph)).sum(-1)),
+                           dim=-1).to(torch.float32)
     yp = (yx[:, 0] - N / 2.0)[None, :, None]
     xp = (yx[:, 1] - N / 2.0)[None, :, None]
     p = (U[:, None, :] * yp + W[:, None, :] * xp) / N             # [S, J, V]
     p = p - torch.floor(p)
     ph = (2.0 * np.pi) * p
     a = amp[:, None, :]
+    if jscale is not None:
+        a = a * torch.as_tensor(jscale, dtype=torch.float64, device=a.device)[None, :, None]
     return torch.stack((a * torch.cos(ph), -a * torch.sin(ph)), dim=-1).to(torch.float32)
 
 
@@ -144,6 +171,37 @@ extern "C" __global__ void psr_q(const float* __restrict__ ey, const float* __re
     float pim = py[0] * px[1] + py[1] * px[0];
     q[i * 2] = a * pr;
     q[i * 2 + 1] = -a * pim;
+}
+// multi-cell footprints (KB owner kernel): q[s, j, v] = (Re Q, -Im Q),
+// Q = sum_m amp[s, v, m] * ey[j, ui[s, v, m]] * ex[j, wi[s, v, m]]   (amp 0 = unused slot)
+extern "C" __global__ void psr_qm(const float* __restrict__ ey, const float* __restrict__ ex,
+                                  const int* __restrict__ ui, const int* __restrict__ wi,
+                                  const float* __restrict__ amp, float* __restrict__ q,
+                                  int S, int V, int J, int N, int M)
+{
+    long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    long long tot = (long long)S * J * V;
+    if (i >= tot) return;
+    int v = (int)(i % V);
+    long long r = i / V;
+    int j = (int)(r % J);
+    int s = (int)(r / J);
+    long long svm = ((long long)s * V + v) * M;
+    const float* eyj = ey + (long long)j * N * 2;
+    const float* exj = ex + (long long)j * N * 2;
+    float qr = 0.f, qi = 0.f;
+    for (int m = 0; m < M; ++m) {
+        float a = amp[svm + m];
+        if (a == 0.f) continue;
+        const float* py = eyj + (long long)ui[svm + m] * 2;
+        const float* px = exj + (long long)wi[svm + m] * 2;
+        float pr = py[0] * px[0] - py[1] * px[1];
+        float pim = py[0] * px[1] + py[1] * px[0];
+        qr = fmaf(a, pr, qr);
+        qi = fmaf(a, pim, qi);
+    }
+    q[i * 2] = qr;
+    q[i * 2 + 1] = -qi;
 }
 // out[s, j0 + j, t] += sum_{v in chunk} re[s, v, slot(t)] q[s, j, v, 0] + im[...] q[s, j, v, 1]
 // codes [S, V, R] char2 (time-minor ring); one thread per (stream, row), grid.z = V chunks
@@ -190,29 +248,44 @@ def _gpu_module():
         import cupy as cp
         _GPU_MOD = cp.RawModule(code=_CUDA_SRC, backend="nvrtc", options=("--std=c++14",))
         _GPU_MOD.get_function("psr_q")
+        _GPU_MOD.get_function("psr_qm")
         _GPU_MOD.get_function("psr_tap")
     return _GPU_MOD
 
 
-def phase_tables(yx: np.ndarray, n_grid: int) -> np.ndarray:
+def phase_tables(yx: np.ndarray, n_grid: int, jscale=None) -> np.ndarray:
     """float32 ``[2, J, N, 2]``: ``exp(2 pi i k y' / N)`` (row axis) and the same for
-    ``x'`` (col axis), ``k = index - N/2``; the phase reduced mod 1 in float64."""
+    ``x'`` (col axis), ``k = index - N/2``; the phase reduced mod 1 in float64.
+    ``jscale [J]`` (optional, float64): folded into the row-axis table of each job
+    (the per-pixel image-scale ratio; None = today's tables bit for bit)."""
     N = int(n_grid)
     k = np.arange(N, dtype=np.float64) - N // 2
     out = np.empty((2, yx.shape[0], N, 2), dtype=np.float32)
     for a in range(2):
         p = k[None, :] * (np.asarray(yx[:, a], np.float64)[:, None] - N / 2.0) / N
         p = 2.0 * np.pi * (p - np.floor(p))
-        out[a, :, :, 0] = np.cos(p)
-        out[a, :, :, 1] = np.sin(p)
+        if a == 0 and jscale is not None:
+            js = np.asarray(jscale, np.float64).reshape(-1, 1)
+            out[a, :, :, 0] = np.cos(p) * js
+            out[a, :, :, 1] = np.sin(p) * js
+        else:
+            out[a, :, :, 0] = np.cos(p)
+            out[a, :, :, 1] = np.sin(p)
     return out
 
 
-def gpu_tap(codes, geom: "DmTapGeom", yx: np.ndarray, t0: int, n: int, *, vchunk: int = 96):
+_AUTO = object()
+
+
+def gpu_tap(codes, geom: "DmTapGeom", yx: np.ndarray, t0: int, n: int, *, vchunk: int = 96,
+            jscale=_AUTO):
     """The GPU tap (current torch stream): ``[S, J, n]`` float32 device tensor, the
     same numbers as :func:`tap_phasors` + :func:`tap_rows` (fp32; the ``v`` sum in
     chunks with atomics, so the order differs). No host sync, no copy of the codes:
-    one small kernel for the phasors, one over the code ring rows."""
+    one small kernel for the phasors (``psr_q`` one cell per value -- today's,
+    unchanged; ``psr_qm`` multi-cell footprints), one over the code ring rows.
+    ``jscale [J]``: per-job image-scale ratio (None = 1), folded into the phase
+    tables; default: ``geom.ratio_at(yx)`` (the engine's per-pixel scale map)."""
     import cupy as cp
     import torch
 
@@ -224,7 +297,10 @@ def gpu_tap(codes, geom: "DmTapGeom", yx: np.ndarray, t0: int, n: int, *, vchunk
     J = int(yx.shape[0])
     N = int(geom.n_grid)
     ui, wi, amp = geom.gpu_tables(dev)
-    tabs = torch.from_numpy(phase_tables(yx, N)).pin_memory().to(dev, non_blocking=True)
+    M = int(geom.n_slots)
+    if jscale is _AUTO:
+        jscale = geom.ratio_at(yx)
+    tabs = torch.from_numpy(phase_tables(yx, N, jscale)).pin_memory().to(dev, non_blocking=True)
     out = torch.zeros((S, J, int(n)), dtype=torch.float32, device=dev)
     stream = torch.cuda.current_stream()
     with cp.cuda.ExternalStream(stream.cuda_stream):
@@ -234,10 +310,16 @@ def gpu_tap(codes, geom: "DmTapGeom", yx: np.ndarray, t0: int, n: int, *, vchunk
             ey = tabs[0, j0:j0 + jn].contiguous()
             ex = tabs[1, j0:j0 + jn].contiguous()
             tot = S * jn * V
-            mod.get_function("psr_q")(
-                ((tot + 255) // 256,), (256,),
-                (_ptr(ey), _ptr(ex), _ptr(ui), _ptr(wi), _ptr(amp), _ptr(q), np.int32(S),
-                 np.int32(V), np.int32(jn), np.int32(N)))
+            if M == 1:
+                mod.get_function("psr_q")(
+                    ((tot + 255) // 256,), (256,),
+                    (_ptr(ey), _ptr(ex), _ptr(ui), _ptr(wi), _ptr(amp), _ptr(q), np.int32(S),
+                     np.int32(V), np.int32(jn), np.int32(N)))
+            else:
+                mod.get_function("psr_qm")(
+                    ((tot + 255) // 256,), (256,),
+                    (_ptr(ey), _ptr(ex), _ptr(ui), _ptr(wi), _ptr(amp), _ptr(q), np.int32(S),
+                     np.int32(V), np.int32(jn), np.int32(N), np.int32(M)))
             mod.get_function("psr_tap")(
                 ((int(n) + 127) // 128, S, (V + vchunk - 1) // vchunk), (128,),
                 (_ptr(codes), _ptr(q), _ptr(out), np.int32(S), np.int32(V), np.int32(R),
@@ -246,50 +328,144 @@ def gpu_tap(codes, geom: "DmTapGeom", yx: np.ndarray, t0: int, n: int, *, vchunk
     return out
 
 
+def _fill_inactive(r: np.ndarray, ok: np.ndarray) -> np.ndarray:
+    """``r`` with every ``~ok`` pixel set from its active 4-neighbours (mean), grown
+    pass by pass (the edge ring is a few pixels; the DC hole one)."""
+    r = np.where(ok, r, 0.0)
+    ok = ok.copy()
+    for _ in range(r.shape[0]):
+        if ok.all():
+            break
+        acc = np.zeros_like(r)
+        cnt = np.zeros_like(r)
+        for ax, sh in ((0, 1), (0, -1), (1, 1), (1, -1)):
+            acc += np.roll(np.where(ok, r, 0.0), sh, axis=ax)
+            cnt += np.roll(ok.astype(np.float64), sh, axis=ax)
+        new = (~ok) & (cnt > 0)
+        if not new.any():
+            break
+        r = np.where(new, acc / np.maximum(cnt, 1.0), r)
+        ok = ok | new
+    return np.where(ok, r, 1.0)
+
+
+def _host(x):
+    """A torch tensor (any device) as numpy; anything else unchanged."""
+    if hasattr(x, "detach") and hasattr(x, "cpu"):
+        return x.detach().cpu().numpy()
+    return x
+
+
+def pixel_scale_map(st, n_grid: int):
+    """``(scale_ref, ratio)`` of a DM state: the engine's per-pixel image scale is
+    ``scale_ref * ratio[row, col]``. ``ratio`` is None when the map is uniform (today:
+    ``mask_scaled = mask * image_scale`` with ``|mask|`` 1 or 0 -- the tap then uses
+    the scalar ``image_scale``, bit-identical); else a float64 ``[N, N]`` map
+    (``|mask_scaled| / f32(image_scale)`` on the active pixels, the masked edge ring
+    and DC pixel filled from their neighbours: the tap keeps those visible).
+    Accepts the KB noise-flattening forms of gridkern PLAN.md K4: ``mask_scaled``
+    ``[N, N]`` or flat ``[N*N]`` per pixel, ``image_scale`` scalar or per pixel."""
+    N = int(n_grid)
+    isc = np.asarray(_host(getattr(st, "image_scale", 1.0)), dtype=np.float64)
+    if isc.ndim > 0 and isc.size == N * N:
+        m = isc.reshape(N, N)
+        ok = np.isfinite(m) & (m > 0)
+        if not ok.any():
+            raise ValueError("per-pixel image_scale has no positive pixel")
+        ref = float(np.median(m[ok]))
+        r = _fill_inactive(m / ref, ok)
+        return ref, (None if np.all(r == 1.0) else r)
+    if isc.ndim > 0:
+        if isc.size != 1:
+            raise ValueError(f"image_scale of {isc.size} values for an {N}x{N} image")
+        isc = isc.reshape(())
+    ref = float(isc)
+    ms = getattr(st, "mask_scaled", None)
+    if ms is None:
+        return ref, None
+    ms = np.asarray(_host(ms), dtype=np.float32)
+    if ms.size != N * N:
+        if ms.size == 1:
+            return ref, None
+        raise ValueError(f"mask_scaled of {ms.size} values for an {N}x{N} image")
+    am = np.abs(ms.reshape(N, N)).astype(np.float64)
+    ok = am > 0
+    if not ok.any():
+        raise ValueError("mask_scaled has no active pixel")
+    r = am / float(np.float32(ref))
+    if np.all(r[ok] == 1.0):
+        return ref, None
+    return ref, _fill_inactive(r, ok)
+
+
 @dataclass
 class DmTapGeom:
-    """Static per-DM tap tables from the owner CSR + decode constants."""
+    """Static per-DM tap tables from the owner CSR + decode constants.
 
-    U: np.ndarray            # [S, V] float64 signed row-axis frequency (cells)
-    W: np.ndarray            # [S, V] float64 signed col-axis frequency (cells)
-    amp: np.ndarray          # [S, V] float64 c_v * w_v * image_scale / N^2 (0 = unused)
+    One cell per value (nearest, today): ``U, W, amp`` are ``[S, V]``. Multi-cell
+    footprints (KB owner kernel): ``[S, V, M]`` (:func:`.footprint.csr_footprints`;
+    ``amp`` 0 for unused slots)."""
+
+    U: np.ndarray            # [S, V] or [S, V, M] float64 signed row-axis frequency (cells)
+    W: np.ndarray            # [S, V] or [S, V, M] float64 signed col-axis frequency (cells)
+    amp: np.ndarray          # c_v * w_v * a_vk * image_scale / N^2 (0 = unused)
     n_grid: int
     image_scale: float
+    ratio: Optional[np.ndarray] = None      # [N, N] per-pixel scale / image_scale (None = 1)
+    owner_id: Optional[str] = None
     dev: dict = field(default_factory=dict)     # device copies (torch)
 
+    @property
+    def n_slots(self) -> int:
+        return 1 if self.U.ndim == 2 else int(self.U.shape[2])
+
     @classmethod
-    def build(cls, st) -> "DmTapGeom":
+    def build(cls, st, fp_cache: Optional[dict] = None) -> "DmTapGeom":
         inp = st.inp
         csr = inp.csr
         N = int(csr.n_grid)
-        S = int(csr.n_stream)
         V = int(np.asarray(inp.c_v).shape[1])
-        ne = np.diff(np.asarray(csr.cell_ptr, dtype=np.int64))
-        cell = np.repeat(np.arange(csr.n_active), ne)
-        u = np.asarray(csr.cell_u, np.int64)[cell]
-        w = np.asarray(csr.cell_w, np.int64)[cell]
-        cj = np.asarray(csr.ent_conj).astype(bool)
-        u = np.where(cj, (N - u) % N, u)                    # the value's own full-plane cell
-        w = np.where(cj, (N - w) % N, w)
-        s = np.asarray(csr.ent_stream, np.int64)
-        v = np.asarray(csr.ent_value, np.int64)
-        U = np.zeros((S, V))
-        W = np.zeros((S, V))
-        has = np.zeros((S, V), dtype=bool)
-        U[s, v] = u - N // 2
-        W[s, v] = w - N // 2
-        has[s, v] = True
-        # every entry of one value must name the same cell (direct / mirror pair)
-        if not (np.array_equal(U[s, v], u - N // 2) and np.array_equal(W[s, v], w - N // 2)):
-            raise ValueError("owner CSR: a value's entries disagree on its cell")
+        key = (id(csr), V)
+        fp = fp_cache.get(key) if fp_cache is not None else None
+        if fp is None:
+            fp = csr_footprints(csr, V)
+            if fp_cache is not None:
+                fp_cache[key] = fp          # (a cache local to one set-up: csrs alive)
         cw = np.asarray(inp.c_v, np.float64) * np.asarray(inp.weights(), np.float64)
         # the engine decodes in fp32: ((code * f32(c)) * f32(w)); fold both into amp
-        scale = float(st.image_scale)
-        amp = np.where(has, cw * (scale / float(N * N)), 0.0)
-        return cls(U=U, W=W, amp=amp, n_grid=N, image_scale=scale)
+        scale, ratio = pixel_scale_map(st, N)
+        amp_v = np.where(fp.has, cw * (scale / float(N * N)), 0.0)
+        if fp.n_slots == 1:
+            # one cell per value: today's [S, V] tables (a == 1.0 exactly for nearest)
+            U = np.ascontiguousarray(fp.U[..., 0])
+            W = np.ascontiguousarray(fp.W[..., 0])
+            amp = amp_v * fp.a[..., 0]
+        else:
+            U, W = fp.U, fp.W
+            amp = amp_v[..., None] * fp.a
+        return cls(U=U, W=W, amp=amp, n_grid=N, image_scale=scale, ratio=ratio,
+                   owner_id=getattr(csr, "owner_id", None))
+
+    def ratio_at(self, yx: np.ndarray) -> Optional[np.ndarray]:
+        """Per-job ``[J]`` image-scale ratio at fractional pixels ``yx [J, 2]``
+        (bilinear; exact at integer pixels), or None for a uniform map."""
+        if self.ratio is None:
+            return None
+        N = self.n_grid
+        yx = np.asarray(yx, np.float64).reshape(-1, 2)
+        y = np.clip(yx[:, 0], 0.0, N - 1.0)
+        x = np.clip(yx[:, 1], 0.0, N - 1.0)
+        y0 = np.minimum(np.floor(y).astype(np.int64), N - 2)
+        x0 = np.minimum(np.floor(x).astype(np.int64), N - 2)
+        fy, fx = y - y0, x - x0
+        r = self.ratio
+        out = ((1 - fy) * ((1 - fx) * r[y0, x0] + fx * r[y0, x0 + 1])
+               + fy * ((1 - fx) * r[y0 + 1, x0] + fx * r[y0 + 1, x0 + 1]))
+        return out
 
     def gpu_tables(self, device):
-        """``(ui, wi, amp)`` device int32 / int32 / float32 ``[S, V]`` for :func:`gpu_tap`."""
+        """``(ui, wi, amp)`` device int32 / int32 / float32 ``[S, V]`` (``[S, V, M]``
+        multi-cell) for :func:`gpu_tap`."""
         import torch
 
         key = "g:" + str(device)
@@ -311,9 +487,48 @@ class DmTapGeom:
         return self.dev[key]
 
 
+class FailedTap:
+    """Stand-in for a tap whose set-up failed (``start_psr_tap``): the engine's
+    per-cycle call is a no-op and :meth:`status` carries the error, so the half's
+    mon payload shows ``psrtrack.error`` while the search runs on."""
+
+    def __init__(self, error: str) -> None:
+        self.error = str(error)
+
+    def on_cycle(self, engine, k: int) -> None:
+        return None
+
+    def start(self) -> None:
+        return None
+
+    def stop(self, timeout_s: float = 0.0) -> None:
+        return None
+
+    def status(self) -> dict:
+        return dict(enabled=False, error=self.error, jobs_recording=0)
+
+
 # ---------------------------------------------------------------------------
 # job bookkeeping
 # ---------------------------------------------------------------------------
+
+
+def _kernel_label(owner_kernel, engine=None) -> str:
+    """The owner kernel's label (``OwnerKernel.label()``, e.g. "nearest",
+    "kb1.75x1.75b2.69,3.06"): the explicit argument (a label or an ``OwnerKernel``),
+    else the engine's / its config's ``owner_kernel``, else from the CSRs ("nearest"
+    when no DM carries ``ent_weight``)."""
+    for k in (owner_kernel, getattr(engine, "owner_kernel", None),
+              getattr(getattr(engine, "cfg", None), "owner_kernel", None)):
+        if k is None or k == "":
+            continue
+        lab = getattr(k, "label", None)
+        return str(lab() if callable(lab) else k)
+    states = getattr(engine, "states", {}) or {}
+    if all(getattr(st.inp.csr, "ent_weight", None) is None for st in states.values()):
+        return "nearest"
+    ids = sorted({str(getattr(st.inp.csr, "owner_id", None) or "") for st in states.values()})
+    return "kb?" + (":" + ",".join(i for i in ids if i) if any(ids) else "")
 
 
 @dataclass
@@ -370,7 +585,8 @@ class PsrTap:
     def __init__(self, engine, *, cfg: Optional[TapConfig] = None, sid: int, g: int,
                  host: str, cell_rad: float, mjd_of_native: Callable,
                  jobs: Callable, publish: Optional[Callable[[str, dict], None]] = None,
-                 lag_fn: Optional[Callable[[], tuple]] = None) -> None:
+                 lag_fn: Optional[Callable[[], tuple]] = None,
+                 owner_kernel: Optional[str] = None, opoint: Optional[str] = None) -> None:
         self.eng = engine
         self.cfg = cfg or TapConfig()
         self.sid, self.g, self.host = int(sid), int(g), str(host)
@@ -381,6 +597,9 @@ class PsrTap:
         self.publish_fn = publish
         self.lag_fn = lag_fn
         self.geom: Dict[int, DmTapGeom] = {}
+        self.geom_errors: Dict[int, str] = {}     # DM -> set-up error (its jobs fail loudly)
+        self.opoint = str(opoint) if opoint else ""
+        self.owner_kernel = _kernel_label(owner_kernel, engine)
         self.runs: Dict[str, JobRun] = {}         # recording (cycle thread owns the set)
         self.seen: Dict[str, str] = {}            # job_id -> final state on this half
         self.refs_mhz = self._ref_freqs_mhz()
@@ -404,10 +623,21 @@ class PsrTap:
         # static tables for every owned DM up front (and on the device: no H2D
         # of them, and no first-use sync, inside a cycle)
         gpu = getattr(engine, "_gpu", None)
+        fp_cache: dict = {}                       # DMs share one CSR: footprints once
         for d, st in engine.states.items():
-            self.geom[d] = DmTapGeom.build(st)
-            if gpu is not None:
-                self.geom[d].gpu_tables(gpu.dev)
+            try:
+                self.geom[d] = DmTapGeom.build(st, fp_cache=fp_cache)
+                if gpu is not None:
+                    self.geom[d].gpu_tables(gpu.dev)
+            except Exception as exc:                       # noqa: BLE001 -- loud, per DM
+                self.geom.pop(d, None)
+                self.geom_errors[d] = f"DM {d} tap tables: {exc!r}"
+                _LOG.error("psrtrack: %s (its jobs will fail)", self.geom_errors[d],
+                           exc_info=True)
+        if not self.geom:
+            raise RuntimeError("psrtrack: no DM tap tables: " + "; ".join(
+                self.geom_errors.values()))
+        self.n_slots = max(g.n_slots for g in self.geom.values())
         if gpu is not None:
             _gpu_module()                                  # NVRTC compile before the first cycle
             try:
@@ -421,6 +651,8 @@ class PsrTap:
         kernel loads happen here, not inside a live cycle (G2: first tap 2.5-8 ms)."""
         J = max(1, min(GPU_MAXJ, int(self.cfg.max_jobs)))
         for d, st in self.eng.states.items():
+            if d not in self.geom:
+                continue
             yx = np.full((J, 2), self.N / 2.0)
             _host, (_e0, e1) = gpu.psr_tap(st, self.geom[d], yx, 0, int(st.spec.hop))
             e1.synchronize()
@@ -461,6 +693,8 @@ class PsrTap:
         return dict(jobs_recording=len(self.runs), tap_host_ms=round(self.last_host_ms, 3),
                     tap_gpu_ms=round(self.last_gpu_ms, 3), queue=self._n_data,
                     paused=bool(self.paused), lag_ms=round(self.last_lag_ms, 1),
+                    enabled=True, error="; ".join(self.geom_errors.values()),
+                    owner_kernel=self.owner_kernel, n_slots=int(self.n_slots),
                     **dict(self.counters))
 
     # ------------------------------------------------------------------
@@ -608,6 +842,8 @@ class PsrTap:
         t0, _t1 = spec.cycle_rows(k)
         run = JobRun(job=job, d=d)
         try:
+            if d in self.geom_errors:
+                raise RuntimeError(self.geom_errors[d])
             if d not in self.geom:
                 self.geom[d] = DmTapGeom.build(st)
             run.path = Path(self.cfg.out_dir) / job.job_id
@@ -625,7 +861,11 @@ class PsrTap:
                             t_native=int(spec.t_native), fine_local=f,
                             fine_global_used=int(fg[f]), fine_dm_used=float(spec.fine_dm[f]),
                             stage2_bins=[int(v) for v in spec.shifts[f]],
-                            image_scale=float(self.geom[d].image_scale))
+                            image_scale=float(self.geom[d].image_scale),
+                            owner_kernel=self.owner_kernel, opoint=self.opoint,
+                            owner_id=self.geom[d].owner_id,
+                            n_slots=int(self.geom[d].n_slots),
+                            pix_scale_ratio=None if self.geom[d].ratio is None else [])
         except Exception as exc:                           # noqa: BLE001
             self.seen[job.job_id] = "failed"
             self.counters["failed"] += 1
@@ -675,16 +915,24 @@ class PsrTap:
                         r.positions.append([mjd_mid, float(yx[j, 0]), float(yx[j, 1])])
                         r.last_pos_mjd = mjd_mid
                 geom = self.geom[d]
+                js = geom.ratio_at(yx)
+                if js is not None:
+                    for j, r in enumerate(runs):            # (min, max) along the track
+                        pr = r.meta.get("pix_scale_ratio")
+                        v = float(js[j])
+                        r.meta["pix_scale_ratio"] = ([v, v] if not pr else
+                                                     [min(pr[0], v), max(pr[1], v)])
                 rows = np.arange(t0, t1)
                 valid = np.array(st.streams.valid[:, st.streams.slots(rows)], dtype=bool)
                 if gpu is not None:
                     host, ev = gpu.psr_tap(st, geom, yx, int(t0), int(n),
                                            max_tmp_bytes=self.cfg.max_tmp_bytes)
+                    # (gpu_tap applies geom.ratio_at(yx) itself)
                     self._pend_ev.append(ev)
                     end_ev = ev[1]
                 else:
                     U, W, amp = geom.tensors("cpu")
-                    q = tap_phasors(U, W, amp, torch.from_numpy(yx), self.N)
+                    q = tap_phasors(U, W, amp, torch.from_numpy(yx), self.N, jscale=js)
                     host = tap_rows(torch.from_numpy(st.streams.codes), q, int(t0), int(n),
                                     max_tmp_bytes=self.cfg.max_tmp_bytes)
                     end_ev = None
@@ -848,7 +1096,8 @@ class PsrTap:
     def _payload(self, job: TrackJob, state: str, error: str, r: Optional[JobRun] = None) -> dict:
         p = dict(state=state, host=self.host, path=str(Path(self.cfg.out_dir) / job.job_id),
                  n_samples=0, n_valid=0, mjd_first=0.0, mjd_last=0.0, tap_ms_max=0.0,
-                 error=error, t_unix=time.time(), psr=job.psr, coarse_d=int(job.coarse_d))
+                 error=error, t_unix=time.time(), psr=job.psr, coarse_d=int(job.coarse_d),
+                 owner_kernel=self.owner_kernel, opoint=self.opoint)
         if r is not None:
             nv = r.n_valid_chan
             p.update(n_samples=int(r.n_samples),
