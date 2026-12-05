@@ -14,8 +14,13 @@ folded (x 0.5) and checkerboarded (x (-1)^(u+w)). The accumulation is
 fp32, one accumulator per component, entries in CSR order; masked
 entries add ``+0.0``; decode is ``((float(code) + off) * c_v) * w_v``
 (exact add, two roundings: SPEC §4.5 ``quant.decode`` then
-``quant.natural_weight``). The Triton kernel performs the same operations
-in the same order, so twin and kernel agree bit for bit. At 1x (``c_v = w_v = 1``,
+``quant.natural_weight``). With an owner-kernel CSR (``csr.ent_weight``,
+plan gridkern K3) the decode is ``(float(code) + off) * K_e`` with the
+per-entry constant ``K_e = fl32(fl32(c_v * w_v) * ent_weight[e])`` (one
+multiply per component: the K3b per-entry cost; the GPU kernels form
+``K_e`` once per entry); ``ent_weight=None`` is today's decode exactly.
+The Triton kernel performs the same operations in the same order, so twin
+and kernel agree bit for bit. At 1x (``c_v = w_v = 1``,
 ``off = 0``, int8 codes) every partial sum is an integer below 2^24, so
 the result equals ``combine_sparse_v4`` (int32 accumulate, ``0.5f *``,
 sign, round to half) after the final fp16 rounding.
@@ -102,7 +107,9 @@ def k1_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr: OwnerCsr,
 
     ``codes`` is the stream ring ``int8 [S, V, R, 2]`` (row ``r`` in slot
     ``r % R``); ``c_v [S, V]`` float32 decode steps, ``w_v [S, V]`` float32
-    natural weights (None = 1).
+    natural weights (None = 1); ``csr.ent_weight`` the per-entry
+    owner-kernel weight (None: today's decode; set: the KB decode
+    ``(code + off) * K_e``, ``K_e = fl32(fl32(c_v * w_v) * w_e)``).
     """
     S, V, R, _ = codes.shape
     F = shifts.shape[0]
@@ -115,6 +122,7 @@ def k1_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr: OwnerCsr,
     cv = np.asarray(c_v, dtype=np.float32)
     wv = np.ones_like(cv) if w_v is None else np.asarray(w_v, dtype=np.float32)
     off = np.float32(offset)
+    ew = None if csr.ent_weight is None else np.asarray(csr.ent_weight, dtype=np.float32)
     for j in range(int(ne.max(initial=0))):
         has = ne > j
         e = np.where(has, ptr[:-1] + j, 0)
@@ -123,13 +131,19 @@ def k1_twin(codes: np.ndarray, *, c_v: np.ndarray, offset: float, csr: OwnerCsr,
         cj = csr.ent_conj[e].astype(bool)
         c = cv[s, v]
         w = wv[s, v]
+        if ew is not None:
+            k = (c * w) * ew[e]                             # K_e, fp32
         for f in range(F):
             rows = t[:, None] - shifts[f, s][None, :].astype(np.int64)     # [n_t, n_act]
             slot = np.mod(rows, R)
             cre = codes[s[None, :], v[None, :], slot, 0].astype(np.float32)
             cim = codes[s[None, :], v[None, :], slot, 1].astype(np.float32)
-            vre = ((cre + off) * c[None, :]) * w[None, :]
-            vim = ((cim + off) * c[None, :]) * w[None, :]
+            if ew is None:
+                vre = ((cre + off) * c[None, :]) * w[None, :]
+                vim = ((cim + off) * c[None, :]) * w[None, :]
+            else:
+                vre = (cre + off) * k[None, :]
+                vim = (cim + off) * k[None, :]
             vim = np.where(cj[None, :], -vim, vim)
             vre = np.where(has[None, :], vre, np.float32(0.0))
             vim = np.where(has[None, :], vim, np.float32(0.0))

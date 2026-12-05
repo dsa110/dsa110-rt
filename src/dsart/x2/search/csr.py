@@ -38,6 +38,9 @@ __all__ = [
     "OwnerCsr",
     "csr_from_owner",
     "csr_from_value_cells",
+    "csr_from_entries",
+    "csr_drop_small_weights",
+    "synthetic_kb_entries",
     "choose_fold",
     "csr_from_lut_1x",
     "csr_matches_v4",
@@ -142,7 +145,8 @@ class OwnerCsr:
                     n_const_lines=int(self.const_lines.size),
                     fft_line_range=(int(self.fft_lines.min(initial=-1)),
                                     int(self.fft_lines.max(initial=-1))),
-                    pattern_id=self.pattern_id)
+                    pattern_id=self.pattern_id, weighted=self.ent_weight is not None,
+                    owner_id=self.owner_id)
 
 
 def _pid(*parts) -> str:
@@ -253,6 +257,185 @@ def csr_from_value_cells(value_cells: Sequence[np.ndarray], *, n_grid: int,
     )
 
 
+def csr_from_entries(stream, value, cell, weight=None, *, n_values, n_grid: int,
+                     fold: str = "col", extra_id: Optional[str] = None) -> OwnerCsr:
+    """Multi-cell (owner-kernel) form of :func:`csr_from_value_cells`.
+
+    One record per (stream, value, full-plane cell): ``stream``, ``value``,
+    ``cell`` (``u * N + w``, the same full-plane convention as
+    ``csr_from_value_cells``) int arrays of one length, and ``weight`` the
+    record's kernel weight (KB ``w_u * w_v``; None = unweighted, giving
+    ``ent_weight=None``). Each record is folded exactly like a single-cell
+    value: directly into ``(u, w)`` when that is in the half plane, and as a
+    ``conj`` entry into the mirror cell when the mirror is -- so a footprint
+    straddling the fold line puts entries in both halves (a value can then
+    carry a direct and a conj entry in the same half cell: distinct entries).
+    Entry order inside a cell is the frozen ``(stream, conj, value)``;
+    ``ent_weight`` follows the entries. With one record per value and no
+    weights this is ``csr_from_value_cells`` array for array (tested).
+
+    ``n_values``: ``[n_stream]`` values per stream (the code ring's ``V``
+    bound per stream; ``len(n_values)`` streams). A repeated ``(stream,
+    value, cell)`` record is an error.
+    """
+    N = int(n_grid)
+    if N % 2:
+        raise ValueError("n_grid must be even")
+    if fold not in ("col", "row"):
+        raise ValueError(f"fold={fold!r}")
+    st = np.asarray(stream, dtype=np.int64).ravel()
+    va = np.asarray(value, dtype=np.int64).ravel()
+    ce = np.asarray(cell, dtype=np.int64).ravel()
+    if not (st.size == va.size == ce.size):
+        raise ValueError("stream / value / cell lengths differ")
+    wt = None if weight is None else np.asarray(weight, dtype=np.float32).ravel()
+    if wt is not None and wt.size != st.size:
+        raise ValueError("weight length differs")
+    n_values = np.asarray(n_values, dtype=np.int32)
+    if st.size == 0:
+        raise ValueError("no active values")
+    if ce.min() < 0 or ce.max() >= N * N:
+        raise ValueError("cell index outside [0, N^2)")
+    if st.min() < 0 or st.max() >= n_values.size or np.any(va < 0) \
+            or np.any(va >= n_values[st]):
+        raise ValueError("stream / value outside n_values")
+    u = ce // N
+    w = ce % N
+    mu = (N - u) % N
+    mw = (N - w) % N
+    if fold == "col":
+        d = w <= N // 2
+        m = mw <= N // 2
+    else:
+        d = u <= N // 2
+        m = mu <= N // 2
+    u = np.concatenate([u[d], mu[m]])
+    w = np.concatenate([w[d], mw[m]])
+    s = np.concatenate([st[d], st[m]])
+    v = np.concatenate([va[d], va[m]])
+    c = np.concatenate([np.zeros(int(d.sum()), np.int64), np.ones(int(m.sum()), np.int64)])
+    ew = None if wt is None else np.concatenate([wt[d], wt[m]])
+    line, pos = (w, u) if fold == "col" else (u, w)
+    order = np.lexsort((v, c, s, pos, line))
+    u, w, s, v, c = u[order], w[order], s[order], v[order], c[order]
+    if ew is not None:
+        ew = ew[order]
+    line, pos = (w, u) if fold == "col" else (u, w)
+    key = line * N + pos
+    dup = (np.diff(key) == 0) & (np.diff(s) == 0) & (np.diff(c) == 0) & (np.diff(v) == 0)
+    if np.any(dup):
+        raise ValueError("repeated (stream, value, cell) record")
+    starts = np.concatenate([[0], np.nonzero(np.diff(key))[0] + 1])
+    cell_ptr = np.concatenate([starts, [key.size]]).astype(np.int32)
+    return OwnerCsr(
+        n_grid=N, n_stream=int(n_values.size), n_values=n_values,
+        cell_u=u[starts].astype(np.int32), cell_w=w[starts].astype(np.int32),
+        cell_ptr=cell_ptr, ent_stream=s.astype(np.int32), ent_value=v.astype(np.int32),
+        ent_conj=c.astype(np.int8),
+        pattern_id=_pid(N, fold, st, va, ce, wt if wt is not None else "", extra_id or ""),
+        fold=fold, ent_weight=ew,
+    )
+
+
+def csr_drop_small_weights(csr: OwnerCsr, eps: float) -> tuple:
+    """K3b option: drop the KB tail entries with ``ent_weight < eps``.
+
+    Returns ``(csr', info)``: cells left with no entry leave the active set
+    (the FFT plan must be rebuilt from ``csr'``); the remaining entries keep
+    their order and weights (NO renormalisation -- the rate / noise check is
+    the MAP item's). ``info``: entries / cells dropped and the dropped
+    fractions of ``sum w`` (signal) and ``sum w^2`` (noise power). A CSR
+    without weights is returned unchanged."""
+    if csr.ent_weight is None or eps <= 0:
+        return csr, dict(eps=float(eps), n_dropped=0, n_cells_dropped=0, frac_w=0.0,
+                         frac_w2=0.0)
+    ew = np.asarray(csr.ent_weight, dtype=np.float32)
+    keep = ew >= np.float32(eps)
+    ptr = csr.cell_ptr.astype(np.int64)
+    cell_of = np.repeat(np.arange(csr.n_active), np.diff(ptr))
+    n_keep = np.bincount(cell_of[keep], minlength=csr.n_active)
+    live = n_keep > 0
+    new_ptr = np.concatenate([[0], np.cumsum(n_keep[live])]).astype(np.int32)
+    w64 = ew.astype(np.float64)
+    info = dict(eps=float(eps), n_dropped=int((~keep).sum()),
+                n_cells_dropped=int((~live).sum()),
+                frac_w=float(w64[~keep].sum() / max(w64.sum(), 1e-300)),
+                frac_w2=float((w64[~keep] ** 2).sum() / max((w64 ** 2).sum(), 1e-300)))
+    out = OwnerCsr(
+        n_grid=csr.n_grid, n_stream=csr.n_stream, n_values=csr.n_values,
+        cell_u=csr.cell_u[live], cell_w=csr.cell_w[live], cell_ptr=new_ptr,
+        ent_stream=csr.ent_stream[keep], ent_value=csr.ent_value[keep],
+        ent_conj=csr.ent_conj[keep], pattern_id=_pid(csr.pattern_id, "drop", float(eps)),
+        fold=csr.fold, ent_weight=ew[keep],
+        owner_id=None if csr.owner_id is None else _pid(csr.owner_id, "drop", float(eps)),
+    )
+    return out, info
+
+
+def _kb_axis(x: np.ndarray, width: float, beta: float) -> tuple:
+    """Cells ``c`` with ``|c - x| < W/2`` (at most 3 for W <= 2) and their KB
+    weights ``I0(beta sqrt(1 - (2 d / W)^2))`` normalised to sum 1:
+    ``(cells [n, 3] int64, w [n, 3] float64)``, ``w = 0`` for unused slots."""
+    c0 = np.rint(x).astype(np.int64)
+    cells = c0[:, None] + np.array([-1, 0, 1], dtype=np.int64)[None, :]
+    d = np.abs(cells - x[:, None])
+    inside = d < 0.5 * width
+    if width <= 1.0:                     # nearest: the rounded cell only
+        inside = np.zeros_like(inside)
+        inside[:, 1] = True
+    arg = np.clip(1.0 - (2.0 * d / width) ** 2, 0.0, None)
+    w = np.where(inside, np.i0(beta * np.sqrt(arg)), 0.0)
+    w = w / w.sum(axis=1, keepdims=True)
+    return cells, w
+
+
+def synthetic_kb_entries(value_cells: Sequence[np.ndarray], *, n_grid: int,
+                         support: tuple = (1.75, 1.75), beta: Optional[tuple] = None,
+                         seed: int = 0) -> tuple:
+    """SYNTHETIC KB footprints for tests and K1 benches (NOT the MAP item's
+    footprint builder, ``owner_kernel``): each value's exact position is its
+    nearest cell plus a uniform sub-cell offset in [-0.5, 0.5) per axis, and
+    it is spread over the cells within ``W/2`` per axis with separable KB
+    weights (sum 1 per axis; ``beta`` default
+    ``owner_kernel.DEFAULT_BETA``). Mean cells per value: ``Wu * Wv`` (2.25
+    at 1.5^2, 3.06 at 1.75^2; the real map has 2.20 / 3.00).
+
+    Returns ``(stream, value, cell, weight)`` records for
+    :func:`csr_from_entries` (``value_cells`` as for
+    :func:`csr_from_value_cells`; ``-1`` = unused; full-plane ``u * N + w``)."""
+    from .owner_kernel import DEFAULT_BETA
+
+    N = int(n_grid)
+    wu, wv = float(support[0]), float(support[1])
+    if beta is None:
+        bu = DEFAULT_BETA.get(wu, DEFAULT_BETA[1.5])[0]
+        bv = DEFAULT_BETA.get(wv, DEFAULT_BETA[1.5])[1]
+    else:
+        bu, bv = float(beta[0]), float(beta[1])
+    rng = np.random.default_rng(seed)
+    out_s, out_v, out_c, out_w = [], [], [], []
+    for s, cells in enumerate(value_cells):
+        cells = np.asarray(cells, dtype=np.int64)
+        vidx = np.nonzero(cells >= 0)[0]
+        if vidx.size == 0:
+            continue
+        u = (cells[vidx] // N).astype(np.float64) + rng.uniform(-0.5, 0.5, vidx.size)
+        w = (cells[vidx] % N).astype(np.float64) + rng.uniform(-0.5, 0.5, vidx.size)
+        cu, wu_ = _kb_axis(u, wu, bu)
+        cw, ww_ = _kb_axis(w, wv, bv)
+        ww2 = wu_[:, :, None] * ww_[:, None, :]                       # [n, 3, 3]
+        cu3 = np.broadcast_to(cu[:, :, None], ww2.shape)
+        cw3 = np.broadcast_to(cw[:, None, :], ww2.shape)
+        ok = (ww2 > 0) & (cu3 >= 0) & (cu3 < N) & (cw3 >= 0) & (cw3 < N)
+        n_i, _, _ = np.nonzero(ok)
+        out_s.append(np.full(n_i.size, s, np.int64))
+        out_v.append(vidx[n_i])
+        out_c.append(cu3[ok] * N + cw3[ok])
+        out_w.append(ww2[ok].astype(np.float32))
+    return (np.concatenate(out_s), np.concatenate(out_v), np.concatenate(out_c),
+            np.concatenate(out_w))
+
+
 def csr_from_owner(owner) -> tuple:
     """WS-P ``baseline_grid.OwnerCsr`` (row-major ``cell_uw``, entries
     ``(stream, conj, value)``, ``ent_weight``) -> ``(OwnerCsr, weight)``:
@@ -354,15 +537,35 @@ def expected_image_sigma(csr: OwnerCsr, value_sigma: Sequence[np.ndarray]) -> fl
     ``(1/N^2) [sum over half cells of 2 Re(G_h e^{i theta})]`` with the
     self-mirror columns counted once per conjugate pair (see module doc);
     tested against the float64 reference's exact linear map.
+
+    With ``csr.ent_weight`` (an owner kernel spreading a value over several
+    cells) each entry contributes ``0.25 (sigma_v w_e)^2``. The image noise
+    is then position dependent (a value's cells are correlated): this
+    scalar is its RMS over the image (the cross-cell terms average to zero
+    over pixels; a value's direct + conj entries in one cell add as
+    independent for equal re/im variance) -- the fallback only; the K4
+    per-pixel noise map supersedes it whenever ``ent_weight`` is set.
+    ``ent_weight=None`` runs today's loop unchanged (bit-identical).
     """
     N = csr.n_grid
-    var = np.zeros(csr.n_active)
-    for a in range(csr.n_active):
-        acc = 0.0
-        for e in range(csr.cell_ptr[a], csr.cell_ptr[a + 1]):
-            sv = float(value_sigma[csr.ent_stream[e]][csr.ent_value[e]])
-            acc += 0.25 * sv * sv
-        var[a] = acc
+    if csr.ent_weight is not None:
+        es = csr.ent_stream.astype(np.int64)
+        ev = csr.ent_value.astype(np.int64)
+        sv = np.empty(csr.n_entries, dtype=np.float64)
+        for s in np.unique(es):
+            sel = es == s
+            sv[sel] = np.asarray(value_sigma[int(s)], dtype=np.float64)[ev[sel]]
+        sv = sv * np.asarray(csr.ent_weight, dtype=np.float64)
+        cell_of = np.repeat(np.arange(csr.n_active), np.diff(csr.cell_ptr.astype(np.int64)))
+        var = np.bincount(cell_of, weights=0.25 * sv * sv, minlength=csr.n_active)
+    else:
+        var = np.zeros(csr.n_active)
+        for a in range(csr.n_active):
+            acc = 0.0
+            for e in range(csr.cell_ptr[a], csr.cell_ptr[a + 1]):
+                sv = float(value_sigma[csr.ent_stream[e]][csr.ent_value[e]])
+                acc += 0.25 * sv * sv
+            var[a] = acc
     selfcol = (csr.cell_line == 0) | (csr.cell_line == N // 2)
     factor = np.where(selfcol, 2.0, 4.0)
     return float(np.sqrt(np.sum(factor * var)) / (N * N))
