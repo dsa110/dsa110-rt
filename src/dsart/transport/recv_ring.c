@@ -2184,3 +2184,137 @@ rx4_recheck(const void *base, uint32_t d, uint64_t t_first, uint32_t n_rows,
     if (out_n_changed) *out_n_changed += changed;
     return 0;
 }
+
+/* ---- pread(2) access ---------------------------------------------------------
+ * The production reader never maps the segment (minor faults on a live ring
+ * cost real data, 2026-10-22), so it copies with pread. In numpy that is ~3
+ * preads per stream plus a dozen array ops per call, every pread dropping and
+ * retaking the GIL while the overlap engine's copy threads contend with its
+ * cycle thread (gridkern RESULTS §6.3, 2026-12-05). rx4_pread_copy is the same
+ * copy in ONE call -- ctypes releases the GIL for all of it -- and returns what
+ * the numpy path (recv_ring.py _copy_streams) returns
+ * (tests/x2/test_rx4_pread_copy.py):
+ *   1. max_end of streams [s0, s1) of DM slot d (flows);
+ *   2. tags t1 of rows [t_first, t_first + n_rows), per stream 1-2 preads;
+ *   3. classify (rx4_classify);
+ *   4. every row's bytes, per stream 1-2 preads, into out_rows (stream j at
+ *      out_rows + j * out_stride, rows contiguous at row_bytes), and steps
+ *      (f32 [2] per row, stream j at out_steps + j * steps_stride bytes) if
+ *      out_steps;
+ *   5. tags t2: a PRESENT row whose tag changed meanwhile is LAPPED;
+ *   6. every non-PRESENT row zero-filled (bytes and steps);
+ *   7. out_counts[b] += rows carrying RV bit b (b = 0..7), and *out_n_final =
+ *      streams of the DM (all n_stream) final through t_first + n_rows, from
+ *      the flows re-read after the copy.
+ * The layout (t_buf, region offsets, row_bytes, n_stream) is the caller's
+ * parsed header. Returns 0; -1 bad arguments; -2 n_rows > t_buf; -3 pread
+ * error or short read; -4 out of memory. */
+
+static int
+rx4_pread_full(int fd, void *dst, size_t n, uint64_t off)
+{
+    uint8_t *p = (uint8_t *)dst;
+    while (n) {
+        const ssize_t got = pread(fd, p, n, (off_t)off);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -3;
+        }
+        if (got == 0) return -3;
+        p += got;
+        n -= (size_t)got;
+        off += (uint64_t)got;
+    }
+    return 0;
+}
+
+/* rows [t_first, t_first + n_rows) of stream s of a [n_stream][tb] x item region */
+static int
+rx4_pread_rows(int fd, uint64_t region_off, uint64_t tb, size_t item, uint32_t s,
+               uint64_t t_first, uint32_t n_rows, uint8_t *dst)
+{
+    const uint64_t base = region_off + (uint64_t)s * tb * item;
+    const uint64_t i0 = t_first % tb;
+    const uint64_t n1 = (uint64_t)n_rows < tb - i0 ? (uint64_t)n_rows : tb - i0;
+    if (rx4_pread_full(fd, dst, (size_t)(n1 * item), base + i0 * item)) return -3;
+    if (n1 < n_rows
+        && rx4_pread_full(fd, dst + n1 * item, (size_t)((n_rows - n1) * item), base))
+        return -3;
+    return 0;
+}
+
+int
+rx4_pread_copy(int fd, uint32_t d, uint32_t n_stream, uint64_t t_buf,
+               uint64_t tags_off, uint64_t data_off, uint64_t steps_off,
+               uint32_t row_bytes, uint64_t t_first, uint32_t n_rows,
+               uint32_t s0, uint32_t s1, uint8_t *out_rows, uint64_t out_stride,
+               float *out_steps, uint64_t steps_stride, uint8_t *out_v,
+               uint64_t *out_counts, uint32_t *out_n_final)
+{
+    if (fd < 0 || d >= RX4_MAX_DM || n_stream < 1 || n_stream > RX4_MAX_STREAM
+        || s0 >= s1 || s1 > n_stream || n_rows == 0 || t_buf == 0 || !out_rows || !out_v)
+        return -1;
+    if (n_rows > t_buf) return -2;
+    const uint32_t m = s1 - s0;
+    const size_t rb = row_bytes;
+    const size_t nv = (size_t)m * n_rows;
+    const uint64_t flows_off = offsetof(rx4_header_t, flows)
+                               + (uint64_t)d * RX4_MAX_STREAM * sizeof(rx4_flow_t);
+    rx4_flow_t *fl = (rx4_flow_t *)malloc((size_t)n_stream * sizeof(rx4_flow_t));
+    uint64_t *t1 = (uint64_t *)malloc(2 * nv * sizeof(uint64_t));
+    if (!fl || !t1) {
+        free(fl);
+        free(t1);
+        return -4;
+    }
+    uint64_t *t2 = t1 + nv;
+    uint64_t c[8] = {0};
+    int rc = rx4_pread_full(fd, fl, (size_t)m * sizeof(rx4_flow_t),
+                            flows_off + (uint64_t)s0 * sizeof(rx4_flow_t));
+    for (uint32_t j = 0; !rc && j < m; j++)
+        rc = rx4_pread_rows(fd, tags_off, t_buf, 8, s0 + j, t_first, n_rows,
+                            (uint8_t *)(t1 + (size_t)j * n_rows));
+    for (uint32_t j = 0; !rc && j < m; j++) {
+        rc = rx4_pread_rows(fd, data_off, t_buf, rb, s0 + j, t_first, n_rows,
+                            out_rows + (size_t)j * out_stride);
+        if (!rc && out_steps)
+            rc = rx4_pread_rows(fd, steps_off, t_buf, 8, s0 + j, t_first, n_rows,
+                                (uint8_t *)out_steps + (size_t)j * steps_stride);
+    }
+    for (uint32_t j = 0; !rc && j < m; j++)
+        rc = rx4_pread_rows(fd, tags_off, t_buf, 8, s0 + j, t_first, n_rows,
+                            (uint8_t *)(t2 + (size_t)j * n_rows));
+    if (rc) {
+        free(fl);
+        free(t1);
+        return rc;
+    }
+    for (uint32_t j = 0; j < m; j++) {
+        const uint64_t me = fl[j].max_end;
+        uint8_t *row = out_rows + (size_t)j * out_stride;
+        float *st = out_steps ? (float *)((uint8_t *)out_steps + (size_t)j * steps_stride) : NULL;
+        for (uint32_t i = 0; i < n_rows; i++) {
+            const size_t k = (size_t)j * n_rows + i;
+            uint8_t v = rx4_classify(t1[k], t_first + i, me, t_buf);
+            if ((v & RX4_RV_PRESENT) && t2[k] != t1[k]) v = RX4_RV_LAPPED;
+            if (!(v & RX4_RV_PRESENT)) {
+                memset(row + (size_t)i * rb, 0, rb);
+                if (st) st[2 * i] = st[2 * i + 1] = 0.0f;
+            }
+            out_v[k] = v;
+            for (int b = 0; b < 8; b++) c[b] += (v >> b) & 1u;
+        }
+    }
+    rc = rx4_pread_full(fd, fl, (size_t)n_stream * sizeof(rx4_flow_t), flows_off);
+    if (!rc && out_n_final) {
+        uint32_t nf = 0;
+        for (uint32_t s = 0; s < n_stream; s++)
+            nf += fl[s].complete_through >= t_first + n_rows;
+        *out_n_final = nf;
+    }
+    if (!rc && out_counts)
+        for (int b = 0; b < 8; b++) out_counts[b] += c[b];
+    free(fl);
+    free(t1);
+    return rc;
+}

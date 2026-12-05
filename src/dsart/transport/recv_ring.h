@@ -275,6 +275,15 @@ int rx4_copy_window(const void *base, uint32_t dm_local, uint64_t t_first,
 int rx4_recheck(const void *base, uint32_t dm_local, uint64_t t_first,
                 uint32_t n_rows, uint8_t *validity, uint64_t *out_n_changed);
 
+/* pread(2) access (no mapping): rx4_copy_window for streams [s0, s1) of DM
+ * slot dm_local from an O_RDONLY fd, in one call (recv_ring.c). */
+int rx4_pread_copy(int fd, uint32_t dm_local, uint32_t n_stream, uint64_t t_buf,
+                   uint64_t tags_off, uint64_t data_off, uint64_t steps_off,
+                   uint32_t row_bytes, uint64_t t_first, uint32_t n_rows,
+                   uint32_t s0, uint32_t s1, uint8_t *out_rows, uint64_t out_stride,
+                   float *out_steps, uint64_t steps_stride, uint8_t *out_validity,
+                   uint64_t *out_counts, uint32_t *out_n_final);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

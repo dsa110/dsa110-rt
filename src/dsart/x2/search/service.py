@@ -486,7 +486,8 @@ def _kbring_mon(svc: OwnerService) -> dict:
                    prefetch_next=bool(getattr(cfg, "prefetch_next", False)),
                    dm_order=str(getattr(cfg, "dm_order", "tier")),
                    layer1_device=bool(getattr(cfg, "layer1_device", False)),
-                   gil_switch_ms=round(1e3 * sys.getswitchinterval(), 3))
+                   gil_switch_ms=round(1e3 * sys.getswitchinterval(), 3),
+                   ring_copy=str(getattr(getattr(eng.ring, "r", None), "copy_impl", "")))
     overlap.update(_status_call(eng, "overlap_status"))
     annulus = dict(mode=str(getattr(cfg, "annulus_mode", "off")))
     req = getattr(svc, "annulus_requested", None)
@@ -1039,10 +1040,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                   half, FREEZE_ENV, os.environ.get(FREEZE_ENV, ""))
     if a.gil_switch_ms is not None:
         sys.setswitchinterval(1e-3 * a.gil_switch_ms)
-    _LOG.info("x2 half %d: GIL switch interval %.2f ms (%s); stream poll %.1f-%.1f ms", half,
-              1e3 * sys.getswitchinterval(),
+    _LOG.info("x2 half %d: GIL switch interval %.2f ms (%s); stream poll %.1f-%.1f ms; "
+              "ring copy %s", half, 1e3 * sys.getswitchinterval(),
               "--gil-switch-ms" if a.gil_switch_ms is not None else "Python default",
-              cfg.stream_poll_ms, cfg.stream_max_sleep_ms)
+              cfg.stream_poll_ms, cfg.stream_max_sleep_ms,
+              getattr(getattr(ring, "r", None), "copy_impl", "?"))
     mon = MonThread(svc, opoint=a.opoint, put=_etcd_put(), interval_s=a.mon_interval_s)
     mon.start()
     tap, tap_link = (start_psr_tap(svc, a, node=node, geom=geom, clock=clock)

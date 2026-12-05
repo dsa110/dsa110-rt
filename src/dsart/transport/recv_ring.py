@@ -1211,6 +1211,25 @@ def _rx4_lib() -> ctypes.CDLL:
     return lib
 
 
+def _rx4_pread_copy_fn(lib: ctypes.CDLL):
+    """``rx4_pread_copy`` (the pread copy in one GIL-free C call, 2026-12-05), or
+    None when the loaded ``.so`` predates it or ``DSART_RX4_PREAD_C=0``: the
+    reader then keeps the numpy pread path (same results; more GIL traffic)."""
+    if os.environ.get("DSART_RX4_PREAD_C", "1").strip() == "0":
+        return None
+    try:
+        f = lib.rx4_pread_copy
+    except AttributeError:
+        return None
+    if not getattr(f, "_dsart_bound", False):
+        vp, u32, u64 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
+        f.restype = ctypes.c_int
+        f.argtypes = [ctypes.c_int, u32, u32, u64, u64, u64, u64, u32, u64, u32, u32, u32,
+                      vp, u64, vp, u64, vp, vp, ctypes.POINTER(u32)]
+        f._dsart_bound = True
+    return f
+
+
 def rx4_now_ns() -> int:
     """CLOCK_MONOTONIC ns (the clock of the ring's progress fields)."""
     return time.monotonic_ns()
@@ -1632,6 +1651,10 @@ class RxRingV4Reader:
                                              "snapshots": {}} for d in self._dms}
         self._last_stall_warn: dict[int, float] = {}
         self._u64 = ctypes.c_uint64 * RX4_MAX_STREAM
+        self._pread_c = _rx4_pread_copy_fn(self._lib) if access == "pread" else None
+        # "mmap" | "pread-c" (one C call per copy) | "pread-numpy" (the fallback)
+        self.copy_impl = ("mmap" if access == "mmap"
+                          else "pread-c" if self._pread_c is not None else "pread-numpy")
 
     # -- open / close ----------------------------------------------------------
 
@@ -1894,6 +1917,11 @@ class RxRingV4Reader:
                 out.ctypes.data, None if steps is None else steps.ctypes.data, v.ctypes.data, None)
             if rc != 0:
                 raise RuntimeError(f"rx4_copy_window rc={rc}")
+        elif self._pread_c is not None:
+            v, n_final = self._pread_copy_c(info, int(t_first), int(n_rows), 0, ns, out, steps)
+            return RingWindow(dm=info.dm, t_first=int(t_first), n_rows=int(n_rows), view=out,
+                              validity=v, status="copied", n_final_streams=n_final,
+                              waited_s=0.0, zero_copy=False, steps=steps)
         else:
             d = self._dmd[info.local]
             me = self.heads(info.dm)["max_end"]
@@ -1930,6 +1958,11 @@ class RxRingV4Reader:
               or tuple(out.strides[1:]) != (rb, 1)):
             raise ValueError(f"out must be uint8 {shape}, contiguous per stream")
         steps = np.empty((s1 - s0, n_rows, 2), np.float32) if with_steps else None
+        if self._pread_c is not None:
+            v, n_final = self._pread_copy_c(info, t_first, n_rows, s0, s1, out, steps)
+            return RingWindow(dm=info.dm, t_first=int(t_first), n_rows=int(n_rows), view=out,
+                              validity=v, status="copied", n_final_streams=n_final,
+                              waited_s=0.0, zero_copy=False, steps=steps)
         d = self._dmd[info.local]
         me = self.heads(info.dm)["max_end"][s0:s1]
         t1 = self._tags(info, t_first, n_rows, s0, s1)
@@ -2103,6 +2136,34 @@ class RxRingV4Reader:
         rows = self._rc[dm]["rows"]
         for bit, name in enumerate(RV_NAMES):
             rows[name] += int(np.count_nonzero(v & (1 << bit)))
+
+    def _pread_copy_c(self, info: DmInfo, t_first: int, n_rows: int, s0: int, s1: int,
+                      out: np.ndarray, steps: Optional[np.ndarray]) -> tuple:
+        """The pread copy of streams ``[s0, s1)`` in one ``rx4_pread_copy`` call (no
+        GIL held for its preads): ``out [s1 - s0, n_rows, row_bytes]`` contiguous per
+        stream, ``steps`` C-contiguous or None. Counts the rows; returns
+        ``(validity uint8 [s1 - s0, n_rows], n_final_streams)``."""
+        d = self._dmd[info.local]
+        v = np.empty((s1 - s0, n_rows), dtype=np.uint8)
+        cnt = np.zeros(8, dtype=np.uint64)
+        nf = ctypes.c_uint32(0)
+        rc = self._pread_c(
+            self._fd, info.local, self.fmt.n_stream, info.t_buf, int(d["tags_off"]),
+            int(d["data_off"]), int(d["steps_off"]), self.fmt.row_bytes, int(t_first),
+            int(n_rows), int(s0), int(s1), out.ctypes.data, int(out.strides[0]),
+            None if steps is None else steps.ctypes.data,
+            0 if steps is None else int(steps.strides[0]), v.ctypes.data, cnt.ctypes.data,
+            ctypes.byref(nf))
+        if rc == -3:
+            raise OSError(f"rx4_pread_copy: pread failed or short (dm {info.dm}, rows "
+                          f"[{t_first}, {t_first + n_rows}), streams [{s0}, {s1}))")
+        if rc != 0:
+            raise RuntimeError(f"rx4_pread_copy rc={rc}")
+        rows = self._rc[info.dm]["rows"]
+        for bit, name in enumerate(RV_NAMES):
+            if cnt[bit]:
+                rows[name] += int(cnt[bit])
+        return v, int(nf.value)
 
     def _stall_warn(self, info: DmInfo, ct: np.ndarray, end: int, waited: float,
                     last_ns: np.ndarray) -> None:

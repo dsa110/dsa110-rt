@@ -407,4 +407,5 @@ class RingV4Source:
         except Exception as e:                                   # noqa: BLE001
             rc = dict(error=repr(e))
         return dict(reader=rc, access=self.access, need=self.need,
+                    copy_impl=str(getattr(self.r, "copy_impl", self.access)),
                     fan_in={d: self.fan_in(d) for d in self._own})
