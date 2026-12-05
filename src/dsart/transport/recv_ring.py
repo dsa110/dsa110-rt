@@ -1704,21 +1704,26 @@ class RxRingV4Reader:
             got += n
 
     def _pread_runs(self, info: DmInfo, region_off: int, item: int, t_first: int, n_rows: int,
-                    out: np.ndarray) -> None:
+                    out: np.ndarray, s0: int = 0) -> None:
         """Per-stream [t_first, t_first+n_rows) of a [n_stream][t_buf] x ``item``
-        region into ``out [n_stream, n_rows, ...]`` (1-2 preads per stream)."""
+        region into ``out [n, n_rows, ...]``: streams ``s0 .. s0 + n`` (``n`` =
+        ``n_stream`` unless ``s0`` is given; 1-2 preads per stream)."""
         tb = info.t_buf
         i0 = int(t_first) % tb
         n1 = min(n_rows, tb - i0)
-        for s in range(self.fmt.n_stream):
-            base = region_off + s * tb * item
-            self._pread_into(out[s, :n1], base + i0 * item)
+        n = self.fmt.n_stream if s0 == 0 and out.shape[0] == self.fmt.n_stream else out.shape[0]
+        for j in range(int(n)):
+            base = region_off + (int(s0) + j) * tb * item
+            self._pread_into(out[j, :n1], base + i0 * item)
             if n1 < n_rows:
-                self._pread_into(out[s, n1:], base)
+                self._pread_into(out[j, n1:], base)
 
-    def _tags(self, info: DmInfo, t_first: int, n_rows: int) -> np.ndarray:
-        t = np.empty((self.fmt.n_stream, n_rows), dtype="<u8")
-        self._pread_runs(info, int(self._dmd[info.local]["tags_off"]), 8, t_first, n_rows, t)
+    def _tags(self, info: DmInfo, t_first: int, n_rows: int, s0: int = 0,
+              s1: Optional[int] = None) -> np.ndarray:
+        s1 = self.fmt.n_stream if s1 is None else int(s1)
+        t = np.empty((s1 - int(s0), n_rows), dtype="<u8")
+        self._pread_runs(info, int(self._dmd[info.local]["tags_off"]), 8, t_first, n_rows, t,
+                         s0=int(s0))
         return t
 
     # -- description -----------------------------------------------------------
@@ -1839,13 +1844,19 @@ class RxRingV4Reader:
         return self._data[info.dm][:, i0:i0 + n_rows, :]
 
     def copy_window(self, dm: int, t_first: int, n_rows: int, *,
-                    out: Optional[np.ndarray] = None, with_steps: bool = False) -> RingWindow:
+                    out: Optional[np.ndarray] = None, with_steps: bool = False,
+                    streams: Optional[tuple] = None) -> RingWindow:
         """Seqlock copy into ``out`` (e.g. a pinned host buffer): every
         non-PRESENT (or lapped-during-copy) row is zero-filled. Never blocks
-        the writer."""
+        the writer. ``streams=(s0, s1)`` (pread access only): just those streams,
+        ``out`` / ``validity`` ``[s1 - s0, n_rows, ...]`` (one window copied by
+        several threads, gridkern PLAN §2 O1)."""
         info = self.dm_info(dm)
         self._check_rows(info, n_rows)
         ns, rb = self.fmt.n_stream, self.fmt.row_bytes
+        if streams is not None and (int(streams[0]), int(streams[1])) != (0, ns):
+            return self._copy_streams(info, int(t_first), int(n_rows), int(streams[0]),
+                                      int(streams[1]), out, with_steps)
         shape = (ns, n_rows, rb)
         if out is None:
             out = np.empty(shape, dtype=np.uint8)
@@ -1873,6 +1884,40 @@ class RxRingV4Reader:
             out[bad] = 0
             if steps is not None:
                 steps[bad] = 0
+        self._count_rows(info.dm, v)
+        n_final = int((self.heads(info.dm)["complete_through"].astype(np.int64)
+                       >= int(t_first) + n_rows).sum())
+        return RingWindow(dm=info.dm, t_first=int(t_first), n_rows=int(n_rows), view=out,
+                          validity=v, status="copied", n_final_streams=n_final,
+                          waited_s=0.0, zero_copy=False, steps=steps)
+
+    def _copy_streams(self, info: DmInfo, t_first: int, n_rows: int, s0: int, s1: int,
+                      out: Optional[np.ndarray], with_steps: bool) -> RingWindow:
+        """:meth:`copy_window`'s pread branch for streams ``[s0, s1)``."""
+        ns, rb = self.fmt.n_stream, self.fmt.row_bytes
+        if self.access != "pread":
+            raise ValueError("copy_window(streams=...) needs access='pread'")
+        if not 0 <= s0 < s1 <= ns:
+            raise ValueError(f"streams=({s0}, {s1}) not in [0, {ns}]")
+        shape = (s1 - s0, n_rows, rb)
+        if out is None:
+            out = np.empty(shape, dtype=np.uint8)
+        elif out.shape != shape or out.dtype != np.uint8 or not out.flags["C_CONTIGUOUS"]:
+            raise ValueError(f"out must be C-contiguous uint8 {shape}")
+        steps = np.empty((s1 - s0, n_rows, 2), np.float32) if with_steps else None
+        d = self._dmd[info.local]
+        me = self.heads(info.dm)["max_end"][s0:s1]
+        t1 = self._tags(info, t_first, n_rows, s0, s1)
+        v = _classify_tags(t1, t_first, me, info.t_buf)
+        self._pread_runs(info, int(d["data_off"]), rb, t_first, n_rows, out, s0=s0)
+        if steps is not None:
+            self._pread_runs(info, int(d["steps_off"]), 8, t_first, n_rows, steps, s0=s0)
+        t2 = self._tags(info, t_first, n_rows, s0, s1)
+        v[(t2 != t1) & ((v & RV_PRESENT) != 0)] = RV_LAPPED
+        bad = (v & RV_PRESENT) == 0
+        out[bad] = 0
+        if steps is not None:
+            steps[bad] = 0
         self._count_rows(info.dm, v)
         n_final = int((self.heads(info.dm)["complete_through"].astype(np.int64)
                        >= int(t_first) + n_rows).sum())

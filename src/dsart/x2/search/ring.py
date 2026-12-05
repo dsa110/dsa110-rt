@@ -47,6 +47,8 @@ straight into the GPU backend's pinned staging when it asks
 """
 from __future__ import annotations
 
+import inspect
+import threading
 import time
 from typing import Dict, List, Optional, Protocol, Tuple
 
@@ -64,6 +66,14 @@ NATIVE_SAMPLE_S = 32.768e-6
 
 class RingTimeout(TimeoutError):
     pass
+
+
+def _reader_has_stream_ranges(reader) -> bool:
+    """WS-T's ``RxRingV4Reader.copy_window`` takes ``streams=(s0, s1)``."""
+    try:
+        return "streams" in inspect.signature(reader.copy_window).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 class RingV4Consumer(Protocol):
@@ -169,6 +179,7 @@ class RingV4Source:
         self.fan = {d: dict(windows={}, last_status="", last_n_final=0, last_waited_ms=0.0,
                             rows_present=0, rows_missing=0, rows_lapped=0, timeouts=0)
                     for d in own}
+        self._fan_lock = threading.Lock()         # copy threads update ``fan`` concurrently
 
     @classmethod
     def open(cls, shm_name: str, *, owned=None, access: str = "pread",
@@ -191,6 +202,13 @@ class RingV4Source:
     @property
     def access(self) -> str:
         return str(getattr(self.r, "access", "?"))
+
+    @property
+    def supports_stream_ranges(self) -> bool:
+        """``wait_window_into(..., streams=(s0, s1))`` copies only those streams
+        (PLAN §2 O1: one window split over several copy threads). pread access only
+        (the mmap C copy takes every stream)."""
+        return self.access == "pread" and _reader_has_stream_ranges(self.r)
 
     def t_int_factor(self, d: int) -> int:
         return int(self._info[d].t_int_factor)
@@ -284,11 +302,26 @@ class RingV4Source:
         FRESH array (callers may keep it, e.g. a cutout)."""
         return self.wait_window_into(d, t_first, n_rows, out=None, timeout_s=timeout_s)
 
+    def ready(self, d: int, t_first: int, n_rows: int) -> bool:
+        """Non-blocking: rows ``[t_first, t_first + n_rows)`` are released now (what
+        :meth:`wait_window_into` would not wait for)."""
+        return self.write_pos(d) >= int(t_first) + int(n_rows)
+
     def wait_window_into(self, d: int, t_first: int, n_rows: int, *,
                          out: Optional[np.ndarray] = None,
-                         timeout_s: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
-        """As :meth:`wait_window`, copied into ``out`` (e.g. pinned staging)."""
+                         timeout_s: Optional[float] = None,
+                         streams: Optional[Tuple[int, int]] = None
+                         ) -> Tuple[np.ndarray, np.ndarray]:
+        """As :meth:`wait_window`, copied into ``out`` (e.g. pinned staging).
+        ``streams=(s0, s1)``: only those streams (``out [s1 - s0, n_rows, row_bytes]``,
+        ``valid [s1 - s0, n_rows]``; :attr:`supports_stream_ranges`). The release rule is
+        the DM's (every stream's ``complete_through``) whatever the range; the fan-in
+        window counters count the range holding stream 0 only, the row counters add
+        up over ranges."""
         end = int(t_first) + int(n_rows)
+        part = streams is not None and (int(streams[0]), int(streams[1])) != (0, self.n_stream)
+        if part and not self.supports_stream_ranges:
+            raise ValueError(f"stream ranges need pread access (access={self.access})")
         t0 = time.monotonic()
         fan = self.fan[d]
         while True:
@@ -303,18 +336,27 @@ class RingV4Source:
         n_final = int((ct >= end).sum())
         status = ("complete" if n_final == ct.size else
                   "fan_in" if n_final >= self.need else "deadline")
-        if out is None:
-            out = np.empty((self.n_stream, int(n_rows), self.row_bytes), dtype=np.uint8)
-        w = self.r.copy_window(d, int(t_first), int(n_rows), out=out)
+        if part:
+            s0, s1 = int(streams[0]), int(streams[1])
+            if out is None:
+                out = np.empty((s1 - s0, int(n_rows), self.row_bytes), dtype=np.uint8)
+            w = self.r.copy_window(d, int(t_first), int(n_rows), out=out, streams=(s0, s1))
+        else:
+            s0 = 0
+            if out is None:
+                out = np.empty((self.n_stream, int(n_rows), self.row_bytes), dtype=np.uint8)
+            w = self.r.copy_window(d, int(t_first), int(n_rows), out=out)
         v = np.asarray(w.validity)
         valid = (v & RV_PRESENT) != 0
-        fan["windows"][status] = fan["windows"].get(status, 0) + 1
-        fan["last_status"], fan["last_n_final"] = status, n_final
-        fan["last_waited_ms"] = 1e3 * (time.monotonic() - t0)
         npres = int(valid.sum())
-        fan["rows_present"] += npres
-        fan["rows_missing"] += int(valid.size - npres)
-        fan["rows_lapped"] += int(np.count_nonzero(v & RV_LAPPED))
+        with self._fan_lock:
+            if s0 == 0:
+                fan["windows"][status] = fan["windows"].get(status, 0) + 1
+                fan["last_status"], fan["last_n_final"] = status, n_final
+                fan["last_waited_ms"] = 1e3 * (time.monotonic() - t0)
+            fan["rows_present"] += npres
+            fan["rows_missing"] += int(valid.size - npres)
+            fan["rows_lapped"] += int(np.count_nonzero(v & RV_LAPPED))
         return w.view, valid
 
     def fan_in(self, d: int) -> dict:

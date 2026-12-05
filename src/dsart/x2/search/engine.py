@@ -56,11 +56,26 @@ from .csr import OwnerCsr, expected_image_sigma
 from .fft import FftPlan, image_from_uv_torch, image_from_uv_twin
 from .filters import FilterBank, k3b_twin
 from .geometry import CYCLE_NATIVE, DmSpec, OwnerPlan
+from .overlap import FetchJob, OverlapStats, StagingSlots, chunk_bounds, wait_first_done
 
 __all__ = ["EngineConfig", "DmInputs", "DmState", "DmCycleResult", "CycleResult",
            "OwnerEngine"]
 
 _LOG = logging.getLogger(__name__)
+
+
+class _InlinePool:
+    """``submit`` that runs the call now on the calling thread (a completed future)."""
+
+    @staticmethod
+    def submit(fn, *args, **kw):
+        from concurrent.futures import Future
+        f = Future()
+        try:
+            f.set_result(fn(*args, **kw))
+        except BaseException as e:                     # noqa: BLE001 -- re-raised by result()
+            f.set_exception(e)
+        return f
 
 
 @dataclass
@@ -283,6 +298,7 @@ class OwnerEngine:
             # Fail loudly: a half must never run deaf to part of its DMs
             # (the n01 "deaf below DM 600" trap).
             raise RuntimeError(f"half {plan.half}: CSR/pattern build failed for DMs {missing}")
+        self._overlap_init()
         self._gpu = None
         if self.cfg.backend == "gpu":
             from .gpu_backend import GpuBackend
@@ -318,6 +334,9 @@ class OwnerEngine:
         phase_ms: dict = {}
         if self._gpu is not None:
             per_dm = self._process_cycle_phased(int(k), keep_maps=keep_maps, phase_ms=phase_ms)
+        elif self._overlap_on:
+            per_dm = self._process_cycle_serial_overlap(int(k), keep_maps=keep_maps,
+                                                        phase_ms=phase_ms)
         else:
             for spec in self.order_dms():
                 per_dm[spec.d] = self._process_dm(self.states[spec.d], int(k),
@@ -336,6 +355,8 @@ class OwnerEngine:
         out = CycleResult(cycle=int(k), per_dm=per_dm, candidates=cands,
                           wall_ms=1e3 * (time.perf_counter() - t_start), phase_ms=phase_ms)
         phase_ms["merge"] = 1e3 * (time.perf_counter() - a)
+        if self._overlap_on:
+            self.ovl.phase.append(dict(phase_ms, wall=out.wall_ms))
         return out
 
     def _run_psr_tap(self, k: int, phase_ms: dict) -> None:
@@ -369,37 +390,305 @@ class OwnerEngine:
             raise ValueError(f"DM {st.spec.d}: {n} rows > stream ring {sr.n_slots}")
         return int(start), int(n)
 
+    # ------------------------------------------------------------------
+    # ring copies (PLAN §2 Phase O: O1 stream chunks, O2 cross-cycle prefetch,
+    # O3 ready order; overlap.py). Defaults (fetch_chunks=1, prefetch_next
+    # off, dm_order="tier") are today's: one copy per DM window on the pool,
+    # submitted at the cycle start, tier A first.
+    # ------------------------------------------------------------------
+    def _overlap_init(self) -> None:
+        cfg = self.cfg
+        if cfg.dm_order not in ("tier", "ready"):
+            raise ValueError(f"dm_order={cfg.dm_order!r} (tier|ready)")
+        if int(cfg.fetch_chunks) < 1:
+            raise ValueError(f"fetch_chunks={cfg.fetch_chunks} must be >= 1")
+        if cfg.layer1_device:
+            raise ValueError("layer1_device (PLAN §2 O4) is not implemented")
+        self._overlap_on = bool(cfg.prefetch_next or int(cfg.fetch_chunks) > 1
+                                or cfg.dm_order != "tier")
+        self._pending: Dict[int, FetchJob] = {}       # O2: prefetched jobs by DM
+        self._cpu_stage: Dict[int, StagingSlots] = {}
+        self.ovl = OverlapStats()
+        # callable(k_done) -> the cycle the scheduler would hand out next
+        # (CycleScheduler.peek_next; OwnerService wires it). None: k_done + 1.
+        self.next_cycle_hint = None
+
+    def _staging(self, st: DmState) -> Optional[StagingSlots]:
+        """Staging slots of ``st`` when the ring copies into caller memory
+        (``wait_window_into``): pinned on the GPU path; on the CPU path only
+        with Phase O on (otherwise ``wait_window``'s fresh arrays, as before)."""
+        if getattr(self.ring, "wait_window_into", None) is None:
+            return None
+        if self._gpu is not None:
+            return self._gpu.staging_slots(st)
+        if not self._overlap_on:
+            return None
+        stage = self._cpu_stage.get(st.spec.d)
+        if stage is None:
+            def alloc(nbytes):
+                a = np.empty(int(nbytes), dtype=np.uint8)
+                return a, a
+            stage = StagingSlots(alloc, n_slots=2 if self.cfg.prefetch_next else 1)
+            for i, nb in enumerate(self.staging_sizes(st)[:stage.n]):
+                stage.ensure(i, nb)
+            self._cpu_stage[st.spec.d] = stage
+        return stage
+
+    def _row_bytes(self, st: DmState) -> int:
+        """Bytes per (stream, row) of the staging: the ring's, else the DM format's."""
+        rb = getattr(self.ring, "row_bytes", None)
+        if not rb:
+            from .codec import as_stream_formats
+            rb = as_stream_formats(st.inp.fmt, st.spec.n_stream).row_bytes
+        return int(rb)
+
+    def staging_sizes(self, st: DmState) -> tuple:
+        """Staging slot sizes (bytes): slot 0 holds the largest window (the first
+        cycle's / a reload's ``R_s - 1`` rows), slot 1 (prefetch) one hop -- the
+        steady-state window; a reload always fits slot 0."""
+        S, rb = st.spec.n_stream, self._row_bytes(st)
+        return S * int(st.R_s) * rb, S * int(st.spec.hop) * rb
+
+    def _ring_streams(self) -> bool:
+        """The ring copies stream ranges (``wait_window_into(..., streams=)``)."""
+        return bool(getattr(self.ring, "supports_stream_ranges", False))
+
+    def _submit_fetch(self, st: DmState, k: int, win: tuple, *, prefetched: bool = False,
+                      inline: bool = False) -> FetchJob:
+        """Submit the copy of ring rows ``win = (start, n)`` of ``st`` (cycle ``k``) to the
+        pool: into a staging slot, in ``fetch_chunks`` stream ranges when the ring can.
+        ``inline``: run it on this thread now (the serial path's own fetch)."""
+        start, n = int(win[0]), int(win[1])
+        d, S = st.spec.d, st.spec.n_stream
+        pool = _InlinePool if inline else self._prefetch_pool()
+        stage = self._staging(st)
+        if stage is None:
+            job = FetchJob(d, k, start, n, slot=None, staging=None, nbytes=0, shape=(),
+                           prefetched=prefetched)
+            job.futs.append(pool.submit(self._copy_plain, job))
+            return job
+        rb = self._row_bytes(st)
+        nbytes = S * n * rb
+        job = FetchJob(d, k, start, n, slot=stage.pick(nbytes), staging=stage, nbytes=nbytes,
+                       shape=(S, n, rb), prefetched=prefetched)
+        parts = (chunk_bounds(S, self.cfg.fetch_chunks)
+                 if int(self.cfg.fetch_chunks) > 1 and self._ring_streams() else [(0, S)])
+        ranged = len(parts) > 1
+        for s0, s1 in parts:
+            job.futs.append(pool.submit(self._copy_chunk, job, s0, s1, ranged))
+        return job
+
+    def _copy_plain(self, job: FetchJob) -> tuple:
+        a = time.perf_counter()
+        out = self.ring.wait_window(job.d, job.start, job.n, timeout_s=self.cfg.wait_timeout_s)
+        b = time.perf_counter()
+        self.ovl.chunk_done(np.asarray(out[0]).nbytes, b - a)
+        job.t_done = b
+        return out
+
+    def _copy_chunk(self, job: FetchJob, s0: int, s1: int, ranged: bool) -> tuple:
+        """One pool task: streams ``[s0, s1)`` of the job's window into its slot."""
+        buf = job.staging.view(job.slot, job.nbytes).reshape(job.shape)
+        a = time.perf_counter()
+        if ranged:
+            out = self.ring.wait_window_into(job.d, job.start, job.n, out=buf[s0:s1],
+                                             timeout_s=self.cfg.wait_timeout_s,
+                                             streams=(s0, s1))
+        else:
+            out = self.ring.wait_window_into(job.d, job.start, job.n, out=buf,
+                                             timeout_s=self.cfg.wait_timeout_s)
+        b = time.perf_counter()
+        self.ovl.chunk_done((s1 - s0) * job.n * job.shape[2], b - a)
+        job.t_done = b if job.t_done is None else max(job.t_done, b)
+        return out
+
+    def _discard(self, job: FetchJob, why: str) -> None:
+        """Drop a job this cycle will not use (seek, gap, mismatch): drain it so no
+        copy is left writing into its slot, then free the slot."""
+        job.drain()
+        if job.slot is not None:
+            job.staging.release(job.slot)
+        self.ovl.add(why)
+        self.ovl.add("drained")
+
+    def discard_prefetch(self) -> int:
+        """Drain and drop every prefetched job (lag-recovery seek, teardown)."""
+        n = 0
+        for d in list(self._pending):
+            self._discard(self._pending.pop(d), "seek_discard")
+            n += 1
+        return n
+
+    def _consume(self, job: FetchJob) -> tuple:
+        """The job's ``(raw, valid)``; on failure the job is drained and its slot freed."""
+        try:
+            out = job.result()
+        except BaseException:
+            job.drain()
+            if job.slot is not None:
+                job.staging.release(job.slot)
+            raise
+        if job.t_done is not None:
+            self.ovl.job_done(job.t_done - job.t_submit)
+        return out
+
     def _fetch_copy(self, st: DmState, start: int, n: int) -> tuple:
-        """The ring copy of rows ``[start, start + n)`` (``(raw, valid)``);
-        thread-safe per DM (the prefetch pool runs it ahead of the launches)."""
-        into = getattr(self.ring, "wait_window_into", None)
-        if into is not None and self._gpu is not None:      # ring -> pinned staging, one copy
-            buf = self._gpu.staging(st, int(n), int(self.ring.row_bytes))
-            return into(st.spec.d, int(start), int(n), out=buf, timeout_s=self.cfg.wait_timeout_s)
-        return self.ring.wait_window(st.spec.d, int(start), int(n),
-                                     timeout_s=self.cfg.wait_timeout_s)
+        """The ring copy of rows ``[start, start + n)`` (``(raw, valid)``), synchronous
+        (pre-Phase-O API; the cycle paths submit :class:`FetchJob` s instead). On the GPU
+        path the rows land in a staging slot that stays reserved until :meth:`_fetch`'s
+        K0 releases it -- use :meth:`_fetch` for live state."""
+        job = self._submit_fetch(st, -1, (start, n), inline=True)
+        return self._consume(job)
 
     def _fetch(self, st: DmState, lo: int, hi: int, copied=None) -> None:
-        """K0: make stream rows ``[lo, hi)`` resident. ``copied``: the
-        ``(start, n, future)`` of a prefetched :meth:`_fetch_copy`."""
+        """K0: make stream rows ``[lo, hi)`` resident. ``copied``: a
+        :class:`FetchJob` submitted ahead (used iff its window is the one needed,
+        otherwise drained), or a legacy ``(start, n, future)``."""
         sr = st.streams
         win = self._fetch_window(st, lo, hi)
+        job = copied if isinstance(copied, FetchJob) else None
         if win is None:
+            if job is not None:
+                self._discard(job, "mismatch")
             return
         start, n = win
         if sr.loaded_hi is None or start != sr.loaded_hi:
             sr.loaded_lo = sr.loaded_hi = start
-        if copied is not None and (copied[0], copied[1]) == (start, n):
+        if job is not None and job.window != (start, n):
+            self._discard(job, "mismatch")
+            job = None
+        if job is None and copied is not None and not isinstance(copied, FetchJob) \
+                and (copied[0], copied[1]) == (start, n):
             raw, valid = copied[2].result()
         else:
-            raw, valid = self._fetch_copy(st, start, n)
-        if self._gpu is not None:
-            self._gpu.k0(st, raw, valid, start)              # codes live on the device
-            sr.valid[:, sr.slots(np.arange(start, start + n))] = np.asarray(valid, bool)
-        else:
-            k0_rows_to_ring(sr, raw, valid, row0=int(start), fmt=st.inp.fmt)
+            if job is None:
+                job = self._submit_fetch(st, -1, (start, n), inline=True)
+            raw, valid = self._consume(job)
+        ev = None
+        try:
+            if self._gpu is not None:
+                ev = self._gpu.k0(st, raw, valid, start)      # codes live on the device
+                sr.valid[:, sr.slots(np.arange(start, start + n))] = np.asarray(valid, bool)
+            else:
+                k0_rows_to_ring(sr, raw, valid, row0=int(start), fmt=st.inp.fmt)
+        finally:
+            if job is not None:
+                job.consumed = True
+                if job.slot is not None:
+                    job.staging.release(job.slot, ev)          # next writer waits for the H2D
         sr.loaded_hi = hi
         sr.loaded_lo = max(sr.loaded_lo, hi - sr.n_slots)
+
+    def _cycle_window(self, st: DmState, k: int) -> Optional[tuple]:
+        """The ring window ``(start, n)`` cycle ``k`` would fetch for ``st`` given its
+        state now (None: nothing to fetch). Pure."""
+        t0, t1, img_lo = self._dm_rows(st, k)
+        if img_lo >= t1:
+            return None
+        return self._fetch_window(st, *st.stream_rows_needed(img_lo, t1))
+
+    def _collect_jobs(self, k: int, order: List[DmState]) -> Dict[int, FetchJob]:
+        """Cycle ``k``'s copy per DM: the prefetched job when its ``(k, start, n)`` is
+        what the cycle needs (a hit), else a fresh submission (a prefetched job for
+        another cycle or window is drained: seek, gap, re-anchor)."""
+        jobs: Dict[int, FetchJob] = {}
+        hits = fetched = 0
+        for st in order:
+            d = st.spec.d
+            win = self._cycle_window(st, k)
+            pend = self._pending.pop(d, None)
+            if pend is not None and (win is None or pend.k != k or pend.window != win):
+                self._discard(pend, "seek_discard" if pend.k != k else "mismatch")
+                pend = None
+            if win is None:
+                continue
+            fetched += 1
+            if pend is not None:
+                jobs[d] = pend
+                hits += 1
+                self.ovl.add("hit")
+                continue
+            if self.cfg.prefetch_next:
+                self.ovl.add("miss")
+            jobs[d] = self._submit_fetch(st, k, win)
+        self.ovl.cycle_hits.append((hits, fetched))
+        return jobs
+
+    def _prefetch(self, k_done: int, order: List[DmState], *, final: bool = False) -> int:
+        """O2: submit cycle ``k_done + 1``'s copies whose rows the ring has ALREADY
+        released (non-blocking ``write_pos``; nothing waits). Call only after every
+        DM's cycle-``k_done`` fetch is committed (phase A done): the windows come from
+        the DM states. Only for exactly ``k_done + 1``; ``process_cycle`` verifies
+        ``(k, start, n)`` at use. Returns the number submitted."""
+        if not self.cfg.prefetch_next:
+            return 0
+        wp = getattr(self.ring, "write_pos", None)
+        if wp is None:
+            return 0
+        kn = int(k_done) + 1
+        hint = self.next_cycle_hint
+        if hint is not None:
+            try:
+                if int(hint(int(k_done))) != kn:
+                    return 0                       # the scheduler is about to seek
+            except Exception:                      # noqa: BLE001 -- a hint never breaks a cycle
+                _LOG.debug("next_cycle_hint raised", exc_info=True)
+        n = 0
+        for st in order:
+            d = st.spec.d
+            if d in self._pending:
+                continue
+            win = self._cycle_window(st, kn)
+            if win is None:
+                continue
+            if int(wp(d)) < win[0] + win[1]:
+                if final:
+                    self.ovl.add("not_ready")
+                continue
+            self._pending[d] = self._submit_fetch(st, kn, win, prefetched=True)
+            self.ovl.add("submitted")
+            n += 1
+        return n
+
+    def _next_dm(self, todo: List[DmState], jobs: Dict[int, FetchJob]) -> DmState:
+        """O3: the first DM of ``todo`` (tier order) whose copy has landed (one with
+        nothing to fetch is ready); blocks until one has. ``dm_order="tier"``:
+        ``todo[0]``."""
+        if self.cfg.dm_order != "ready":
+            return todo[0]
+        while True:
+            for st in todo:
+                j = jobs.get(st.spec.d)
+                if j is None or j.done():
+                    return st
+            wait_first_done([jobs[st.spec.d] for st in todo])
+
+    def _drain_jobs(self, jobs: Dict[int, FetchJob]) -> None:
+        for d in list(jobs):
+            j = jobs.pop(d)
+            if not j.consumed:
+                self._discard(j, "mismatch")
+
+    def close(self) -> None:
+        """Drain prefetched copies and stop the copy pool (idempotent)."""
+        self.discard_prefetch()
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=True)
+            self._pool = None
+
+    def overlap_status(self) -> dict:
+        """O5 telemetry for the mon payload / bench: Phase O settings, prefetch
+        hit/miss/discard counts, copy GB/s per thread and per window, and p50/p99 of
+        every per-cycle phase time (``CycleResult.phase_ms`` keys, ms)."""
+        cfg = self.cfg
+        out = dict(fetch_threads=int(cfg.fetch_threads), fetch_chunks=int(cfg.fetch_chunks),
+                   prefetch_next=bool(cfg.prefetch_next), dm_order=str(cfg.dm_order),
+                   layer1_device=bool(cfg.layer1_device),
+                   ring_stream_ranges=self._ring_streams(),
+                   prefetch_pending=len(self._pending))
+        out.update(self.ovl.status())
+        return out
 
     def _cpu_kernels(self) -> tuple:
         """``(k1, k3b)`` of the CPU path: the numpy twins (exactness
@@ -552,14 +841,16 @@ class OwnerEngine:
                              best=best if keep_maps else None, tk=tk if keep_maps else None,
                              timings_ms=tm)
 
-    def _process_dm(self, st: DmState, k: int, *, keep_maps: bool) -> DmCycleResult:
-        """Serial DM-cycle (the CPU twins)."""
+    def _process_dm(self, st: DmState, k: int, *, keep_maps: bool,
+                    copied=None) -> DmCycleResult:
+        """Serial DM-cycle (the CPU twins). ``copied``: this cycle's
+        :class:`FetchJob` for the DM (Phase O), else the fetch runs inline."""
         import torch
         from ...noise_norm.layer1 import sigma_clipped_std_batched
 
         spec, cfg = st.spec, self.cfg
         tm = {}
-        t0, t1 = self._dm_image(st, k, tm)
+        t0, t1 = self._dm_image(st, k, tm, copied=copied)
         a = time.perf_counter()
         sigma_new = self._layer1(st, t0)
         sigma_applied, s_k_applied, sigma_inv, s_inv = self._dm_sigma(st, t0, t1, sigma_new)
@@ -580,6 +871,36 @@ class OwnerEngine:
                                sigma_applied=sigma_applied, s_k_applied=s_k_applied,
                                keep_maps=keep_maps, tm=tm)
 
+    def _process_cycle_serial_overlap(self, k: int, *, keep_maps: bool,
+                                      phase_ms: dict) -> Dict[int, DmCycleResult]:
+        """The CPU path with Phase O on: the copies of every DM are pool jobs
+        (chunks, prefetch, ready order) exactly as on the GPU path; each DM-cycle is
+        :meth:`_process_dm`. (The exactness twin of the GPU path's fetch logic.)"""
+        order = [self.states[s.d] for s in self.order_dms()]
+        t_a = time.perf_counter()
+        jobs = self._collect_jobs(k, order)
+        out = {}
+        wait_ms = 0.0
+        try:
+            todo = list(order)
+            while todo:
+                a = time.perf_counter()
+                st = self._next_dm(todo, jobs)
+                wait_ms += 1e3 * (time.perf_counter() - a)
+                todo.remove(st)
+                out[st.spec.d] = self._process_dm(st, k, keep_maps=keep_maps,
+                                                  copied=jobs.pop(st.spec.d, None))
+        except BaseException:
+            self._drain_jobs(jobs)
+            self.discard_prefetch()
+            raise
+        phase_ms["fetch_wait"] = wait_ms
+        a = time.perf_counter()
+        self._prefetch(k, order, final=True)
+        phase_ms["prefetch"] = 1e3 * (time.perf_counter() - a)
+        phase_ms["serial"] = 1e3 * (time.perf_counter() - t_a)
+        return {s.d: out[s.d] for s in self.order_dms()}
+
     def _prefetch_pool(self):
         if getattr(self, "_pool", None) is None:
             from concurrent.futures import ThreadPoolExecutor
@@ -595,7 +916,21 @@ class OwnerEngine:
         D2H of all the sigmas; host Layer-1 updates; (B) K3b + top-k +
         Layer-2 kernel of every DM, one D2H; (C) host Layer-2 updates +
         decode. Per DM the operations and the state each sees are those of
-        :meth:`_process_dm` (DM states are independent)."""
+        :meth:`_process_dm` (DM states are independent).
+
+        Phase O (PLAN §2): the ring copies are :class:`FetchJob` s on the
+        pool (``fetch_chunks`` stream ranges each); with ``prefetch_next``
+        cycle ``k + 1``'s already-released windows are submitted once phase
+        B's kernels are launched (and re-checked after the B sync and at the
+        end) and taken by the next cycle iff ``(k, start, n)`` match; with
+        ``dm_order="ready"`` phase A launches whichever DM's copy landed
+        first. Phases B and C keep tier order (outputs are per DM, so no
+        order changes a result).
+
+        Extension points (ANN, PLAN §4), each guarded by
+        ``st.inp.annulus is not None``: [hook A] after a DM's image + Layer-1
+        launch in phase A; [hook B] after its K3b launch in phase B; [hook C]
+        its decode in phase C."""
         import torch
 
         gpu = self._gpu
@@ -606,18 +941,25 @@ class OwnerEngine:
         rows, l1_dev = {}, {}
         # the ring copies (host memcpy / pread into each DM's pinned staging)
         # run on the prefetch pool, ahead of the main thread's launches
-        copies = {}
-        pool = self._prefetch_pool()
-        for st in order:
-            t0, t1, img_lo = self._dm_rows(st, k)
-            if img_lo < t1:
-                win = self._fetch_window(st, *st.stream_rows_needed(img_lo, t1))
-                if win is not None:
-                    copies[st.spec.d] = win + (pool.submit(self._fetch_copy, st, *win),)
-        for st in order:                                         # phase A
-            t0, t1 = self._dm_image(st, k, tms[st.spec.d], copied=copies.get(st.spec.d))
-            rows[st.spec.d] = (t0, t1)
-            l1_dev[st.spec.d] = gpu.layer1_launch(st, t0)
+        jobs = self._collect_jobs(k, order)
+        try:
+            todo = list(order)
+            wait_ms = 0.0
+            while todo:                                          # phase A
+                a = time.perf_counter()
+                st = self._next_dm(todo, jobs)
+                wait_ms += 1e3 * (time.perf_counter() - a)
+                todo.remove(st)
+                d = st.spec.d
+                t0, t1 = self._dm_image(st, k, tms[d], copied=jobs.pop(d, None))
+                rows[d] = (t0, t1)
+                l1_dev[d] = gpu.layer1_launch(st, t0)
+                # [hook A] annulus: after DM d's image launches (ANN)
+        except BaseException:
+            self._drain_jobs(jobs)
+            self.discard_prefetch()
+            raise
+        ph["fetch_wait"] = wait_ms
         a = time.perf_counter()
         ph["a_host"] = 1e3 * (a - t_ph)
         l1_host = gpu.to_host(l1_dev)
@@ -636,12 +978,22 @@ class OwnerEngine:
                 st, t0 - st.delay, sig[d][3], sig[d][4], self._n_top(st.spec))
             b_dev[d] = (vals, idx, tkv, gpu.layer2_launch(st, taps, self.cfg.layer2_max_samples))
             tms[d]["k3b_ms"] = 1e3 * (time.perf_counter() - a)
+            # [hook B] annulus: after DM d's K3b launch (ANN)
         a = time.perf_counter()
+        pf_ms = 0.0
+        if self.cfg.prefetch_next:                    # O2: cycle k + 1's copies, if released
+            self._prefetch(k, order)
+            pf_ms = 1e3 * (time.perf_counter() - a)
         ph["b_host"] = 1e3 * (a - t_ph)
+        a = time.perf_counter()
         b_host = gpu.to_host(b_dev)
         t_ph = time.perf_counter()
         ph["b_sync"] = 1e3 * (t_ph - a)
         sync_ms += ph["b_sync"]
+        if self.cfg.prefetch_next:
+            self._prefetch(k, order)
+            pf_ms += 1e3 * (time.perf_counter() - t_ph)
+            t_ph = time.perf_counter()
         out = {}
         for st in order:                                         # phase C
             d = st.spec.d
@@ -652,7 +1004,13 @@ class OwnerEngine:
                                      (vals, idx, tkv, shapes[d]), None, None,
                                      sigma_new=sigma_new, sigma_applied=sigma_applied,
                                      s_k_applied=s_k_applied, keep_maps=keep_maps, tm=tms[d])
+            # [hook C] annulus: decode DM d's annulus maxima (ANN)
         ph["c_host"] = 1e3 * (time.perf_counter() - t_ph)
+        if self.cfg.prefetch_next:
+            a = time.perf_counter()
+            self._prefetch(k, order, final=True)
+            pf_ms += 1e3 * (time.perf_counter() - a)
+            ph["prefetch"] = pf_ms
         for key in ("k0_ms", "image_ms", "layer1_ms", "k3b_ms", "decode_ms"):
             ph[key] = float(sum(t.get(key, 0.0) for t in tms.values()))
         return out
