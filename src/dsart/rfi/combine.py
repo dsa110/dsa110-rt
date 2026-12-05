@@ -331,12 +331,14 @@ class RFIFlagger:
     Notes
     -----
     The flagger is *stateful* across cubes via ``self._cubes_seen`` (the
-    warmup counter) and, when configured, the persistence latch. All
-    other state — thresholds, configs — is immutable after
-    construction. The instance is safe to reuse across a long run; call
-    :meth:`reset_warmup` to re-arm the warmup window (e.g. after a
-    re-cal or pipeline restart) and :meth:`reset_persistence` to drop
-    every latch.
+    warmup counter), the array-burst detector's baselines and, when
+    configured, the persistence latch. All other state — thresholds,
+    configs — is immutable after construction. The instance is safe to
+    reuse across a long run; call :meth:`reset_warmup` to re-arm the
+    warmup window and re-seed the array-burst baselines (e.g. after a
+    re-cal or pipeline restart), :meth:`reset_persistence` to drop
+    every latch, and :meth:`reset_state` for both (after a dummy-block
+    kernel warm-up).
     """
 
     def __init__(
@@ -464,8 +466,39 @@ class RFIFlagger:
         self._array_burst_mode = mode
 
     def reset_warmup(self) -> None:
-        """Reset the warmup counter (e.g. after pipeline restart)."""
+        """Re-arm the cold-start window (e.g. after a pipeline restart).
+
+        Resets the bandpass warmup counter AND the array-burst detector
+        (:meth:`ArrayBurstDetector.reset`: its per-antenna gain
+        reference, band / bin baselines, band-limited arming ring and
+        its own warmup counter). The detector seeds those baselines from
+        the first cubes it sees, so re-arming the window without
+        re-seeding them leaves them describing whatever came before.
+
+        2026-12-05: that was the post-arm transient. corr_fast's kernel
+        warm-up pushes 4-5 dummy pages of uniform random int4 voltages
+        (~17x the sky's auto-power) through the flagger before the real
+        stream; this method used to reset only the counter, so the
+        detector's gain reference started 17x high. After every arm the
+        normalised band power then rose through its lagging baseline:
+        from ~57 s to ~242 s the core group fired in every 2.097 ms
+        sample on every corr node (whole sub-band excised, the search
+        blind), then flickered off, and the search's Layer-1 / detector
+        turned that edge into faint low-DM candidates (261205syul/mbpa
+        ...). See :meth:`reset_state` for the full reset the warm-up
+        paths use.
+        """
         self._cubes_seen = 0
+        if self._array_burst is not None:
+            self._array_burst.reset()
+
+    def reset_state(self) -> None:
+        """Drop every per-cube state: :meth:`reset_warmup` (warmup
+        counter + array-burst baselines) and :meth:`reset_persistence`
+        (latches / run counters). What a dummy-block kernel warm-up must
+        call so real block 1 starts exactly as on a fresh flagger."""
+        self.reset_warmup()
+        self.reset_persistence()
 
     def reset_persistence(self) -> None:
         """Drop every persistence latch (no-op when not configured)."""

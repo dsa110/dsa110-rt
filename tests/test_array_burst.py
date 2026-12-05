@@ -633,3 +633,102 @@ def test_bin_gate_runs_with_the_broadband_gate_off():
         if ab.bin_chan_mask is not None:
             saw += int(ab.bin_chan_mask.sum())
     assert saw > 0, "band-limited gate produced nothing"
+
+
+# ---------------------------------------------------------------------------
+# Cold start after a dummy-block warm-up (2026-12-05 post-arm transient)
+# ---------------------------------------------------------------------------
+
+#: corr_fast's kernel warm-up pushes uniform random int4 voltages through
+#: the flagger: <|E|^2> = 2 * <v^2> = 2 * 21.5 = 43 per sample, flat across
+#: antennas (dead ones included) and channels, vs the sky's ~2.5 — the ratio
+#: the live band_frac decay was fitted with.
+DUMMY_POWER_RATIO = 17.0
+N_DUMMY = 5
+
+
+def _dummy_cube(rng, gain):
+    level = DUMMY_POWER_RATIO * float(gain[gain > 0].mean())
+    return _draw_cube(rng, np.full_like(gain, level))
+
+
+def _core_fired_frac_after_dummies(det, rng, gain, n_real, *, reset):
+    """Fraction of (sample, pol) cells in which the core group fired, per real
+    cube, after N_DUMMY dummy cubes (optionally followed by det.reset())."""
+    dummy = _dummy_cube(rng, gain)
+    for _ in range(N_DUMMY):
+        det.detect(*dummy)
+    if reset:
+        det.reset()
+    real = [_draw_cube(rng, gain) for _ in range(6)]   # cycled, for speed
+    core = det.groups.index("core")
+    out = []
+    for i in range(n_real):
+        r = det.detect(*real[i % len(real)])
+        out.append(float(r.fired[:, core, :].float().mean()))
+    return np.asarray(out)
+
+
+def test_dummy_seeded_baselines_fire_on_every_sample_until_reset():
+    """Reproduces the post-arm transient with the time constants scaled down
+    (ema 8 cubes instead of 224): baselines seeded from the 17x-power dummy
+    cubes make quiet sky look like a whole-band burst for a long stretch —
+    the core group fires in every 2.097 ms sample, i.e. the whole sub-band is
+    excised — while a detector reset after the dummies sees nothing."""
+    rng = np.random.default_rng(1205)
+    gain = _gains(rng)
+    stale = _core_fired_frac_after_dummies(
+        _make_detector(ema_cubes=8), rng, gain, 80, reset=False)
+    run = best = 0
+    for f in stale:
+        run = run + 1 if f == 1.0 else 0
+        best = max(best, run)
+    assert best >= 10, stale.round(2)
+    assert stale[:2].max() == 0.0          # starts quiet (x below the stale mu)
+
+    clean = _core_fired_frac_after_dummies(
+        _make_detector(ema_cubes=8), rng, gain, 80, reset=True)
+    assert clean.max() == 0.0, clean.round(2)
+
+
+def test_flagger_reset_warmup_reseeds_the_array_burst_detector():
+    from dsart.rfi import FlagPersistence, RFIFlagger
+
+    rng = np.random.default_rng(5)
+    gain = _gains(rng)
+    det = _make_detector(warmup_cubes=4)
+    flg = RFIFlagger(
+        flagants_path=None, m_values=(64, 256, 1024, 4096),
+        warmup_cubes=3, run_sum_threshold=False,
+        array_burst=det, array_burst_mode="flag",
+        persistence=FlagPersistence(latch_window_cubes=1, hold_cubes=50),
+    )
+    dummy = _dummy_cube(rng, gain)
+    for _ in range(N_DUMMY):
+        flg.flag_block(None, None, autos_override=_autos_from_s1(*dummy))
+    assert det.cubes_seen == N_DUMMY and not det.in_warmup
+    assert flg.persistence.cubes_seen == N_DUMMY
+
+    flg.reset_warmup()
+    assert flg.cubes_seen == 0 and flg.in_warmup
+    assert det.cubes_seen == 0 and det.in_warmup
+    assert det._gain is None               # re-seeds from the first real cube
+    assert flg.persistence.cubes_seen == N_DUMMY   # latches are reset_state's job
+
+    flg.reset_state()
+    assert det.cubes_seen == 0 and flg.cubes_seen == 0
+    assert flg.persistence.cubes_seen == 0 and flg.persistence.state_bytes == 0
+
+    s1f, s1c = _draw_cube(rng, gain)
+    flg.flag_block(None, None, autos_override=_autos_from_s1(s1f, s1c))
+    torch.testing.assert_close(det._gain, s1c)   # seeded by the real cube
+
+
+def test_flagger_reset_methods_without_array_burst_or_persistence():
+    from dsart.rfi import RFIFlagger
+
+    flg = RFIFlagger(flagants_path=None, m_values=(64, 256, 1024, 4096),
+                     warmup_cubes=3, run_sum_threshold=False)
+    flg.reset_warmup()
+    flg.reset_state()
+    assert flg.cubes_seen == 0 and flg.in_warmup
