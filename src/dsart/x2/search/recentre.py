@@ -14,21 +14,22 @@ image's (row, col) axes. A point source at that pixel then has ``v' = |v|``.
 
 The K1 decode is a REAL scalar per value (``code * c_v * w_v [* ent_w]``), so
 the complex phasor cannot ride on it directly. K1 is linear, so with
-``P = a + i b``::
+``P = a + i b`` the re-centred half-plane grid is three runs of the SAME
+kernel over the SAME codes::
 
-    P v = a (re + i im) + b (-im + i re)
+    uv = K1(c_v a; every entry) + i (K1(c_v b; direct entries) - K1(c_v b; conj entries))
 
-i.e. the SAME kernel over a doubled stream set: streams ``0..S-1`` carry the
-codes with ``c_v * a``, streams ``S..2S-1`` the component-swapped codes
-``(-im, re)`` with ``c_v * b``, every CSR entry duplicated for stream
-``s + S`` (same cell, conj, weight). A mirror (conj) entry negates the
-imaginary part of whatever it reads, which is exactly ``conj(P v)`` for both
-halves. Everything after K1 (FFT, scale) is today's, except that the centre
-pixel -- the DC residual today's mask drops -- now holds the candidate and is
-restored (sign +1, the mean scale of its four neighbours).
+(a direct entry needs ``i b v``; a mirror entry ``conj(i b v) = -i b conj(v)``
+-- K1 already conjugates what a mirror entry reads). The two partial CSRs
+keep every cell (cells without entries of that kind are empty) so the three
+outputs add cell by cell; ``ent_weight`` rides along. Everything after K1
+(FFT, scale) is today's, except that the centre pixel -- the DC residual
+today's mask drops -- now holds the candidate and is restored (sign +1, the
+mean scale of its four neighbours).
 
-Cost: K1 over twice the entries for the re-centred request only; box
-cutouts are untouched.
+Cost: K1 over twice the entries and two more uv buffers ([F, n, A] complex,
+~65 MB each at production size) for the re-centred request only -- never a
+second code ring (150-500 MB per DM); box cutouts are untouched.
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-__all__ = ["phasors", "doubled_csr", "recentred_inputs", "swap_codes", "dc_restored",
+__all__ = ["phasors", "split_csr", "recentred_inputs", "combine_uv", "dc_restored",
            "box_contains", "BOX_LO"]
 
 #: The searched box covers pixels BOX_LO .. N - 1 - BOX_LO on both axes
@@ -70,74 +71,56 @@ def phasors(value_uv: Sequence[tuple], centre_pix: tuple, n_grid: int,
     return out
 
 
-def doubled_csr(csr):
-    """The owner CSR over ``2 S`` streams: each cell's entries, then the same
-    entries for stream ``s + S`` (the order stays ``(stream, conj, value)``;
-    ``ent_weight`` duplicated)."""
-    S = int(csr.n_stream)
+def split_csr(csr) -> tuple:
+    """``(direct, conj)``: the owner CSR restricted to its direct / mirror
+    entries, both over EVERY cell of ``csr`` (a cell without entries of that
+    kind is empty), entry order and ``ent_weight`` kept."""
     ptr = np.asarray(csr.cell_ptr, np.int64)
-    ne = np.diff(ptr)
-    n_act = ne.size
-    new_ptr = (2 * ptr).astype(np.int32)
-    # entry k of cell a goes to 2*ptr[a] + k; its copy to 2*ptr[a] + ne[a] + k
-    cell_of = np.repeat(np.arange(n_act), ne)
-    k = np.arange(int(ptr[-1])) - ptr[cell_of]
-    dst0 = 2 * ptr[cell_of] + k
-    dst1 = dst0 + ne[cell_of]
-    E2 = 2 * int(ptr[-1])
-
-    def dup(a, add=0):
-        a = np.asarray(a)
-        out = np.empty(E2, dtype=a.dtype)
-        out[dst0] = a
-        out[dst1] = a + add
-        return out
-
+    cj = np.asarray(csr.ent_conj).astype(bool)
+    cell_of = np.repeat(np.arange(ptr.size - 1), np.diff(ptr))
     ew = getattr(csr, "ent_weight", None)
-    return replace(csr, n_stream=2 * S,
-                   n_values=np.concatenate([csr.n_values, csr.n_values]).astype(np.int32),
-                   cell_ptr=new_ptr, ent_stream=dup(csr.ent_stream, S).astype(np.int32),
-                   ent_value=dup(csr.ent_value).astype(np.int32),
-                   ent_conj=dup(csr.ent_conj).astype(np.int8),
-                   ent_weight=None if ew is None else dup(np.asarray(ew, np.float32)),
-                   pattern_id=f"{csr.pattern_id}+recentre",
-                   owner_id=None if getattr(csr, "owner_id", None) is None
-                   else f"{csr.owner_id}+recentre")
+    out = []
+    for want, tag in ((False, "direct"), (True, "conj")):
+        sel = np.nonzero(cj == want)[0]
+        cnt = np.bincount(cell_of[sel], minlength=ptr.size - 1)
+        out.append(replace(
+            csr, cell_ptr=np.concatenate([[0], np.cumsum(cnt)]).astype(np.int32),
+            ent_stream=np.asarray(csr.ent_stream)[sel].astype(np.int32),
+            ent_value=np.asarray(csr.ent_value)[sel].astype(np.int32),
+            ent_conj=np.asarray(csr.ent_conj)[sel].astype(np.int8),
+            ent_weight=None if ew is None else np.asarray(ew, np.float32)[sel],
+            pattern_id=f"{csr.pattern_id}+{tag}",
+            owner_id=None if getattr(csr, "owner_id", None) is None
+            else f"{csr.owner_id}+{tag}"))
+    return tuple(out)
 
 
-def recentred_inputs(c_v: np.ndarray, w_v: Optional[np.ndarray], csr, shifts: np.ndarray,
-                     value_uv: Sequence[tuple], centre_pix: tuple, n_grid: int) -> dict:
-    """Host arrays of the doubled K1 problem: ``c_v2 [2S, V]`` float32
-    (``c_v * Re P`` then ``c_v * Im P``), ``w_v2``, ``csr2``, ``shifts2
-    [F, 2S]``. The codes are doubled by :func:`swap_codes`."""
+def recentred_inputs(c_v: np.ndarray, csr, value_uv: Sequence[tuple], centre_pix: tuple,
+                     n_grid: int) -> dict:
+    """Host arrays of the three K1 runs: ``c_a = c_v Re P``, ``c_b = c_v Im P``
+    (float32 ``[S, V]``) and the partial CSRs ``csr_d`` / ``csr_c``."""
     c_v = np.asarray(c_v, np.float32)
     S, V = c_v.shape
     P = phasors(value_uv, centre_pix, n_grid, V)
     if P.shape[0] != S:
         raise ValueError(f"value_uv has {P.shape[0]} streams, inputs {S}")
-    c2 = np.concatenate([(c_v.astype(np.float64) * P.real),
-                         (c_v.astype(np.float64) * P.imag)]).astype(np.float32)
-    w = np.ones_like(c_v) if w_v is None else np.asarray(w_v, np.float32)
-    sh = np.asarray(shifts)
-    return dict(c_v=c2, w_v=np.concatenate([w, w]).astype(np.float32), csr=doubled_csr(csr),
-                shifts=np.concatenate([sh, sh], axis=1))
+    csr_d, csr_c = split_csr(csr)
+    return dict(c_a=(c_v.astype(np.float64) * P.real).astype(np.float32),
+                c_b=(c_v.astype(np.float64) * P.imag).astype(np.float32),
+                csr_d=csr_d, csr_c=csr_c)
 
 
-def swap_codes(codes):
-    """``[S, V, R, 2]`` int8 (numpy or torch) -> ``[2S, V, R, 2]``: the codes,
-    then ``(-im, re)`` (``i`` times the value). Codes are clamped to +-127
-    first (K0 already zero-fills the -128 "no data" sentinel)."""
-    try:
-        import torch
-        if isinstance(codes, torch.Tensor):
-            c = codes.clamp(-127, 127)
-            sw = torch.stack((-c[..., 1], c[..., 0]), dim=-1)
-            return torch.cat((codes, sw), dim=0).contiguous()
-    except ImportError:                                          # pragma: no cover
-        pass
-    c = np.clip(np.asarray(codes), -127, 127).astype(np.int8)
-    sw = np.stack((-c[..., 1], c[..., 0]), axis=-1).astype(np.int8)
-    return np.ascontiguousarray(np.concatenate([np.asarray(codes, np.int8), sw], axis=0))
+def combine_uv(uv_a, uv_d, uv_c):
+    """``uv_a + i (uv_d - uv_c)`` in place on ``uv_a``: complex arrays, or
+    float ``[..., 2]`` (re, im) tensors (the GPU K1 layout); numpy or torch."""
+    f = getattr(uv_a, "is_complex", None)
+    if (bool(f()) if callable(f) else np.iscomplexobj(uv_a)):
+        uv_a += 1j * (uv_d - uv_c)
+        return uv_a
+    b = uv_d - uv_c
+    uv_a[..., 0] -= b[..., 1]
+    uv_a[..., 1] += b[..., 0]
+    return uv_a
 
 
 def dc_restored(mask_scaled: np.ndarray) -> np.ndarray:

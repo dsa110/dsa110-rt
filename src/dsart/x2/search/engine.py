@@ -741,19 +741,20 @@ class OwnerEngine:
         k0_rows_to_ring(scratch, raw, valid, row0=int(s_lo), fmt=st.inp.fmt)
         N = self.cfg.n_grid
         k1 = self._cpu_kernels()[0]
-        codes, c_v, w_v, csr, shifts = (scratch.codes, st.inp.c_v, st.inp.w_v, st.inp.csr,
-                                        spec.shifts)
-        mask_scaled = st.mask_scaled
+        mask_scaled, rc = st.mask_scaled, None
         if centre_pix is not None:
-            from .recentre import dc_restored, recentred_inputs, swap_codes
-            rc = recentred_inputs(c_v, w_v, csr, shifts, value_uv, centre_pix, N)
-            codes, c_v, w_v, csr, shifts = (swap_codes(codes), rc["c_v"], rc["w_v"], rc["csr"],
-                                            rc["shifts"])
+            from .recentre import combine_uv, dc_restored, recentred_inputs
+            rc = recentred_inputs(st.inp.c_v, st.inp.csr, value_uv, centre_pix, N)
             mask_scaled = dc_restored(st.mask_scaled)
         for r0 in range(t_lo, t_hi, batch_rows):
             n = min(batch_rows, t_hi - r0)
-            uv = k1(codes, c_v=c_v, offset=st.inp.offset, csr=csr, shifts=shifts, t_lo=r0,
-                    n_t=n, w_v=w_v)
+            kw = dict(offset=st.inp.offset, shifts=spec.shifts, t_lo=r0, n_t=n, w_v=st.inp.w_v)
+            if rc is None:
+                uv = k1(scratch.codes, c_v=st.inp.c_v, csr=st.inp.csr, **kw)
+            else:                                    # re-centred: three K1 runs (recentre.py)
+                uv = combine_uv(k1(scratch.codes, c_v=rc["c_a"], csr=st.inp.csr, **kw),
+                                k1(scratch.codes, c_v=rc["c_b"], csr=rc["csr_d"], **kw),
+                                k1(scratch.codes, c_v=rc["c_b"], csr=rc["csr_c"], **kw))
             uvb = np.ascontiguousarray(np.swapaxes(uv, 0, 1)).reshape(n * spec.n_fdm, -1)
             if self.cfg.fft_mode == "twin":
                 img = image_from_uv_twin(uvb, st.fft, mask_scaled, out_dtype=np.float16)

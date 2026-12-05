@@ -352,25 +352,58 @@ def test_reimage_kb_default_scale_is_the_noise_map():
 # ---------------------------------------------------------------------------
 
 
-def test_doubled_csr_and_swap_codes():
-    from dsart.x2.search.recentre import doubled_csr, swap_codes
-    from dsart.x2.search.synth import random_value_cells
+def test_split_csr_and_three_k1_runs_equal_the_rotated_values():
+    """``K1(c Re P; all) + i (K1(c Im P; direct) - K1(c Im P; conj))`` is the
+    half-plane grid of the phase-rotated values ``P v`` (a mirror entry reads
+    ``conj(P v)``), entry by entry, nearest and KB."""
+    from dsart.x2.search.combine import k1_twin
+    from dsart.x2.search.recentre import combine_uv, phasors, recentred_inputs, split_csr
 
-    cells = random_value_cells(3, 10, N, radius=5, seed=2, n_unused=1)
-    csr = R.ref_owner_csr(cells, n_grid=N)
-    d = doubled_csr(csr)
-    assert d.n_stream == 6 and d.n_entries == 2 * csr.n_entries
-    assert np.array_equal(d.cell_u, csr.cell_u) and np.array_equal(d.cell_ptr, 2 * csr.cell_ptr)
-    for a in range(csr.n_active):
-        e0 = slice(csr.cell_ptr[a], csr.cell_ptr[a + 1])
-        e1 = slice(d.cell_ptr[a], d.cell_ptr[a + 1])
-        st = np.concatenate([csr.ent_stream[e0], csr.ent_stream[e0] + 3])
-        assert np.array_equal(d.ent_stream[e1], st)
-        assert np.array_equal(d.ent_value[e1], np.tile(csr.ent_value[e0], 2))
-    c = np.array([[[[3, -5], [-128, 7]]]], np.int8)
-    sw = swap_codes(c)
-    assert sw.shape == (2, 1, 2, 2) and sw[1, 0, 0].tolist() == [5, 3]
-    assert sw[1, 0, 1].tolist() == [-7, -127]
+    NG, S, V, T = 32, 3, 12, 6
+    uv = _rand_uv(S, V, NG, 5.0, 4)
+    near = [np.rint(r).astype(np.int64) * NG + np.rint(c).astype(np.int64) for r, c in uv]
+    for ent, weighted in ((near, False),
+                          (R.kb_entries_from_uv(uv, OwnerKernel("kb", 1.5, 1.5), n_grid=NG),
+                           True)):
+        csr = R.ref_owner_csr(ent, n_grid=NG, weighted=weighted)
+        d, c = split_csr(csr)
+        assert np.array_equal(d.cell_u, csr.cell_u) and np.array_equal(c.cell_w, csr.cell_w)
+        assert d.n_entries + c.n_entries == csr.n_entries
+        assert not np.asarray(d.ent_conj).any() and np.asarray(c.ent_conj).all()
+        if weighted:
+            assert np.allclose(np.sort(np.r_[d.ent_weight, c.ent_weight]),
+                               np.sort(csr.ent_weight))
+            if not _k1_twin_has_weights():
+                continue
+        rng = np.random.default_rng(1)
+        codes = rng.integers(-7, 8, size=(S, V, T, 2)).astype(np.int8)
+        c_v = rng.uniform(0.2, 0.5, size=(S, V)).astype(np.float32)
+        centre = (-20, 50)
+        rc = recentred_inputs(c_v, csr, uv, centre, NG)
+        kw = dict(offset=0.0, shifts=np.zeros((1, S), np.int64), t_lo=2, n_t=3)
+        got = combine_uv(k1_twin(codes, c_v=rc["c_a"], csr=csr, **kw),
+                         k1_twin(codes, c_v=rc["c_b"], csr=rc["csr_d"], **kw),
+                         k1_twin(codes, c_v=rc["c_b"], csr=rc["csr_c"], **kw))
+        # float64 reference over the entries
+        P = phasors(uv, centre, NG, V)
+        ptr = np.asarray(csr.cell_ptr)
+        ew = np.ones(csr.n_entries) if csr.ent_weight is None else np.asarray(csr.ent_weight)
+        want = np.zeros((3, csr.n_active), np.complex128)
+        for k in range(csr.n_active):
+            for e in range(ptr[k], ptr[k + 1]):
+                s_, v_ = int(csr.ent_stream[e]), int(csr.ent_value[e])
+                x = (codes[s_, v_, 2:5, 0] + 1j * codes[s_, v_, 2:5, 1]) * c_v[s_, v_] * P[s_, v_]
+                want[:, k] += ew[e] * (np.conj(x) if csr.ent_conj[e] else x)
+        want *= 0.5 * np.asarray(csr.sign)[None, :]
+        assert got.shape == (1, 3, csr.n_active)
+        assert np.abs(got[0] - want).max() <= 1e-5 * np.abs(want).max()
+    # float [..., 2] layout (the GPU K1 output) combines identically
+    ua, ud, uc = (np.random.default_rng(k).normal(size=(2, 5, 2)).astype(np.float32)
+                  for k in range(3))
+    cz = (ua[..., 0] + 1j * ua[..., 1]) + 1j * ((ud[..., 0] + 1j * ud[..., 1])
+                                              - (uc[..., 0] + 1j * uc[..., 1]))
+    r = combine_uv(ua.copy(), ud, uc)
+    assert np.allclose(r[..., 0] + 1j * r[..., 1], cz, atol=1e-6)
 
 
 def _recentre_engine(backend="cpu", l0=-40, m0=300, kern=NEAREST, fft_mode="fused"):

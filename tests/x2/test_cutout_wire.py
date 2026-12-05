@@ -65,7 +65,7 @@ def test_manual_request() -> None:
 
 @pytest.mark.parametrize("kw", [
     dict(n_t=511), dict(t0_ext=123_456_535), dict(t_peak_ext=1),
-    dict(l_pix=-1), dict(event_name="x" * 17), dict(event_name=""),
+    dict(l_pix=40000), dict(event_name="x" * 17), dict(event_name=""),
     dict(flags=1 << 9), dict(width_ext=-1),
 ])
 def test_request_validation(kw) -> None:

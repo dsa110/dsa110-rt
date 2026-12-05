@@ -174,3 +174,34 @@ def test_offline_reimager_plumbing_to_a_valid_cutout(tmp_path: Path) -> None:
     sl0 = c.block(k0)
     assert np.allclose(c["pix_lc"][:, sl0][0], owned[0] + 0.01 * np.arange(sl0.stop - sl0.start))
     assert np.all(c["peak_grid"][:, c.block(len(owned) - 1)] == 0.0)
+
+
+def test_offline_reimager_binds_the_recorded_owner_kernel_and_centre(tmp_path: Path) -> None:
+    """gridkern K6 / R6: the tool re-images with the kernel each slab recorded
+    (absent = nearest) and the annulus centre the half used."""
+    from dsart.x2.search.owner_kernel import OwnerKernel
+    tool = _load_tool()
+    kb = dict(owner_kernel="kb1.75x1.75b2.69,3.06", owner_id="p7+kb", owner_wu=1.75,
+              owner_wv=1.75, owner_beta_u=2.69, owner_beta_v=3.06)
+    raw = tmp_path / "raw_s1_g0"
+    R.write_raw_slab(raw, codes=np.zeros((16, 8, 4), np.uint8), valid=np.ones((16, 8), np.uint8),
+                     row0=0, t_native=16, d=0, shifts=np.zeros((1, 16), np.int32),
+                     fine_global=np.arange(1), **kb)
+    slab = R.read_raw_dir(raw, require_ok=False)[0]
+    k = tool.owner_kernel_from_extra(slab.extra)
+    assert k == OwnerKernel("kb", 1.75, 1.75, 2.69, 3.06) and k.label() == kb["owner_kernel"]
+    assert tool.owner_kernel_from_extra({}).is_nearest              # archived before gridkern
+    with pytest.raises(ValueError):
+        tool.owner_kernel_from_extra({"owner_kernel": "weighted"})
+    seen = []
+
+    def base(sl, f, t0, n, *, ext_factor, **kw):
+        seen.append(kw)
+        return np.zeros((n, 4, 4))
+
+    tool.owner_imager(base, centre_pix=(-40, 300))(slab, 0, 0, 2, ext_factor=1)
+    assert seen[-1] == dict(owner_kernel=k, centre_pix=(-40, 300))
+    tool.owner_imager(base)(type("S", (), {"extra": {}})(), 0, 0, 2, ext_factor=1)
+    assert seen[-1] == {}                                           # nearest: today's call
+    tool.owner_imager(base, kernel=OwnerKernel())(slab, 0, 0, 2, ext_factor=1)
+    assert seen[-1] == {}                                           # explicit override

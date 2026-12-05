@@ -198,18 +198,27 @@ def prime_engine(oplan, inputs, cfg, *, cycles: int = 2) -> dict:
 
 
 def c1_rows_for_cycle(cands, *, geom: dict):
-    """2x C1 rows (``services.c1_emit.C1CandidateRow``) for one cycle."""
-    from ...services.c1_emit import C1CandidateRow, centred_pix_offset
+    """2x C1 rows (``services.c1_emit.C1CandidateRow``) for one cycle.
+
+    Sky offsets are LINEAR in the pixel, ``(pix - N // 2) * cell``, never
+    wrapped modulo N: an annulus candidate (``candidates.ANNULUS_FLAG``,
+    gridkern R6) carries pixels outside the image (< 0 or >= N, out to the
+    10 % beam point, ~230 px from the centre), and its row keeps them as they
+    are (the C1 wire is ASCII; the cutout request's int16 holds them). Axis
+    convention as the 1x rows: candidate ``l`` (image row) is sky m, ``m``
+    (image column) is sky l (``cluster.features.centred_pix_offset``)."""
+    from ...services.c1_emit import C1CandidateRow
 
     N = int(geom["n_grid"])
+    h = float(N // 2) if N > 0 else 0.0
     rows = []
     for c in cands:
         rows.append(C1CandidateRow(
             snr=float(c.snr),
             l_rad=float(geom.get("l0_rad", 0.0)) + float(geom["cell_l_rad"])
-            * centred_pix_offset(float(c.m), N),
+            * (float(c.m) - h),
             m_rad=float(geom.get("m0_rad", 0.0)) + float(geom["cell_m_rad"])
-            * centred_pix_offset(float(c.l), N),
+            * (float(c.l) - h),
             l_pix=int(c.l), m_pix=int(c.m), dm_pc_cc=float(c.dm),
             dm_idx_global=int(c.fine_global), fine_dm_idx=int(c.fdm_local),
             event_specnum=int(c.event_specnum), width_samples=int(c.width_ext),

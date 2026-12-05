@@ -520,7 +520,9 @@ class CutoutRequest:
 
     @property
     def has_pixel(self) -> bool:
-        return self.l_pix >= 0 and self.m_pix >= 0
+        """Not the MANUAL ``(-1, -1)`` sentinel. An annulus candidate's pixel
+        (gridkern R6) may be negative or >= n_grid and still IS a pixel."""
+        return not (self.l_pix == -1 and self.m_pix == -1)
 
     @property
     def key(self) -> Tuple[str, int]:
@@ -540,8 +542,13 @@ class CutoutRequest:
                 f"[{self.t0_ext}, {self.t0_ext + self.n_t})")
         if self.flags & ~_CUTOUT_FLAGS_ALL:
             raise BadBatch(f"unknown flag bits in 0x{self.flags:04x}")
-        if (self.l_pix < 0) != (self.m_pix < 0):
-            raise BadBatch("l_pix/m_pix must both be set or both be -1")
+        # (-1, -1) = no pixel (MANUAL). Any pixel pair is otherwise valid: an
+        # annulus candidate's (gridkern R6) may be negative or >= n_grid on either
+        # axis (out to ~230 px from the centre), so "one negative" is NOT malformed
+        # (until 2026-12-05 it raised here: C2 would have sent no cutout request).
+        # The wire field is int16.
+        if not (-32768 <= self.l_pix <= 32767 and -32768 <= self.m_pix <= 32767):
+            raise BadBatch(f"l_pix/m_pix ({self.l_pix}, {self.m_pix}) outside int16")
         if self.width_ext < 0 or self.stamp_half_px < 0 or self.n_stamp_t < 0:
             raise BadBatch("negative width / stamp size")
 
