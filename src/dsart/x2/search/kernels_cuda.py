@@ -33,6 +33,7 @@ twins to fp32 rounding (checked at CP1, ``x2_gpu`` tests), not bit for bit.
 """
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import numpy as np
@@ -566,6 +567,11 @@ extern "C" __global__ void k3a_rowc2r_256(const float2* Y, const float2* uv, con
    staged in shared memory for one coalesced 512-byte store (col fold).
    Dynamic shared memory: twiddles N float2 + Ys n_fc * 33 float2 (+ pad) + one
    N/2 float2 staging buffer per warp. */
+/* one fp16 of the compact pixel table through the read-only path */
+__device__ __forceinline__ float k23_h2f(const __half* p) {
+    return __half2float(__ushort_as_half(__ldg((const unsigned short*)p)));
+}
+
 __device__ __forceinline__ float2 k23_src(int s, const float2* Ys, const float2* uvb, int y1) {
     return s >= 0 ? Ys[s * 33 + y1] : (s <= -2 ? uvb[-(s + 2)] : make_float2(0.f, 0.f));
 }
@@ -575,7 +581,8 @@ __device__ __forceinline__ void k23_body(const float2* __restrict__ uv,
     const int* __restrict__ lidx, const int* __restrict__ lstart,
     const unsigned int* __restrict__ lbm, const int* __restrict__ wsrc,
     const float2* __restrict__ tw_g, const float* __restrict__ pix,
-    const unsigned char* __restrict__ pcode, float pc, __half* __restrict__ ring,
+    const unsigned char* __restrict__ pcode, const __half* __restrict__ pixh, float pc,
+    __half* __restrict__ ring,
     int B, int n_act, int n_fc, int n_t, int F, long long t0, int R_img, int transpose,
     int contig)
 {
@@ -704,6 +711,8 @@ __device__ __forceinline__ void k23_body(const float2* __restrict__ uv,
                 if (pcode) {           /* pix in {+pc, -pc, +0, -0}: exactly raw * pix */
                     const unsigned int cd = __ldg(pcode + pidx);
                     val = cd < 2u ? (cd ? -(raw * pc) : raw * pc) : raw * (cd == 2u ? 0.0f : -0.0f);
+                } else if (pixh) {     /* pix = pc * fp16(pix / pc) (k23_tables) */
+                    val = raw * (pc * k23_h2f(pixh + pidx));
                 } else {
                     val = raw * pix[pidx];
                 }
@@ -723,10 +732,11 @@ __device__ __forceinline__ void k23_body(const float2* __restrict__ uv,
 #define K23_ARGS const float2* __restrict__ uv, const int* __restrict__ lidx, \
     const int* __restrict__ lstart, const unsigned int* __restrict__ lbm, \
     const int* __restrict__ wsrc, const float2* __restrict__ tw_g, const float* __restrict__ pix, \
-    const unsigned char* __restrict__ pcode, float pc, __half* __restrict__ ring, int B, \
+    const unsigned char* __restrict__ pcode, const __half* __restrict__ pixh, float pc, \
+    __half* __restrict__ ring, int B, \
     int n_act, int n_fc, int n_t, int F, long long t0, int R_img, int transpose, int contig
-#define K23_PASS uv, lidx, lstart, lbm, wsrc, tw_g, pix, pcode, pc, ring, B, n_act, n_fc, n_t, \
-    F, t0, R_img, transpose, contig
+#define K23_PASS uv, lidx, lstart, lbm, wsrc, tw_g, pix, pcode, pixh, pc, ring, B, n_act, n_fc, \
+    n_t, F, t0, R_img, transpose, contig
 extern "C" __global__ void k23_fused_256(K23_ARGS) { k23_body<4, 2>(K23_PASS); }
 
 
@@ -854,8 +864,8 @@ __device__ __forceinline__ void k23v2_p1(const float2* __restrict__ uvb,
 template <int RN>
 __device__ __forceinline__ void k23v2_p2(const float2* Ys, const int* __restrict__ wrow,
     const float2* __restrict__ tw_g, const float* __restrict__ pix,
-    const unsigned char* __restrict__ pcode, float pc, __half* __restrict__ dst, const K23Dif& d,
-    int y2, int transpose, int lane, int warp, int nw)
+    const unsigned char* __restrict__ pcode, const __half* __restrict__ pixh, float pc,
+    __half* __restrict__ dst, const K23Dif& d, int y2, int transpose, int lane, int warp, int nw)
 {
     const int N = 256, M = 128;
     int ok[4], orr[4];
@@ -913,6 +923,15 @@ __device__ __forceinline__ void k23v2_p2(const float2* Ys, const int* __restrict
                         const unsigned int cd = ((i < 4 ? c8.x : c8.y) >> (8 * (i & 3))) & 3u;
                         v[i] *= __uint_as_float(((cd & 2u) ? 0u : cb) | ((cd & 1u) << 31));
                     }
+                } else if (pixh) {      /* pix = pc * fp16(pix / pc): 16 B per 8 pixels */
+                    const uint4 h8 = __ldg((const uint4*)(pixh + p0));
+                    const unsigned int hw[4] = {h8.x, h8.y, h8.z, h8.w};
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 q = __half22float2(*(const __half2*)&hw[i]);
+                        v[2 * i] *= pc * q.x;
+                        v[2 * i + 1] *= pc * q.y;
+                    }
                 } else {
                     const float4 q0 = __ldg((const float4*)(pix + p0));
                     const float4 q1 = __ldg((const float4*)(pix + p0 + 4));
@@ -931,6 +950,8 @@ __device__ __forceinline__ void k23v2_p2(const float2* Ys, const int* __restrict
                     if (pcode) {
                         const unsigned int cd = __ldg(pcode + pidx);
                         f = __uint_as_float(((cd & 2u) ? 0u : cb) | ((cd & 1u) << 31));
+                    } else if (pixh) {
+                        f = pc * k23_h2f(pixh + pidx);
                     } else {
                         f = pix[pidx];
                     }
@@ -945,7 +966,8 @@ template <int Y2, int LN>
 __device__ __forceinline__ void k23v2_block(const float2* __restrict__ uv,
     const int* __restrict__ lstart, const uint4* __restrict__ lbm4, const int2* __restrict__ lspan,
     const int* __restrict__ wrow, const int* __restrict__ cidx, const float2* __restrict__ tw_g,
-    const float* __restrict__ pix, const unsigned char* __restrict__ pcode, float pc,
+    const float* __restrict__ pix, const unsigned char* __restrict__ pcode,
+    const __half* __restrict__ pixh, float pc,
     __half* __restrict__ ring, int B, int n_act, int n_fc, int n_cl, int n_t, int F, long long t0,
     int R_img, int transpose)
 {
@@ -965,16 +987,17 @@ __device__ __forceinline__ void k23v2_block(const float2* __restrict__ uv,
     __syncthreads();
     const int f = b / n_t, t = b % n_t;
     const long long slot = ((t0 + t) % R_img + R_img) % R_img;
-    k23v2_p2<2>(Ys, wrow, tw_g, pix, pcode, pc, ring + (slot * F + f) * 65536LL, d, Y2,
+    k23v2_p2<2>(Ys, wrow, tw_g, pix, pcode, pixh, pc, ring + (slot * F + f) * 65536LL, d, Y2,
                 transpose, lane, warp, nw);
 }
 
 #define K23V2_ARGS const float2* __restrict__ uv, const int* __restrict__ lstart, \
     const uint4* __restrict__ lbm4, const int2* __restrict__ lspan, const int* __restrict__ wrow, \
     const int* __restrict__ cidx, const float2* __restrict__ tw_g, const float* __restrict__ pix, \
-    const unsigned char* __restrict__ pcode, float pc, __half* __restrict__ ring, int B, \
+    const unsigned char* __restrict__ pcode, const __half* __restrict__ pixh, float pc, \
+    __half* __restrict__ ring, int B, \
     int n_act, int n_fc, int n_cl, int n_t, int F, long long t0, int R_img, int transpose
-#define K23V2_PASS uv, lstart, lbm4, lspan, wrow, cidx, tw_g, pix, pcode, pc, ring, B, n_act, \
+#define K23V2_PASS uv, lstart, lbm4, lspan, wrow, cidx, tw_g, pix, pcode, pixh, pc, ring, B, n_act, \
     n_fc, n_cl, n_t, F, t0, R_img, transpose
 #define K23V2_KERNEL(NAME, LN, THREADS, MINB) \
 extern "C" __global__ void __launch_bounds__(THREADS, MINB) NAME(K23V2_ARGS) { \
@@ -1093,7 +1116,8 @@ __device__ __forceinline__ void k23p_block(K23V2_ARGS)
     __half* dst = ring + (slot * F + f) * 65536LL;
     /* the pair's 64 rows: warps [0, nw/2) residue Y2, [nw/2, nw) residue Y2 + 4 */
     const int hw = warp >= nw / 2;
-    k23v2_p2<2>(sm + hw * ys_half, wrow, tw_g, pix, pcode, pc, dst, d, Y2 + 4 * hw, transpose, lane,
+    k23v2_p2<2>(sm + hw * ys_half, wrow, tw_g, pix, pcode, pixh, pc, dst, d, Y2 + 4 * hw, transpose,
+                lane,
                 warp - hw * (nw / 2), nw / 2);
 }
 
@@ -1132,8 +1156,15 @@ def k23_tables(lines: dict, n_fl: int, device, pix=None) -> dict:
       + ``lbm [n_fl, 8]`` 256-bit occupancy (a lane ranks its positions by
       popcount: 36 B per line instead of a 1 KB index row); otherwise the
       dense ``lidx [n_fl, 256]`` (uv index or -1);
-    * ``pix`` given and every value in ``{+c, -c, +0, -0}``: one byte per
-      pixel + ``c`` instead of the fp32 table (exactly ``raw * pix``).
+    * ``pix`` given and every value in ``{+c, -c, +0, -0}`` (the nearest
+      owner's uniform scale): ``pcode``, one byte per pixel + ``c`` instead of
+      the fp32 table (exactly ``raw * pix``);
+    * any other ``pix`` (the KB owner's noise-flattening map, gridkern K4):
+      ``pixh``, fp16 ``pix / c`` with ``c = max |pix|`` (sign and +-0 kept,
+      |ratio| <= 1), applied as ``raw * (c * pixh)`` -- 16 B per 8 pixels
+      instead of 32. Per-pixel relative scale error <= 2^-11 (checked here
+      against :data:`PIXH_REL_TOL`; a map outside fp16's normal range, or
+      ``DSART_K23_PIX32=1``, keeps the fp32 table).
     """
     import torch
 
@@ -1182,7 +1213,8 @@ def k23_tables(lines: dict, n_fl: int, device, pix=None) -> dict:
                lspan=torch.as_tensor(lspan, device=device),
                lidx=torch.as_tensor(lidx, device=device),
                lstart=torch.as_tensor(lstart, device=device),
-               lbm=torch.as_tensor(lbm.view(np.int32), device=device), pcode=None, pc=0.0)
+               lbm=torch.as_tensor(lbm.view(np.int32), device=device), pcode=None, pixh=None,
+               pc=0.0)
     if pix is not None:
         pv = np.asarray(pix.detach().cpu().numpy() if hasattr(pix, "detach") else pix,
                         dtype=np.float32).reshape(-1)
@@ -1197,7 +1229,37 @@ def k23_tables(lines: dict, n_fl: int, device, pix=None) -> dict:
         if c > 0 and not (code == 255).any():
             out["pcode"] = torch.as_tensor(code, device=device)
             out["pc"] = c
+        elif c > 0 and os.environ.get("DSART_K23_PIX32", "") not in ("1", "true", "yes"):
+            ph = pixh_table(pv, c)
+            if ph is not None:
+                out["pixh"] = torch.as_tensor(ph.view(np.int16), device=device).view(torch.float16)
+                out["pc"] = c
     return out
+
+
+#: bound on the fp16 pixel table's per-pixel relative scale error (the image is fp16)
+PIXH_REL_TOL = 2e-3
+
+
+def pixh_table(pv: np.ndarray, c: float) -> Optional[np.ndarray]:
+    """fp16 ``pix / c`` (``c`` = max |pix|) for the fused FFT's epilogue, or None
+    when it cannot carry ``pix`` within :data:`PIXH_REL_TOL` with every sign and
+    signed zero intact (non-finite values, ratios below fp16's normal range)."""
+    pv = np.asarray(pv, dtype=np.float32).reshape(-1)
+    if not np.all(np.isfinite(pv)) or not c > 0:
+        return None
+    cf = np.float32(c)
+    h = (pv.astype(np.float64) / np.float64(cf)).astype(np.float16)
+    nz = pv != 0
+    if np.any(np.abs(h[nz].astype(np.float64)) < 2.0 ** -14):       # fp16 subnormal / flushed
+        return None
+    back = cf * h.astype(np.float32)
+    if not (np.array_equal(np.signbit(back), np.signbit(pv))
+            and np.array_equal(back == 0, ~nz)):
+        return None
+    if nz.any() and np.max(np.abs(back[nz].astype(np.float64) / pv[nz] - 1.0)) > PIXH_REL_TOL:
+        return None
+    return h
 
 
 def launch_l1(image, l1_t, l1_p, out, *, F: int, P: int, R_img: int, t0: int, M: int,
@@ -1286,13 +1348,14 @@ def launch_k23(uv, tables: dict, tw, pix, ring, *, B: int, n_act: int, n_t: int,
                 k.max_dynamic_shared_size_bytes = smem
             else:
                 cp.cuda.driver.funcSetAttribute(k.ptr, 8, smem)
-        pcode = tables["pcode"]
+        pcode, pixh = tables["pcode"], tables.get("pixh")
         with cp.cuda.ExternalStream(stream.cuda_stream):
             k((4 if kname.startswith("k23v2p") else 8, int(B)),
               (32 * warps,),
               (_ptr(uv), _ptr(tables["lstart"]), _ptr(tables["lbm"]), _ptr(tables["lspan"]),
                _ptr(tables["wrow"]), _ptr(tables["cidx"]), _ptr(tw), _ptr(pix),
-               np.uint64(0) if pcode is None else _ptr(pcode), np.float32(tables["pc"]),
+               np.uint64(0) if pcode is None else _ptr(pcode),
+               np.uint64(0) if pixh is None else _ptr(pixh), np.float32(tables["pc"]),
                _ptr(ring), np.int32(B), np.int32(n_act), np.int32(n_fl), np.int32(n_cl),
                np.int32(n_t), np.int32(F), np.int64(t0), np.int32(R_img), np.int32(transpose)),
               shared_mem=smem)
@@ -1305,12 +1368,13 @@ def launch_k23(uv, tables: dict, tw, pix, ring, *, B: int, n_act: int, n_t: int,
             k.max_dynamic_shared_size_bytes = smem
         else:                       # Function: CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
             cp.cuda.driver.funcSetAttribute(k.ptr, 8, smem)
-    pcode = tables["pcode"]
+    pcode, pixh = tables["pcode"], tables.get("pixh")
     with cp.cuda.ExternalStream(stream.cuda_stream):
         k((8, int(B)), (32 * warps,),
           (_ptr(uv), _ptr(tables["lidx"]), _ptr(tables["lstart"]), _ptr(tables["lbm"]),
            _ptr(tables["wsrc"]), _ptr(tw), _ptr(pix),
-           np.uint64(0) if pcode is None else _ptr(pcode), np.float32(tables["pc"]), _ptr(ring),
+           np.uint64(0) if pcode is None else _ptr(pcode),
+           np.uint64(0) if pixh is None else _ptr(pixh), np.float32(tables["pc"]), _ptr(ring),
            np.int32(B), np.int32(n_act), np.int32(n_fl), np.int32(n_t), np.int32(F),
            np.int64(t0), np.int32(R_img), np.int32(transpose), np.int32(tables["contig"])),
           shared_mem=smem)

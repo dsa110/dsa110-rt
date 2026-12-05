@@ -10,7 +10,7 @@
   un-flattened variance follows V(x) where it varies by x2.5-6.9 over the box;
 * the engine (CPU, production KB inputs) carries mask x image_scale x flat, the scalar
   ``image_scale`` = 1/sqrt(<V>) and ``noise_flat``; GPU engine == CPU engine with the
-  per-pixel (fp32 ``pix``) table on the fused FFT.
+  per-pixel (fp16 ``pixh``) table on the fused FFT.
 """
 from __future__ import annotations
 
@@ -249,7 +249,7 @@ torch = pytest.importorskip("torch")
 @pytest.mark.parametrize("kernel", [NEAREST, KB175])
 def test_gpu_engine_kb_pixel_map_equals_cpu(kernel):
     """Same random ring through backend='cpu' and backend='gpu' (fused K23): the image
-    rings agree (fp16 / fp32-FFT tolerance) and the KB map uses the fp32 pix table
+    rings agree (fp16 / fp32-FFT tolerance) and the KB map uses the fp16 pixh table
     (nearest keeps the 1-byte pcode table). K1 on both paths applies whatever
     ``ent_weight`` semantics the K1 work item gives them -- this checks the pixel map."""
     _vm, inp = prod_inputs(kernel)
@@ -266,8 +266,8 @@ def test_gpu_engine_kb_pixel_map_equals_cpu(kernel):
         else:
             x = eng._gpu.dm[0]
             img = x.image.float().cpu().numpy()
-            pc = getattr(x, "k23", {}).get("pcode") if getattr(x, "k23", None) else None
-            assert (pc is not None) == kernel.is_nearest
+            assert (x.k23["pcode"] is not None) == kernel.is_nearest
+            assert (x.k23["pixh"] is not None) == (not kernel.is_nearest)
         rows = np.arange(res.t0 - st.history, res.t0 + spec.hop) % st.R_img
         rings[backend] = (img[rows], res)
     a, b = rings["cpu"][0], rings["gpu"][0]
