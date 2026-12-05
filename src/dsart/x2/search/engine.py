@@ -323,7 +323,16 @@ class OwnerEngine:
                   for s in range(inp.csr.n_stream)]
         if kb:
             from .owner_kernel import noise_flat_map
-            scale, flat = noise_flat_map(inp.csr, vs)
+            # one map per DmInputs object (the service shares one across a half's DMs)
+            cache = getattr(self, "_noise_map_cache", None)
+            if cache is None:
+                cache = {}
+                setattr(self, "_noise_map_cache", cache)
+            hit = cache.get(id(inp))
+            if hit is None or hit[0] is not inp:
+                hit = (inp, noise_flat_map(inp.csr, vs))
+                cache[id(inp)] = hit
+            scale, flat = hit[1]
             if self.cfg.image_scale is not None:
                 scale = float(self.cfg.image_scale)
             return scale * flat

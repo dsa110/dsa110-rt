@@ -31,10 +31,12 @@ Normalisation (``OwnerKernel.norm``): ``"sum"`` (default, PLAN K1: sum w = 1 per
 per value, so the image centre keeps natural weighting exactly) or ``"peak"``
 (``w / I0(beta)``: one kernel shape for every value, the study's model --
 ``docs/x2/gridkern/study3.rho_sb``). They are NOT equivalent: the per-value sum
-normalisation reweights values by their fractional cell offset; measured on the
-production uv (``tests/x2/test_owner_kernel_snr.py``) "peak" gives the study's rate
-(0.922 at 1.5, 0.943 at 1.75) and "sum" ~1.7 % less (0.907 / 0.926), see the
-MAP report.
+normalisation reweights values by their fractional cell offset. Box rate (study model,
+which this chain reproduces to 1e-4 at centre/half/edge/corner --
+``tests/x2/test_owner_kernel_snr.py``): nearest 0.806; "peak" 0.922 (1.5) / 0.943
+(1.75) -- the study's numbers; "sum" 0.907 / 0.926 (best beta for "sum" at 1.5, 2.75,
+only reaches 0.908). "peak" costs 1.8 % / 1.4 % S/N at the box centre and gains at the
+edges and corners.
 """
 from __future__ import annotations
 
@@ -387,25 +389,33 @@ def noise_table(csr, value_sigma: Sequence[np.ndarray]) -> Tuple[np.ndarray, int
     return C, D
 
 
-def noise_variance_map(csr, value_sigma: Sequence[np.ndarray]) -> np.ndarray:
+def noise_variance_map(csr, value_sigma: Sequence[np.ndarray], yx=None) -> np.ndarray:
     """``V [N, N]`` float64: the per-pixel variance of the engine's raw image
     (``irfft2`` of the folded, checkerboarded K1 output, before the pixel multiply)
     for independent circular value noise:
     ``V(y, x) = N^-4 sum_Delta C_Delta cos(2 pi (dr (y - N/2) + dc (x - N/2)) / N)``
     (image row ``y`` is conjugate to the grid row, column ``x`` to the grid column;
     the ``(-1)^(dr + dc)`` of the checkerboard is the ``- N/2``). Its mean over the
-    N x N image is ``C_0 / N^4`` = :func:`csr.expected_image_sigma` squared."""
+    N x N image is ``C_0 / N^4`` = :func:`csr.expected_image_sigma` squared.
+
+    ``yx [J, 2]`` (fractional (row, col) pixel coordinates, e.g. psr tap jobs):
+    ``V [J]`` evaluated there instead (the same smooth trigonometric sum)."""
     N = int(csr.n_grid)
     C, D = noise_table(csr, value_sigma)
-    y = (np.arange(N, dtype=np.float64) - N // 2)
-    V = np.zeros((N, N))
+    if yx is None:
+        y = (np.arange(N, dtype=np.float64) - N // 2)[:, None]
+        x = (np.arange(N, dtype=np.float64) - N // 2)[None, :]
+    else:
+        p = np.asarray(yx, dtype=np.float64).reshape(-1, 2)
+        y, x = p[:, 0] - N // 2, p[:, 1] - N // 2
+    V = np.zeros(np.broadcast(y, x).shape)
     for i in range(2 * D + 1):
         for j in range(2 * D + 1):
             c = C[i, j]
             if c == 0.0:
                 continue
             dr, dc = i - D, j - D
-            V += c * np.cos(2.0 * np.pi * (dr * y[:, None] + dc * y[None, :]) / N)
+            V += c * np.cos(2.0 * np.pi * (dr * y + dc * x) / N)
     return V / float(N) ** 4
 
 

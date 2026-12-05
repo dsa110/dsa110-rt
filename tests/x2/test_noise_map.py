@@ -80,6 +80,13 @@ def test_noise_map_equals_exact_linear_variance(kernel, fold):
         assert V[y, x] == pytest.approx(var, rel=1e-9), (y, x)
     # <V> over the image is the C_0 term = sum_values sigma^2 sum_e w_e^2
     assert V.mean() == pytest.approx(C[D, D] / N ** 4, rel=1e-12)
+    # fractional-pixel evaluation (psr tap jobs) agrees with the grid
+    yx = np.array([[128, 128], [252, 4], [77, 201]], float)
+    assert np.allclose(noise_variance_map(inp.csr, inp.value_sigma, yx=yx),
+                       V[yx[:, 0].astype(int), yx[:, 1].astype(int)], rtol=1e-12)
+    Vf = noise_variance_map(inp.csr, inp.value_sigma, yx=[[100.5, 33.25]])
+    nb = V[100:102, 33:35]
+    assert nb.min() * 0.99 <= Vf[0] <= nb.max() * 1.01
 
 
 def _mc_variance(inp, vm, mult, M, seed, batch=250):
@@ -182,6 +189,56 @@ def _fill_random(ring, inp, spec, n_rows, seed=3):
         im[:, :f.n_heavy] = rng.integers(-40, 41, size=(n_rows, f.n_heavy))
         raw[s, :, :f.row_bytes] = pack_frame2_rows(re, im, f)
     ring.push(spec.d, 0, raw)
+
+
+def _k1_twin_applies_ent_weight() -> bool:
+    """True once the K1 work item makes ``combine.k1_twin`` multiply by ``ent_weight``."""
+    import dataclasses
+
+    from dsart.x2.search.combine import k1_twin
+    from dsart.x2.search.csr import csr_from_value_cells
+
+    csr = csr_from_value_cells([np.array([5 * 8 + 3])], n_grid=8)
+    codes = np.ones((1, 1, 4, 2), np.int8)
+    kw = dict(c_v=np.ones((1, 1), np.float32), offset=0.0, shifts=np.zeros((1, 1), np.int64),
+              t_lo=1, n_t=1)
+    a = k1_twin(codes, csr=csr, **kw)
+    b = k1_twin(codes, csr=dataclasses.replace(csr, ent_weight=np.full(csr.n_entries, 2.0,
+                                                                       np.float32)), **kw)
+    return bool(np.allclose(b, 2 * a))
+
+
+@pytest.mark.skipif(not _k1_twin_applies_ent_weight(),
+                    reason="K1 twin does not apply ent_weight yet (K1 work item)")
+def test_engine_kb_image_variance_matches_noise_model():
+    """Full CPU engine (K0 -> K1 twin with ent_weight -> FFT -> pixel map) on random codes:
+    the image ring's per-block variance equals the noise model for the codes' own
+    variance (``noise_variance_map`` with that value sigma, times the engine multiply)."""
+    from dsart.x2.search.codec import as_stream_formats
+
+    vm, inp = prod_inputs(KB15)
+    plan, ring, eng = _prod_engine(inp)
+    spec = plan.dms[0]
+    _fill_random(ring, inp, spec, 3 * spec.hop + spec.max_neg + spec.max_pos + 8)
+    res = eng.process_cycle(1).per_dm[0]
+    st = eng.states[0]
+    rows = np.arange(res.t0, res.t0 + spec.hop) % st.R_img
+    img = st.image[rows].astype(np.float64).reshape(-1, 256, 256)
+    var = (img ** 2).mean(axis=0)
+    # per-value decoded std of the uniform codes: main U{-7..7} (step c_v), heavy U{-40..40}
+    fms = as_stream_formats(inp.fmt, spec.n_stream)
+    vs = []
+    for s in range(spec.n_stream):
+        f = fms[s]
+        cstd = np.full(f.n_values, np.sqrt((15 ** 2 - 1) / 12.0))
+        cstd[:f.n_heavy] = np.sqrt((81 ** 2 - 1) / 12.0)
+        vs.append(cstd * inp.c_v[s, :f.n_values].astype(np.float64)
+                  * inp.w_v[s, :f.n_values].astype(np.float64))
+    V = noise_variance_map(inp.csr, vs)
+    want = V * (eng.mask * st.image_scale * st.noise_flat) ** 2
+    act = eng.mask != 0
+    ratio = np.where(act, var / np.where(act, want, 1.0), 1.0)
+    assert np.max(np.abs(_blocks(ratio) - 1.0)) <= 0.03
 
 
 torch = pytest.importorskip("torch")
