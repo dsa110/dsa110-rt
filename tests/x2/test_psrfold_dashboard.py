@@ -11,6 +11,7 @@ tree via DSA_PSRFOLD_ROOT / DSA_PSRFOLD_DB. Needs the dashboard's env
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -64,7 +65,9 @@ def env_tree(tree, monkeypatch):
 def test_tab_registered_and_in_nav(app_module, client, env_tree):
     rules = {r.rule for r in app_module.app.url_map.iter_rules()}
     assert {"/pulsars", "/pulsars/<job_id>", "/pulsars/img/<job_id>.png",
-            "/pulsars/history/<psr>", "/pulsars/history/<psr>/plot.png"} <= rules
+            "/pulsars/history/<psr>"} <= rules
+    # the per-pulsar S/N-vs-date plot was removed (user, 2026-12-06)
+    assert "/pulsars/history/<psr>/plot.png" not in rules
     html = client.get("/pulsars").get_data(as_text=True)
     assert 'class="tab active" href="/pulsars"' in html
     # Other tabs carry the (inactive) link too.
@@ -78,8 +81,7 @@ def test_missing_db(client, tmp_path, monkeypatch):
     assert "no psrfold database yet" in r.get_data(as_text=True)
     assert client.get("/pulsars/whatever").status_code == 404
     assert client.get("/pulsars/img/whatever.png").status_code == 404
-    r = client.get("/pulsars/history/B1933+16/plot.png")
-    assert r.status_code == 200 and r.data.startswith(PNG)
+    assert client.get("/pulsars/history/B1933+16/plot.png").status_code == 404
     assert client.get("/pulsars/history/B1933+16").status_code == 200
 
 
@@ -93,7 +95,7 @@ def test_empty_db_and_db_without_table(client, tmp_path, monkeypatch):
     con.close()
     monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
     r = client.get("/pulsars")
-    assert r.status_code == 200 and "No transits recorded" in r.get_data(as_text=True)
+    assert r.status_code == 200 and "No pulsars observed" in r.get_data(as_text=True)
     other = tmp_path / "other.sqlite"
     sqlite3.connect(other).close()
     monkeypatch.setenv("DSA_PSRFOLD_DB", str(other))
@@ -101,18 +103,40 @@ def test_empty_db_and_db_without_table(client, tmp_path, monkeypatch):
     assert r.status_code == 200 and "no such table" in r.get_data(as_text=True)
 
 
-def test_table_newest_first_and_filter(client, env_tree):
+def _observed_rows(html):
+    """[(psr, n_obs)] of the main page's one-row-per-pulsar table, in page order."""
+    return [(p, int(n)) for p, n in re.findall(r'<tr data-psr="([^"]+)" data-n-obs="(\d+)">', html)]
+
+
+def test_index_lists_unfinished_jobs_and_one_row_per_pulsar(client, env_tree):
     root, rows = env_tree
     html = client.get("/pulsars").get_data(as_text=True)
+    # no table of past transits: only jobs that are not finished get a details link
     for r in rows:
-        assert r["job_id"] in html or quote(r["job_id"], safe="") in html
-    by_mjd = sorted(rows, key=lambda r: -r["mjd_transit"])
-    pos = [html.index(quote(r["job_id"], safe="")) for r in by_mjd]
-    assert pos == sorted(pos)
-    for s in ("folded", "failed", "scheduled"):
-        assert f'psr-state {s}' in html
+        q = quote(r["job_id"], safe="")
+        if r["state"] in ("scheduled", "recording", "collected"):
+            assert f'href="/pulsars/{q}"' in html, r["job_id"]
+        else:
+            assert q not in html and r["job_id"] not in html, r["job_id"]
+    assert "Planned and active transits" in html
+    assert '<span class="psr-state scheduled">scheduled</span>' in html
+    # one row per observed pulsar (folded / failed / missing; not scheduled), latest first
+    observed = [r for r in rows if r["state"] in ("folded", "failed", "missing")]
+    latest = {}
+    for r in observed:
+        latest[r["psr"]] = max(latest.get(r["psr"], -1.0), r["mjd_transit"])
+    want = [(p, sum(1 for r in observed if r["psr"] == p))
+            for p in sorted(latest, key=lambda p: -latest[p])]
+    assert _observed_rows(html) == want
+    assert ("B1933+16", 3) in want and all(p != "B1842+14" for p, _ in want)
+    assert 'href="/pulsars/history/B1933%2B16"' in html
+    snrs = [r["snr"] for r in rows if r["psr"] == "B1933+16" and r["snr"] is not None]
+    assert f"{max(snrs):.1f}" in html                                    # best S/N
+    assert "(1 not folded)" in html                                      # the failed B1916+14
+    assert f"{len(observed)} observation(s)" in html
+    # ?psr= narrows both tables
     html = client.get("/pulsars?psr=B1933%2B16").get_data(as_text=True)
-    assert "B1933+16" in html and "J1922+1733" not in html
+    assert _observed_rows(html) == [("B1933+16", 3)] and "J1922+1733" not in html
 
 
 def test_detail_and_image(client, env_tree):
@@ -198,15 +222,25 @@ def test_image_path_must_be_under_root(client, tmp_path, monkeypatch):
     assert "no result.json" in html
 
 
-def test_history(client, env_tree):
-    html = client.get("/pulsars/history/B1933+16").get_data(as_text=True)
-    assert "/pulsars/history/B1933%2B16/plot.png" in html
+def test_history_table_first_and_no_plot(client, env_tree):
+    root, rows = env_tree
+    r = client.get("/pulsars/history/B1933+16")
+    assert r.status_code == 200
+    html = r.get_data(as_text=True)
     assert "J1922+1733" not in html
-    r = client.get("/pulsars/history/B1933%2B16/plot.png")
-    assert r.status_code == 200 and r.data.startswith(PNG)
-    assert "no-store" in r.headers.get("Cache-Control", "")
-    r = client.get("/pulsars/history/J0000+0000/plot.png")
-    assert r.status_code == 200 and r.data.startswith(PNG)
+    # the S/N-per-transit plot is gone
+    assert "plot.png" not in html and "<img" not in html and 'class="plot-card"' not in html
+    assert client.get("/pulsars/history/B1933%2B16/plot.png").status_code == 404
+    # the observation table comes first, ahead of the ephemeris
+    body = html[html.index("PSR B1933+16 — history"):]
+    assert body.index('<table class="psr"') < body.index("Ephemeris (psr.par)")
+    # ... and every transit of the pulsar links its detail page
+    mine = [x for x in rows if x["psr"] == "B1933+16"]
+    for x in mine:
+        assert f'href="/pulsars/{quote(x["job_id"], safe="")}"' in html
+    assert f"{len(mine)} transit(s)" in html
+    html = client.get("/pulsars/history/J0000+0000").get_data(as_text=True)
+    assert "No transits of J0000+0000 recorded yet." in html
 
 
 def test_db_opened_read_only(env_tree, monkeypatch):
@@ -282,7 +316,7 @@ def test_plan_table_states_and_join(client, tmp_path, monkeypatch):
             ("J1935+1616_new", "J1935+1616", _mjd(now + 1500.0), "scheduled", 1648.1, now - 60)]
     _plan_tree(tmp_path, monkeypatch, db_rows=rows)
     html = client.get("/pulsars").get_data(as_text=True)
-    assert "Planned transits" in html and "10 catalogue pulsars" in html
+    assert "Planned and active transits" in html and "10 catalogue pulsars" in html
     assert "B1842+14" not in html                          # window over: only in the DB table
     assert html.index("B1913+16") < html.index("B1933+16") < html.index("B1924+16")
     # B1913+16: in progress, not in the DB yet -> "posting"; B1933+16 joined to the live row
@@ -296,6 +330,39 @@ def test_plan_table_states_and_join(client, tmp_path, monkeypatch):
     # ?psr= narrows the plan too
     html = client.get("/pulsars?psr=B1924%2B16").get_data(as_text=True)
     assert "B1924+16" in html and "B1913+16" not in html and "B1933+16" not in html
+
+
+def test_active_rows_and_observed_pulsars_with_plan(client, tmp_path, monkeypatch):
+    import time as _t
+    now = _t.time()
+    sd = 86164.0
+    rows = [  # (job_id, psr, mjd_transit, state, snr_expected, updated_unix)
+        ("J1844+1454_c", "J1844+1454", _mjd(now - 7200.0), "collected", 25.0, now - 60),
+        ("J2000+0000_r", "J2000+0000", _mjd(now - 900.0), "recording", 5.0, now - 30),
+        ("J1915+1606_f", "J1915+1606", _mjd(now - sd), "folded", 8.8, now - sd),
+        ("J1915+1606_x", "J1915+1606", _mjd(now - 2 * sd), "cancelled", 8.8, now - 2 * sd),
+        ("J1915+1606_m", "J1915+1606", _mjd(now - 3 * sd), "missing", 8.8, now - 3 * sd),
+    ]
+    _plan_tree(tmp_path, monkeypatch, db_rows=rows)
+    html = client.get("/pulsars").get_data(as_text=True)
+    # an ended plan transit stays while its job is still in progress; a DB-only
+    # in-progress job (not in the plan) is listed ahead of the plan's rows
+    assert html.index("J2000+0000") < html.index("B1842+14") < html.index("B1913+16")
+    assert "transit 15m ago" in html and '<span class="psr-state recording">recording</span>' in html
+    assert "ended 1h" in html and "beam pulled, fold pending" in html
+    for jid in ("J1844+1454_c", "J2000+0000_r"):
+        assert f'href="/pulsars/{quote(jid, safe="")}"' in html
+    # finished jobs are not listed; the pulsar table counts folded + missing, not cancelled
+    for jid in ("J1915+1606_f", "J1915+1606_x", "J1915+1606_m"):
+        assert quote(jid, safe="") not in html
+    assert _observed_rows(html) == [("J1915+1606", 2)]
+    assert "(1 not folded)" in html
+    # with no plan.json the in-progress DB rows are still listed
+    (tmp_path / "plan.json").unlink()
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "no plan yet" in html
+    assert html.index("J1844+1454") < html.index("J2000+0000")          # oldest first
+    assert html.count("beam pulled, fold pending") == 1                 # listed once
 
 
 def test_plan_stale_and_unstable_banners(client, tmp_path, monkeypatch):

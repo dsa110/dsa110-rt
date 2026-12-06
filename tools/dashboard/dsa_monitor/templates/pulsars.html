@@ -7,7 +7,7 @@
     <div class="psr-head">
         <h2 style="margin:0;">Pulsar transits{% if psr %} — {{ psr }}{% endif %}</h2>
         {% if psr %}<a class="psr-small" href="/pulsars">all pulsars</a>
-        <a class="psr-small" href="/pulsars/history/{{ psr|urlencode }}">history plot</a>{% endif %}
+        <a class="psr-small" href="/pulsars/history/{{ psr|urlencode }}">history</a>{% endif %}
     </div>
     {% if counts %}
     <div class="psr-counts" style="margin-top:8px;">
@@ -26,12 +26,46 @@
 
 {% if error %}
 <div class="banner info">{{ error }} — nothing to show yet.</div>
-{% elif not rows %}
-<div class="banner info">No transits recorded{% if psr %} for {{ psr }}{% endif %} yet.</div>
+{% elif not pulsars %}
+<div class="banner info">No pulsars observed{% if psr %} for {{ psr }}{% endif %} yet.</div>
 {% else %}
 <div class="card">
-    {% include "pulsars_table.html" %}
-    <p class="psr-small" style="margin-top:8px;">{{ rows|length }} transit(s) · database {{ db }} (read-only)</p>
+    <div class="psr-head">
+        <h3 style="margin:0;">Observed pulsars</h3>
+        <span class="psr-small">one row per pulsar, latest observation first · click a pulsar for its transits</span>
+    </div>
+    <div class="psr-table-wrap" style="margin-top:8px;">
+    <table class="psr" id="psr-observed">
+        <thead>
+        <tr>
+            <th>PSR</th><th class="num">DM</th><th class="num">P0 (ms)</th><th class="num">S1400 (mJy)</th>
+            <th class="num" title="finished transits: folded, failed or missing (cancelled ones are not counted)">observations</th>
+            <th>last observed (UTC)</th>
+            <th class="num" title="S/N of the most recent folded transit">last S/N</th>
+            <th class="num" title="expected S/N of the most recent folded transit">expected</th>
+            <th class="num" title="efficiency of the most recent folded transit">efficiency</th>
+            <th class="num" title="highest S/N of any folded transit">best S/N</th>
+        </tr>
+        </thead>
+        <tbody>
+        {% for p in pulsars %}
+        <tr data-psr="{{ p.psr }}" data-n-obs="{{ p.n_obs }}">
+            <td><a href="/pulsars/history/{{ p.psr|urlencode }}" title="history of {{ p.psr }}">{{ p.psr }}</a>{% if p.flags %} <span class="psr-small">({{ p.flags }})</span>{% endif %}</td>
+            <td class="num">{{ p.dm }}</td>
+            <td class="num">{{ p.p0_ms }}</td>
+            <td class="num">{{ p.s1400 }}</td>
+            <td class="num">{{ p.n_obs }}{% if p.n_folded < p.n_obs %} <span class="psr-small">({{ p.n_obs - p.n_folded }} not folded)</span>{% endif %}</td>
+            <td class="mono">{{ p.last_utc }}{% if p.last_state != 'folded' %} <span class="psr-state {{ p.last_state_cls }}">{{ p.last_state }}</span>{% endif %}</td>
+            <td class="num">{{ p.last_snr }}</td>
+            <td class="num">{{ p.last_snr_expected }}</td>
+            <td class="num">{{ p.last_efficiency }}</td>
+            <td class="num">{{ p.best_snr }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+    <p class="psr-small" style="margin-top:8px;">{{ pulsars|length }} pulsar(s) · {{ n_obs }} observation(s) · database {{ db }} (read-only)</p>
 </div>
 {% endif %}
 {% endblock %}

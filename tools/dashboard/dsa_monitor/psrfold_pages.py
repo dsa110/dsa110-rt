@@ -8,8 +8,9 @@ when the service rewrites it).
 
 Routes (Blueprint ``psrfold``, registered from app.py):
 
-  /pulsars                       planned transits (plan.json) + transits table,
-                                 newest first (?psr=, ?limit=)
+  /pulsars                       transits not yet finished (plan.json joined to the
+                                 DB, plus DB rows still in progress) + one row per
+                                 observed pulsar with its observation count (?psr=)
   /pulsars/<job_id>              one transit: plot + DB row + result.json
   /pulsars/img/<job_id>.png      the transit's plot.png (path from the DB,
                                  must resolve under the psrfold root)
@@ -17,8 +18,7 @@ Routes (Blueprint ``psrfold``, registered from app.py):
 
 The ephemeris a fold used (``psr.par`` in its product directory) is shown on
 the transit page and, from the latest fold, on the pulsar's history page.
-  /pulsars/history/<psr>         one pulsar's transits over time
-  /pulsars/history/<psr>/plot.png  S/N and efficiency vs date (two panels)
+  /pulsars/history/<psr>         one pulsar's transits (table first, newest first)
 
 Configuration (read per request, so tests can point at a temp tree):
   DSA_PSRFOLD_ROOT  default /dataz/dsa110/operations/psrfold
@@ -28,7 +28,6 @@ Configuration (read per request, so tests can point at a temp tree):
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import math
@@ -50,6 +49,8 @@ RESULT_MAX_BYTES = 1 << 20
 PAR_MAX_BYTES = 64 << 10
 STATES = ("scheduled", "recording", "collected", "folded", "failed", "missing",
           "cancelled")
+ACTIVE_STATES = ("scheduled", "recording", "collected")   # posted / executing / fold pending
+OBSERVED_STATES = ("folded", "failed", "missing")         # finished, counted as observations
 PLAN_STALE_S = 600.0          # the service rewrites plan.json every 30-60 s
 PLAN_MATCH_DAYS = 0.02        # planned transit <-> DB row: same psr, transit within ~29 min
 
@@ -116,6 +117,21 @@ def fetch_transits(psr: Optional[str] = None, limit: int = 500) -> list[dict]:
 def fetch_transit(job_id: str) -> Optional[dict]:
     rows = _query("SELECT * FROM transits WHERE job_id = ?", (job_id,))
     return rows[0] if rows else None
+
+
+def fetch_active() -> list[dict]:
+    """DB rows not finished yet (posted, recording, or pulled and awaiting the fold)."""
+    q = ", ".join("?" * len(ACTIVE_STATES))
+    return _query(f"SELECT * FROM transits WHERE state IN ({q}) {_ORDER}", ACTIVE_STATES)
+
+
+def fetch_observed(psr: Optional[str] = None) -> list[dict]:
+    """Finished, non-cancelled DB rows (folded / failed / missing), newest first."""
+    q = ", ".join("?" * len(OBSERVED_STATES))
+    if psr:
+        return _query(f"SELECT * FROM transits WHERE state IN ({q}) AND psr = ? {_ORDER}",
+                      OBSERVED_STATES + (psr,))
+    return _query(f"SELECT * FROM transits WHERE state IN ({q}) {_ORDER}", OBSERVED_STATES)
 
 
 def state_counts() -> dict:
@@ -281,6 +297,40 @@ def _kv_items(d: dict) -> list[tuple[str, str]]:
     return out
 
 
+def pulsar_summary(rows: list[dict]) -> list[dict]:
+    """One display row per pulsar from its finished transits (``rows`` newest first,
+    as ``fetch_observed`` returns them); pulsars ordered by their latest transit.
+    ``n_obs`` counts folded + failed + missing (cancelled transits never ran); S/N,
+    expected S/N and efficiency are from the latest *folded* transit, the catalogue
+    properties from the latest transit."""
+    by_psr: dict[str, list[dict]] = {}
+    for r in rows:
+        by_psr.setdefault(str(r.get("psr") or ""), []).append(r)
+    out = []
+    for psr, rs in by_psr.items():
+        latest = view_row(rs[0])
+        folded = [r for r in rs if str(r.get("state")) == "folded"]
+        last_f = view_row(folded[0]) if folded else None
+        snrs = [v for v in (_num(r.get("snr")) for r in folded) if not math.isnan(v)]
+        out.append({
+            "psr": psr,
+            "flags": latest["flags"],
+            "dm": latest["dm"],
+            "p0_ms": latest["p0_ms"],
+            "s1400": latest["s1400"],
+            "n_obs": len(rs),
+            "n_folded": len(folded),
+            "last_utc": latest["utc"],
+            "last_state": latest["state"],
+            "last_state_cls": latest["state_cls"],
+            "last_snr": last_f["snr"] if last_f else DASH,
+            "last_snr_expected": last_f["snr_expected"] if last_f else DASH,
+            "last_efficiency": last_f["efficiency"] if last_f else DASH,
+            "best_snr": fmt(max(snrs), ".1f") if snrs else DASH,
+        })
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Planned transits (plan.json, rewritten by dsart_psrfold every 30-60 s)
 # ---------------------------------------------------------------------------
@@ -343,7 +393,9 @@ def match_db_row(t: dict, rows: list[dict]) -> Optional[dict]:
 def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
               psr: Optional[str] = None) -> dict:
     """Display model of plan.json: header facts + one row per transit that has not
-    ended yet (ended ones are in the DB table below), joined to its DB state."""
+    ended yet, or has ended while its DB row is still in progress (recording /
+    collected), joined to its DB state. Finished transits are left to the pulsar
+    table and the history pages."""
     gen = _num(plan.get("generated_unix"))
     age = now_unix - gen if not math.isnan(gen) else math.nan
     pt = plan.get("pointing") if isinstance(plan.get("pointing"), dict) else {}
@@ -374,9 +426,10 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
             continue
         start, stop = _mjd_unix(t.get("mjd_start")), _mjd_unix(t.get("mjd_stop"))
         post = _mjd_unix(t.get("mjd_post"))
-        if not math.isnan(stop) and stop <= now_unix:
-            continue
+        ended = not math.isnan(stop) and stop <= now_unix
         row = match_db_row(t, db_rows)
+        if ended and (row is None or str(row.get("state")) not in ACTIVE_STATES):
+            continue
         if row is not None:
             state = str(row.get("state") or "unknown")
         elif not posting:
@@ -385,7 +438,9 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
             state = "posting"
         else:
             state = "planned"
-        if not math.isnan(start) and now_unix < start:
+        if ended:
+            when = f"ended {fmt_span(now_unix - stop)} ago"
+        elif not math.isnan(start) and now_unix < start:
             when = f"in {fmt_span(start - now_unix)}"
         elif not math.isnan(stop):
             when = f"now, {fmt_span(stop - now_unix)} left"
@@ -396,6 +451,8 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
             note = f"job posts in {fmt_span(post - now_unix)}"
         elif row is None and state == "waiting":
             note = "posts once the pointing is stable"
+        elif ended:
+            note = ACTIVE_NOTES.get(state, "")
         p0 = _num(t.get("p0_s"))
         flags = [n for k, n in (("low_dm", "low DM"), ("binary", "binary")) if t.get(k)]
         v["rows"].append({
@@ -406,7 +463,7 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
             "window": f"{_hms(t.get('mjd_start'))}–{_hms(t.get('mjd_stop'))}",
             "dur_min": fmt(_num(t.get("duration_s")) / 60.0, ".1f"),
             "when": when,
-            "in_progress": not math.isnan(start) and start <= now_unix,
+            "in_progress": not ended and not math.isnan(start) and start <= now_unix,
             "dm": fmt(t.get("dm"), ".2f"),
             "p0_ms": DASH if math.isnan(p0) else f"{p0 * 1e3:.3f}",
             "s1400": fmt(t.get("s1400_mjy"), ".2f"),
@@ -422,23 +479,56 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
     return v
 
 
-def _plan_for_page(psr: Optional[str]) -> tuple[Optional[dict], str]:
+ACTIVE_NOTES = {"collected": "beam pulled, fold pending"}
+
+
+def active_view(row: dict, now_unix: float) -> dict:
+    """A DB row still in progress that no plan.json transit shows (plan missing, or
+    the transit has dropped out of the plan): same keys as a ``plan_view`` row."""
+    v = view_row(row)
+    t = _mjd_unix(row.get("mjd_transit"))
+    if math.isnan(t):
+        when = DASH
+    elif t > now_unix:
+        when = f"transit in {fmt_span(t - now_unix)}"
+    else:
+        when = f"transit {fmt_span(now_unix - t)} ago"
+    return {
+        "psr": v["psr"], "name": "", "utc": v["utc"], "window": DASH,
+        "dur_min": fmt(_num(row.get("tobs_s")) / 60.0, ".1f"), "when": when,
+        "in_progress": v["state"] == "recording", "dm": v["dm"], "p0_ms": v["p0_ms"],
+        "s1400": v["s1400"], "gain": DASH, "snr_expected": v["snr_expected"],
+        "flags": v["flags"], "state": v["state"], "state_cls": v["state_cls"],
+        "note": ACTIVE_NOTES.get(v["state"], ""), "job_id": v["job_id"],
+    }
+
+
+def _plan_for_page(psr: Optional[str]) -> tuple[Optional[dict], str, list[dict]]:
+    """``(plan view or None, note, rows)``; ``rows`` are the transits not finished
+    yet: DB-only in-progress rows (oldest first) ahead of the plan's rows."""
     plan, note = read_plan()
-    if plan is None:
-        return None, note
     now = time.time()
     try:
-        recent = fetch_recent(now / 86400.0 + 40587.0 - 1.0)
+        recent = fetch_recent(now / 86400.0 + 40587.0 - 1.0) if plan is not None else []
+        active = fetch_active()
     except DbUnavailable:
-        recent = []
+        recent, active = [], []
     except Exception:                                         # noqa: BLE001
         LOG.exception("pulsars: DB read for the plan failed")
-        recent = []
-    try:
-        return plan_view(plan, recent, now, psr), ""
-    except Exception as exc:                                  # noqa: BLE001
-        LOG.exception("pulsars: plan view failed")
-        return None, f"plan could not be shown: {exc}"
+        recent, active = [], []
+    pv = None
+    if plan is not None:
+        try:
+            pv = plan_view(plan, recent, now, psr)
+        except Exception as exc:                              # noqa: BLE001
+            LOG.exception("pulsars: plan view failed")
+            note = f"plan could not be shown: {exc}"
+    shown = {r["job_id"] for r in pv["rows"]} if pv else set()
+    extra = [r for r in active if str(r.get("job_id") or "") not in shown
+             and (not psr or str(r.get("psr") or "") == psr)]
+    extra.sort(key=lambda r: (math.isnan(_num(r.get("mjd_transit"))),
+                              _num(r.get("mjd_transit"))))
+    return pv, note, [active_view(r, now) for r in extra] + (pv["rows"] if pv else [])
 
 
 # ---------------------------------------------------------------------------
@@ -446,29 +536,23 @@ def _plan_for_page(psr: Optional[str]) -> tuple[Optional[dict], str]:
 # ---------------------------------------------------------------------------
 
 
-def _limit() -> int:
-    try:
-        return max(1, min(int(request.args.get("limit", 500)), 5000))
-    except ValueError:
-        return 500
-
-
 @bp.route("/pulsars")
 def pulsars_index():
     psr = (request.args.get("psr") or "").strip() or None
-    error, rows, counts = "", [], {}
+    error, pulsars, counts = "", [], {}
     try:
-        rows = [view_row(r) for r in fetch_transits(psr, _limit())]
+        pulsars = pulsar_summary(fetch_observed(psr))
         counts = state_counts()
     except DbUnavailable as exc:
         error = str(exc)
     except Exception as exc:                                  # noqa: BLE001
         LOG.exception("pulsars: DB read failed")
         error = f"database read failed: {exc}"
-    plan, plan_note = _plan_for_page(psr)
+    plan, plan_note, current = _plan_for_page(psr)
     resp = make_response(render_template(
-        "pulsars.html", active_tab="pulsars", rows=rows, counts=counts,
-        states=STATES, error=error, psr=psr, db=db_path(), plan=plan,
+        "pulsars.html", active_tab="pulsars", pulsars=pulsars,
+        n_obs=sum(p["n_obs"] for p in pulsars), counts=counts, states=STATES,
+        error=error, psr=psr, db=db_path(), plan=plan, current=current,
         plan_note=plan_note, plan_file=plan_path()))
     resp.headers["Cache-Control"] = "no-cache"
     return resp
@@ -552,106 +636,3 @@ def pulsar_history(psr: str):
         par_note=par_note, par_from=par_from))
     resp.headers["Cache-Control"] = "no-cache"
     return resp
-
-
-@bp.route("/pulsars/history/<psr>/plot.png")
-def pulsar_history_png(psr: str):
-    try:
-        rows = fetch_transits(psr, 5000)
-    except DbUnavailable:
-        rows = []
-    buf = render_history_png(psr, rows)
-    resp = send_file(io.BytesIO(buf), mimetype="image/png", max_age=0)
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-# ---------------------------------------------------------------------------
-# History chart (server-side matplotlib; one quantity per axis)
-# ---------------------------------------------------------------------------
-
-INK, INK2, GRID, SPINE = "#191919", "#666666", "#ebebeb", "#bdbdbd"
-DATA, DATA_LIGHT = "#257de0", "#9c9c9c"
-
-
-def _style(ax, title: str) -> None:
-    for s in ("top", "right"):
-        ax.spines[s].set_visible(False)
-    for s in ("left", "bottom"):
-        ax.spines[s].set_color(SPINE)
-        ax.spines[s].set_linewidth(0.8)
-    ax.tick_params(colors=INK2, labelcolor=INK, labelsize=8, width=0.6, length=3)
-    ax.grid(True, color=GRID, linewidth=0.6)
-    ax.set_axisbelow(True)
-    ax.set_title(title, loc="left", fontsize=9.5, color=INK, pad=4,
-                 fontweight="semibold")
-
-
-def render_history_png(psr: str, rows: list[dict]) -> bytes:
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.dates import AutoDateLocator, ConciseDateFormatter
-    from matplotlib.figure import Figure
-
-    pts = []
-    for r in rows:
-        dt = mjd_to_dt(r.get("mjd_transit"))
-        if dt is None:
-            continue
-        pts.append((dt, _num(r.get("snr")), _num(r.get("snr_expected")),
-                    _num(r.get("efficiency"))))
-    pts.sort(key=lambda p: p[0])
-
-    fig = Figure(figsize=(10.0, 5.6), dpi=100, facecolor="white")
-    FigureCanvasAgg(fig)
-    ax1 = fig.add_subplot(2, 1, 1)
-    ax2 = fig.add_subplot(2, 1, 2, sharex=ax1)
-    fig.subplots_adjust(left=0.08, right=0.98, top=0.93, bottom=0.1, hspace=0.38)
-    _style(ax1, "S/N per transit")
-    _style(ax2, "efficiency (measured / expected S/N)")
-    ax1.set_ylabel("S/N", fontsize=9, color=INK)
-    ax2.set_ylabel("efficiency", fontsize=9, color=INK)
-
-    def series(i):
-        xs = [p[0] for p in pts if not math.isnan(p[i])]
-        ys = [p[i] for p in pts if not math.isnan(p[i])]
-        return xs, ys
-
-    have, top = False, 1.0
-    xs, ys = series(2)
-    if xs:
-        ax1.plot(xs, ys, ls="none", marker="o", ms=6, mfc="white",
-                 mec=DATA_LIGHT, mew=1.2, label="expected", zorder=3)
-        have, top = True, max(top, max(ys))
-    xs, ys = series(1)
-    if xs:
-        ax1.plot(xs, ys, ls="none", marker="o", ms=6, color=DATA,
-                 mec="white", mew=0.8, label="measured", zorder=4)
-        have, top = True, max(top, max(ys))
-    if have:
-        ax1.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), fontsize=8,
-                   frameon=False, ncol=2, labelcolor=INK, borderaxespad=0.2)
-        ax1.set_ylim(0, top * 1.15)
-    xs, ys = series(3)
-    if xs:
-        ax2.axhline(1.0, color=DATA_LIGHT, lw=0.8, ls=(0, (3, 2)), zorder=2)
-        ax2.plot(xs, ys, ls="none", marker="o", ms=6, color=DATA, mec="white",
-                 mew=0.8, zorder=4)
-        ax2.set_ylim(0, max(1.15, max(ys) * 1.15))
-    elif have:
-        ax2.text(0.5, 0.5, "no efficiency values", transform=ax2.transAxes,
-                 ha="center", va="center", fontsize=9, color=INK2)
-    if not pts or not have:
-        for ax in (ax1, ax2):
-            ax.text(0.5, 0.5, "no folded transits yet", transform=ax.transAxes,
-                    ha="center", va="center", fontsize=9, color=INK2)
-    else:
-        loc = AutoDateLocator()
-        ax2.xaxis.set_major_locator(loc)
-        ax2.xaxis.set_major_formatter(ConciseDateFormatter(loc))
-        ax1.tick_params(labelbottom=False)
-        t_lo, t_hi = pts[0][0], pts[-1][0]
-        pad = max((t_hi - t_lo) * 0.05, timedelta(hours=12))
-        ax2.set_xlim(t_lo - pad, t_hi + pad)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=100, facecolor="white")
-    return buf.getvalue()
