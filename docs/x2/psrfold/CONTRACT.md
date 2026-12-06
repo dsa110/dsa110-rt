@@ -145,7 +145,9 @@ e.g. `nearest`, `kb1.75x1.75b2.69,3.06`; `kb?...` when the tap could not name it
 `ppdot.png` (P-Pdot optimisation, folds from 2026-12-05), `result.json`. Database
 `/dataz/dsa110/operations/psrfold/psrfold.sqlite`. The dashboard shows `psr.par` on
 the transit page and (latest fold) on the pulsar's history page, and serves
-`ppdot.png` at `/pulsars/ppdot/<job_id>.png`.
+`ppdot.png` at `/pulsars/ppdot/<job_id>.png` and an S/N-vs-time figure (per
+sub-integration + cumulative, measured from `fold.npz` and expected from the job's
+gain x response track; `dsart.x2.psr.snr_time`) at `/pulsars/snr_time/<job_id>.png`.
 
 `fold.npz` (FOLD writes, WEB reads; all float32 unless noted):
 

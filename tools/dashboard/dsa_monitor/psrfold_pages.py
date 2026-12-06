@@ -15,6 +15,9 @@ Routes (Blueprint ``psrfold``, registered from app.py):
   /pulsars/img/<job_id>.png      the transit's plot.png (path from the DB,
                                  must resolve under the psrfold root)
   /pulsars/ppdot/<job_id>.png    the transit's P-Pdot optimisation figure
+  /pulsars/snr_time/<job_id>.png S/N vs time across the transit (per sub-integration +
+                                 cumulative, measured and expected; dsart.x2.psr.snr_time
+                                 from fold.npz, cached in memory per input version)
 
 The ephemeris a fold used (``psr.par`` in its product directory) is shown on
 the transit page and, from the latest fold, on the pulsar's history page.
@@ -28,12 +31,15 @@ Configuration (read per request, so tests can point at a temp tree):
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
 import os
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -53,6 +59,7 @@ ACTIVE_STATES = ("scheduled", "recording", "collected")   # posted / executing /
 OBSERVED_STATES = ("folded", "failed", "missing")         # finished, counted as observations
 PLAN_STALE_S = 600.0          # the service rewrites plan.json every 30-60 s
 PLAN_MATCH_DAYS = 0.02        # planned transit <-> DB row: same psr, transit within ~29 min
+SNR_TIME_CACHE_N = 64         # rendered S/N-vs-time PNGs kept in memory (~100 kB each)
 
 bp = Blueprint("psrfold", __name__)
 
@@ -575,6 +582,7 @@ def pulsar_detail(job_id: str):
         "pulsar_detail.html", active_tab="pulsars", job_id=job_id, error="",
         v=view_row(row), plot_ok=plot_file(row) is not None,
         ppdot_ok=product_file(row, "ppdot.png") is not None,
+        snr_time_ok=product_file(row, "fold.npz") is not None,
         par_text=par_text, par_note=par_note,
         db_items=_kv_items(row), result_items=_kv_items(result or {}),
         result_note=result_note,
@@ -614,6 +622,95 @@ def pulsar_ppdot(job_id: str):
     if q is None:
         abort(404)
     return send_file(q, mimetype="image/png", max_age=60)
+
+
+_SNR_TIME_CACHE: "OrderedDict[tuple, bytes]" = OrderedDict()
+_SNR_TIME_LOCK = threading.Lock()
+
+
+def _file_version(p: Optional[str]) -> Optional[tuple]:
+    if p is None:
+        return None
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (p, st.st_mtime_ns, st.st_size)
+
+
+def fetch_job_spec(job_id: str) -> Optional[str]:
+    """The posted job spec (``jobs.spec_json``: its ``track`` drives the expected S/N),
+    None when the DB has no jobs table / row."""
+    try:
+        rows = _query("SELECT spec_json FROM jobs WHERE job_id = ?", (job_id,))
+    except DbUnavailable:
+        return None
+    return str(rows[0]["spec_json"]) if rows and rows[0].get("spec_json") else None
+
+
+def _read_json(p: Optional[str], max_bytes: int = 16 << 20) -> dict:
+    if p is None:
+        return {}
+    try:
+        if os.path.getsize(p) > max_bytes:
+            return {}
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def snr_time_png(row: dict) -> Optional[bytes]:
+    """The S/N-vs-time PNG of a folded transit, from its fold.npz (+ the job's track for the
+    expected curves: the posted spec's, else beam.json's positions). Rendered once per
+    version of the inputs (fold.npz / beam.json mtime + size, spec text) and kept in a small
+    in-memory LRU; nothing is written under the psrfold root. None without a fold.npz."""
+    npz = product_file(row, "fold.npz")
+    if npz is None:
+        return None
+    bjp = product_file(row, "beam.json")
+    spec_txt = fetch_job_spec(str(row.get("job_id") or ""))
+    key = (str(row.get("job_id") or ""), _file_version(npz), _file_version(bjp),
+           hash(spec_txt) if spec_txt else None)
+    with _SNR_TIME_LOCK:
+        png = _SNR_TIME_CACHE.get(key)
+        if png is not None:
+            _SNR_TIME_CACHE.move_to_end(key)
+            return png
+    from dsart.x2.psr import snr_time as _st
+
+    track = None
+    if spec_txt:
+        try:
+            spec = json.loads(spec_txt)
+            track = spec.get("track") if isinstance(spec, dict) else None
+        except ValueError:
+            track = None
+    bj = _read_json(bjp) if not track else {}
+    cell = bj.get("cell_rad") if isinstance(bj.get("cell_rad"), (int, float)) else None
+    d = _st.compute(npz, track=track or None, positions=bj.get("positions") or None,
+                    cell_rad=cell)
+    png = _st.render_png(d)
+    with _SNR_TIME_LOCK:
+        _SNR_TIME_CACHE[key] = png
+        _SNR_TIME_CACHE.move_to_end(key)
+        while len(_SNR_TIME_CACHE) > SNR_TIME_CACHE_N:
+            _SNR_TIME_CACHE.popitem(last=False)
+    return png
+
+
+@bp.route("/pulsars/snr_time/<job_id>.png")
+def pulsar_snr_time(job_id: str):
+    row = _row_or_404(job_id)
+    try:
+        png = snr_time_png(row)
+    except Exception:                                         # noqa: BLE001
+        LOG.exception("pulsars: S/N-vs-time figure for %s failed", job_id)
+        abort(404)
+    if png is None:
+        abort(404)
+    return send_file(io.BytesIO(png), mimetype="image/png", max_age=60)
 
 
 @bp.route("/pulsars/history/<psr>")
