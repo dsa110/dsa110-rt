@@ -6,16 +6,18 @@
 <div class="card">
     <div class="psr-head">
         <h2 style="margin:0;">PSR {{ psr }} — history</h2>
-        <a class="psr-small" href="/pulsars?psr={{ psr|urlencode }}">table only</a>
-        <a class="psr-small" href="/pulsars">← all transits</a>
+        <a class="psr-small" href="/pulsars">← all pulsars</a>
     </div>
+    {% if error %}
+    <div class="banner info" style="margin-top:8px;">{{ error }} — nothing to show yet.</div>
+    {% elif rows %}
+    <div style="margin-top:8px;">{% include "pulsars_table.html" %}</div>
+    <p class="psr-small" style="margin-top:8px;">{{ rows|length }} transit(s), newest first</p>
+    {% else %}
+    <div class="banner info" style="margin-top:8px;">No transits of {{ psr }} recorded yet.</div>
+    {% endif %}
 </div>
-{% if error %}
-<div class="banner info">{{ error }} — nothing to show yet.</div>
-{% else %}
-<div class="plot-card">
-    <img class="psr-fig" src="/pulsars/history/{{ psr|urlencode }}/plot.png" alt="S/N and efficiency of {{ psr }} vs date">
-</div>
+{% if not error %}
 <div class="card">
     <div class="psr-head">
         <h3 style="margin:0;">Ephemeris (psr.par)</h3>
@@ -23,12 +25,5 @@
     </div>
     {% if par_text %}<pre class="psr-par">{{ par_text }}</pre>{% else %}<p class="psr-small">{{ par_note }}</p>{% endif %}
 </div>
-{% if rows %}
-<div class="card">
-    {% include "pulsars_table.html" %}
-</div>
-{% else %}
-<div class="banner info">No transits of {{ psr }} recorded yet.</div>
-{% endif %}
 {% endif %}
 {% endblock %}

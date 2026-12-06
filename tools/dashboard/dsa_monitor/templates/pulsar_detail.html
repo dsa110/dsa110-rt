@@ -5,7 +5,7 @@
 {% block content %}
 {% if not v %}
 <div class="banner warn">{{ error }}</div>
-<p><a href="/pulsars">← all pulsar transits</a></p>
+<p><a href="/pulsars">← all pulsars</a></p>
 {% else %}
 <div class="card">
     <div class="psr-head">
@@ -13,7 +13,7 @@
         <span class="psr-state {{ v.state_cls }}">{{ v.state }}</span>
         <span class="psr-small">{{ v.job_id }} · transit {{ v.utc }} UTC</span>
         <a class="psr-small" href="/pulsars/history/{{ v.psr|urlencode }}">history</a>
-        <a class="psr-small" href="/pulsars">← all transits</a>
+        <a class="psr-small" href="/pulsars">← all pulsars</a>
     </div>
     <div class="psr-grid">
         <div class="psr-stat"><div class="k">S/N</div><div class="v">{{ v.snr }}</div></div>

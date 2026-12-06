@@ -1,6 +1,6 @@
 <div class="card">
     <div class="psr-head">
-        <h3 style="margin:0;">Planned transits{% if psr %} — {{ psr }}{% endif %}</h3>
+        <h3 style="margin:0;">Planned and active transits{% if psr %} — {{ psr }}{% endif %}</h3>
         {% if plan %}
         <span class="psr-small">next {{ plan.lookahead }} h at dec {{ plan.dec }}°
             {%- if plan.n_catalog is not none %} · {{ plan.n_catalog }} catalogue pulsars ≥ {{ plan.s1400_min }} mJy within ±{{ plan.half_width }}°{% endif %}
@@ -18,12 +18,13 @@
     <div class="banner warn" style="margin-top:8px;">Pointing not stable{% if plan.reasons %}: {{ plan.reasons|join('; ') }}{% endif %}.
         Nothing is posted until it has been steady for {{ plan.stable_min }} min; the table shows the plan at the current dec.</div>
     {% endif %}
-    {% if plan.rows %}
+    {% endif %}
+    {% if current %}
     <div class="psr-table-wrap" style="margin-top:8px;">
-    <table class="psr">
+    <table class="psr" id="psr-current">
         <thead>
         <tr>
-            <th>UTC (transit)</th><th>PSR</th><th>window (UTC)</th><th class="num">min</th><th>starts</th>
+            <th>UTC (transit)</th><th>PSR</th><th>window (UTC)</th><th class="num">min</th><th>when</th>
             <th class="num">DM</th><th class="num">P0 (ms)</th><th class="num">S1400 (mJy)</th>
             <th class="num" title="peak primary-beam power gain along the track">peak gain</th>
             <th class="num" title="radiometer S/N incl. primary beam and gridding taper (SEFD estimate)">expected S/N</th>
@@ -31,7 +32,7 @@
         </tr>
         </thead>
         <tbody>
-        {% for r in plan.rows %}
+        {% for r in current %}
         <tr{% if r.in_progress %} class="psr-now"{% endif %}>
             <td class="mono">{{ r.utc }}</td>
             <td><a href="/pulsars/history/{{ r.psr|urlencode }}" title="history of {{ r.psr }}">{{ r.name or r.psr }}</a>
@@ -52,9 +53,8 @@
         </tbody>
     </table>
     </div>
-    <p class="psr-small" style="margin-top:8px;">{{ plan.rows|length }} transit(s) · refresh the page to update · finished transits move to the table below</p>
-    {% else %}
+    <p class="psr-small" style="margin-top:8px;">{{ current|length }} transit(s) · refresh the page to update · finished transits are counted in the pulsar table below (each pulsar's history lists them)</p>
+    {% elif plan %}
     <p class="psr-small" style="margin:8px 0 0;">No catalogue pulsar transits the field in the next {{ plan.lookahead }} h{% if psr %} for {{ psr }}{% endif %}.</p>
-    {% endif %}
     {% endif %}
 </div>
