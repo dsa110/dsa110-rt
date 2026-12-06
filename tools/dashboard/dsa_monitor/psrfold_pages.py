@@ -17,7 +17,12 @@ Routes (Blueprint ``psrfold``, registered from app.py):
   /pulsars/ppdot/<job_id>.png    the transit's P-Pdot optimisation figure
   /pulsars/snr_time/<job_id>.png S/N vs time across the transit (per sub-integration +
                                  cumulative, measured and expected; dsart.x2.psr.snr_time
-                                 from fold.npz, cached in memory per input version)
+                                 from fold.npz, cached in memory per input version). A
+                                 wings job (wings/fold.npz present): the box window AND
+                                 the ring wings, in time order (snr_time.compute_combined)
+  /pulsars/combined/<job_id>.png a wings job's box fold and ring-wing fold on one page
+                                 (dsart.x2.psr.combine; rendered from the two fold.npz,
+                                 cached like the S/N-vs-time figure)
 
 The ephemeris a fold used (``psr.par`` in its product directory) is shown on
 the transit page and, from the latest fold, on the pulsar's history page.
@@ -60,6 +65,7 @@ OBSERVED_STATES = ("folded", "failed", "missing")         # finished, counted as
 PLAN_STALE_S = 600.0          # the service rewrites plan.json every 30-60 s
 PLAN_MATCH_DAYS = 0.02        # planned transit <-> DB row: same psr, transit within ~29 min
 SNR_TIME_CACHE_N = 64         # rendered S/N-vs-time PNGs kept in memory (~100 kB each)
+COMBINED_CACHE_N = 16         # rendered box + ring-wing fold pages (~250 kB each)
 #: a folded transit below this S/N is a NON-detection (= psrfold.yaml
 #: expected.detect_snr_min; dsart.x2.psr.fold.detection). Judged from the DB S/N, so folds
 #: from before the verdict existed are classified too. Its S/N is the noise maximum over the
@@ -774,6 +780,7 @@ def pulsar_detail(job_id: str):
         ppdot_ok=product_file(row, "ppdot.png") is not None,
         wings_plot_ok=product_file(row, "wings/plot.png") is not None,
         snr_time_ok=product_file(row, "fold.npz") is not None,
+        combined_ok=combined_inputs(row) is not None,
         par_text=par_text, par_note=par_note,
         db_items=_kv_items(row), result_items=_kv_items(result or {}),
         result_note=result_note,
@@ -861,18 +868,55 @@ def _read_json(p: Optional[str], max_bytes: int = 16 << 20) -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def combined_inputs(row: dict) -> Optional[tuple]:
+    """``(fold.npz, wings/fold.npz)`` of a wings job whose ring wings were folded, else None."""
+    npz = product_file(row, "fold.npz")
+    wnpz = product_file(row, "wings/fold.npz")
+    return (npz, wnpz) if npz is not None and wnpz is not None else None
+
+
+_COMBINED_CACHE: "OrderedDict[tuple, bytes]" = OrderedDict()
+
+
+def combined_png(row: dict) -> Optional[bytes]:
+    """A wings job's box fold and ring-wing fold on one page (dsart.x2.psr.plot.combined_png),
+    rendered once per version of the two fold.npz and kept in a small in-memory LRU; None
+    unless both folds exist."""
+    inp = combined_inputs(row)
+    if inp is None:
+        return None
+    key = (str(row.get("job_id") or ""), _file_version(inp[0]), _file_version(inp[1]))
+    with _SNR_TIME_LOCK:
+        png = _COMBINED_CACHE.get(key)
+        if png is not None:
+            _COMBINED_CACHE.move_to_end(key)
+            return png
+    from dsart.x2.psr import plot as _plot
+
+    png = _plot.combined_png(inp[0], inp[1])
+    with _SNR_TIME_LOCK:
+        _COMBINED_CACHE[key] = png
+        _COMBINED_CACHE.move_to_end(key)
+        while len(_COMBINED_CACHE) > COMBINED_CACHE_N:
+            _COMBINED_CACHE.popitem(last=False)
+    return png
+
+
 def snr_time_png(row: dict) -> Optional[bytes]:
     """The S/N-vs-time PNG of a folded transit, from its fold.npz (+ the job's track for the
-    expected curves: the posted spec's, else beam.json's positions). Rendered once per
-    version of the inputs (fold.npz / beam.json mtime + size, spec text) and kept in a small
-    in-memory LRU; nothing is written under the psrfold root. None without a fold.npz."""
+    expected curves: the posted spec's, else beam.json's positions); for a wings job with a
+    ring-wing fold, the box window and the wings together (``compute_combined``). Rendered
+    once per version of the inputs (fold.npz / wings fold.npz / beam.json mtime + size, spec
+    text) and kept in a small in-memory LRU; nothing is written under the psrfold root. None
+    without a fold.npz."""
     npz = product_file(row, "fold.npz")
     if npz is None:
         return None
+    wnpz = product_file(row, "wings/fold.npz")
     bjp = product_file(row, "beam.json")
     spec_txt = fetch_job_spec(str(row.get("job_id") or ""))
-    key = (str(row.get("job_id") or ""), _file_version(npz), _file_version(bjp),
-           hash(spec_txt) if spec_txt else None)
+    key = (str(row.get("job_id") or ""), _file_version(npz), _file_version(wnpz),
+           _file_version(bjp), hash(spec_txt) if spec_txt else None)
     with _SNR_TIME_LOCK:
         png = _SNR_TIME_CACHE.get(key)
         if png is not None:
@@ -889,8 +933,9 @@ def snr_time_png(row: dict) -> Optional[bytes]:
             track = None
     bj = _read_json(bjp) if not track else {}
     cell = bj.get("cell_rad") if isinstance(bj.get("cell_rad"), (int, float)) else None
-    d = _st.compute(npz, track=track or None, positions=bj.get("positions") or None,
-                    cell_rad=cell)
+    kw = dict(track=track or None, positions=bj.get("positions") or None, cell_rad=cell)
+    d = (_st.compute_combined(npz, wnpz, **kw) if wnpz is not None
+         else _st.compute(npz, **kw))
     png = _st.render_png(d)
     with _SNR_TIME_LOCK:
         _SNR_TIME_CACHE[key] = png
@@ -907,6 +952,20 @@ def pulsar_snr_time(job_id: str):
         png = snr_time_png(row)
     except Exception:                                         # noqa: BLE001
         LOG.exception("pulsars: S/N-vs-time figure for %s failed", job_id)
+        abort(404)
+    if png is None:
+        abort(404)
+    return send_file(io.BytesIO(png), mimetype="image/png", max_age=60)
+
+
+@bp.route("/pulsars/combined/<job_id>.png")
+def pulsar_combined(job_id: str):
+    """A wings job's box fold and ring-wing fold on the same axes."""
+    row = _row_or_404(job_id)
+    try:
+        png = combined_png(row)
+    except Exception:                                         # noqa: BLE001
+        LOG.exception("pulsars: combined box + ring figure for %s failed", job_id)
         abort(404)
     if png is None:
         abort(404)

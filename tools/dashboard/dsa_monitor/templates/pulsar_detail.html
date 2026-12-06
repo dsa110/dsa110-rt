@@ -32,7 +32,7 @@
     </div>
     {% if beam.maps %}<p class="psr-small">expected S/N response: {{ beam.maps }}</p>{% endif %}
     {% if beam.note %}<p class="psr-small">{{ beam.note }}</p>{% endif %}
-    {% if beam.kind == 'wings' %}<p class="psr-small">S/N, expected and efficiency above are the main (box) window only, folded exactly as a box job; the ring wings are folded apart below.</p>{% endif %}
+    {% if beam.kind == 'wings' %}<p class="psr-small">S/N, expected and efficiency above are the main (box) window only, folded exactly as a box job; the ring wings are folded apart below.{% if combined_ok %} The figures show both on the same axes (box blue, ring orange; ring phase rotated into the box fold's frame).{% endif %}</p>{% endif %}
     {% if beam.wings %}
     <div class="psr-wings" id="psr-wings">
         <h3 style="margin:0;">Ring wings <span class="psr-beam ring">ring</span></h3>
@@ -55,7 +55,9 @@
 </div>
 
 <div class="plot-card">
-    {% if plot_ok %}
+    {% if combined_ok %}
+    <a href="/pulsars/combined/{{ v.job_id|urlencode }}.png"><img class="psr-fig" id="psr-combined" src="/pulsars/combined/{{ v.job_id|urlencode }}.png" alt="box window and ring wings of {{ v.psr }} on the same axes"></a>
+    {% elif plot_ok %}
     <a href="/pulsars/img/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/img/{{ v.job_id|urlencode }}.png" alt="fold diagnostic for {{ v.psr }}"></a>
     {% else %}
     <div class="banner info" style="margin:0;">No plot yet{% if v.state not in ('folded', 'failed') %} — the transit is {{ v.state }}{% endif %}.</div>
@@ -68,7 +70,19 @@
 </div>
 {% endif %}
 
-{% if wings_plot_ok %}
+{% if combined_ok and (plot_ok or wings_plot_ok) %}
+<details class="plot-card" id="psr-separate-folds">
+    <summary class="psr-small">Separate folds: box window only, ring wings only</summary>
+    {% if plot_ok %}
+    <p class="psr-small" style="margin:8px 0 6px;">Box window (the main fold: the S/N, expected and efficiency above)</p>
+    <a href="/pulsars/img/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/img/{{ v.job_id|urlencode }}.png" alt="box-window fold of {{ v.psr }}"></a>
+    {% endif %}
+    {% if wings_plot_ok %}
+    <p class="psr-small" style="margin:8px 0 6px;">Ring-wing fold (both wings, the box window left out)</p>
+    <a href="/pulsars/wings/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/wings/{{ v.job_id|urlencode }}.png" alt="ring-wing fold of {{ v.psr }}"></a>
+    {% endif %}
+</details>
+{% elif wings_plot_ok %}
 <div class="plot-card">
     <p class="psr-small" style="margin:0 0 6px;">Ring-wing fold (both wings, the box window left out)</p>
     <a href="/pulsars/wings/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/wings/{{ v.job_id|urlencode }}.png" alt="ring-wing fold of {{ v.psr }}"></a>

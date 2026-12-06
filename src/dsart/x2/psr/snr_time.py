@@ -41,6 +41,8 @@ N_PER_SUB = 32
 LOG_FLOOR = 0.5
 COL_SUB = "#257de0"
 COL_CUM = "#f47230"
+#: a wings job's ring-wing cumulative next to the box one (categorical slot 3)
+COL_CUM_RING = "#00b894"
 
 
 # ---------------------------------------------------------------------------- measured
@@ -282,14 +284,78 @@ def compute(npz_path, *, track=None, positions=None, cell_rad: Optional[float] =
     )
 
 
+def compute_combined(main_npz, wings_npz, **kw) -> Dict[str, Any]:
+    """S/N vs time across a wings job's whole transit: the main (box) fold's rows and the
+    ring-wing fold's rows outside the main window, in time order (:func:`compute` of each
+    fold, same ``track`` / ``positions`` keywords). Per-row S/N and expected are each fold's
+    own (its on-pulse window, its expected S/N); the cumulative curves are per fold
+    (``cum``: box, then ring -- broken across the box window), each ending at that fold's
+    S/N and expected S/N. :func:`render_png` draws it."""
+    from .combine import ring_rows
+
+    dm = compute(main_npz, **kw)
+    dw = compute(wings_npz, **kw)
+    e_m = np.asarray(dm["t_edges_mjd"], np.float64)
+    e_w = np.asarray(dw["t_edges_mjd"], np.float64)
+    lo, hi = float(e_m[0]), float(e_m[-1])
+    ring = ring_rows(dw["t_mid_mjd"], lo, hi)
+    n_m, n_r = int(dm["nsub"]), int(ring.sum())
+
+    def cat(a, b) -> np.ndarray:
+        a = np.full(n_m, np.nan) if a is None else np.asarray(a, np.float64)
+        b = np.full(n_r, np.nan) if b is None else np.asarray(b, np.float64)[ring]
+        return np.concatenate([a, b])
+
+    row_lo = np.concatenate([e_m[:-1], e_w[:-1][ring]])
+    row_hi = np.concatenate([e_m[1:], e_w[1:][ring]])
+    src = np.array(["box"] * n_m + ["ring"] * n_r)
+    order = np.argsort(0.5 * (row_lo + row_hi), kind="stable")
+    has_exp = dm["exp_sub"] is not None or dw["exp_sub"] is not None
+    t0 = min(float(dm["tstart_mjd"]), float(dw["tstart_mjd"]))
+    t1 = max(hi, float(e_w[-1]))
+    lo_s, hi_s = (lo - t0) * 86400.0, (hi - t0) * 86400.0
+    runs: List[Tuple[float, float, str]] = []
+    off_w = (float(dw["tstart_mjd"]) - t0) * 86400.0
+    for a, b, s in dw["runs"]:                    # the wing fold's runs, minus the main window
+        for x, y in ((a + off_w, min(b + off_w, lo_s)), (max(a + off_w, hi_s), b + off_w)):
+            if y > x:
+                runs.append((x, y, s))
+    off_m = (float(dm["tstart_mjd"]) - t0) * 86400.0
+    runs += [(a + off_m, b + off_m, s) for a, b, s in dm["runs"]]
+    runs.sort()
+    idx_w = np.flatnonzero(ring)
+    seg_w = (np.concatenate([[0], np.cumsum(np.diff(idx_w) > 1)]) if idx_w.size
+             else np.zeros(0, int))
+    cum = [dict(label="box", color=COL_CUM, x_end_mjd=e_m[1:], snr=dm["snr_cum"],
+                exp=dm["exp_cum"], total=dm["snr_total"], expected=dm["snr_expected"],
+                seg=np.zeros(n_m, int))]
+    if n_r:
+        cum.append(dict(label="ring", color=COL_CUM_RING, x_end_mjd=e_w[1:][ring],
+                        snr=np.asarray(dw["snr_cum"], np.float64)[ring],
+                        exp=None if dw["exp_cum"] is None else np.asarray(dw["exp_cum"])[ring],
+                        total=dw["snr_total"], expected=dw["snr_expected"], seg=seg_w))
+    notes = [n for n in (dm["note"], dw["note"]) if n]
+    return dict(
+        psr=dm["psr"], job_id=dm["job_id"], tstart_mjd=t0, tobs_s=(t1 - t0) * 86400.0,
+        nsub=n_m + n_r, n_box=n_m, n_ring=n_r, nbin=dm["nbin"], on_pulse=dm["on_pulse"],
+        on_pulse_ring=dw["on_pulse"], t_edges_mjd=None, row_lo_mjd=row_lo[order],
+        row_hi_mjd=row_hi[order], t_mid_mjd=(0.5 * (row_lo + row_hi))[order],
+        src=src[order], snr_sub=cat(dm["snr_sub"], dw["snr_sub"])[order], snr_cum=None,
+        exp_sub=cat(dm["exp_sub"], dw["exp_sub"])[order] if has_exp else None, exp_cum=None,
+        snr_total=dm["snr_total"], snr_expected=dm["snr_expected"], runs=runs,
+        track_source=dm["track_source"] or dw["track_source"],
+        note="; ".join(dict.fromkeys(notes)), cum=cum, combined=True)
+
+
 # ---------------------------------------------------------------------------- figure
 def _dt(mjd) -> np.ndarray:
     return np.array([MJD_EPOCH + timedelta(days=float(m)) for m in np.atleast_1d(mjd)])
 
 
 def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
-    """PNG bytes of the S/N-vs-time figure for :func:`compute`'s dict (matplotlib object
-    API, Agg: no pyplot state, safe in the dashboard's threads)."""
+    """PNG bytes of the S/N-vs-time figure for :func:`compute`'s or
+    :func:`compute_combined`'s dict (matplotlib object API, Agg: no pyplot state, safe in
+    the dashboard's threads)."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.dates import AutoDateLocator, ConciseDateFormatter, date2num
     from matplotlib.figure import Figure
@@ -302,7 +368,8 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     fig = Figure(figsize=(10.0, 4.4), dpi=dpi, facecolor="white")
     FigureCanvasAgg(fig)
     gs = fig.add_gridspec(2, 1, height_ratios=[1.0, 0.055], hspace=0.06,
-                          left=0.065, right=0.875, top=0.8, bottom=0.14)
+                          left=0.065, right=0.85 if d.get("combined") else 0.875,
+                          top=0.8, bottom=0.14)
     ax = fig.add_subplot(gs[0])
     st = fig.add_subplot(gs[1], sharex=ax)
     for a in (ax, st):
@@ -314,13 +381,19 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
         a.tick_params(colors=INK2, labelcolor=INK, labelsize=8, width=0.6, length=3)
     ax.grid(True, color=GRID, linewidth=0.6, zorder=0)
     ax.set_axisbelow(True)
-    title = "S/N vs time" + (f" — PSR {d['psr']}" if d.get("psr") else "")
+    combined = bool(d.get("combined"))
+    title = ("S/N vs time" + (f" — PSR {d['psr']}" if d.get("psr") else "")
+             + ("  ·  box window + ring wings" if combined else ""))
     ax.set_ylabel("S/N", fontsize=9, color=INK)
 
     t0 = float(d["tstart_mjd"])
-    edges = np.asarray(d["t_edges_mjd"], np.float64)
-    x_mid, x_end = _dt(d["t_mid_mjd"]), _dt(edges)
+    x_mid = _dt(d["t_mid_mjd"])
     t_of = (lambda sec: MJD_EPOCH + timedelta(days=t0 + sec / 86400.0))
+    x_lo, x_hi = t_of(0.0), t_of(float(d["tobs_s"]))
+    # cumulative curves: one per fold (a combined dict's ``cum``), else this fold's own
+    cums = d.get("cum") or [dict(label=None, x_end_mjd=np.asarray(d["t_edges_mjd"])[1:],
+                                 snr=d["snr_cum"], exp=d["exp_cum"], total=d.get("snr_total"),
+                                 expected=d.get("snr_expected"), seg=None)]
 
     # source segments: gaps hatched across the panel, the strip below names every run
     for a_s, b_s, src in d["runs"]:
@@ -346,14 +419,24 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     # first sub-integration's end (no 0 point on a log axis)
     ax.set_yscale("log")
     s_sub = np.asarray(d["snr_sub"], np.float64)
-    s_cum = np.asarray(d["snr_cum"], np.float64)
     lw = 1.5                                                  # ~2 px at 100 dpi
     fl = LOG_FLOOR
+    dash = (0, (4, 2.5))
     if d.get("exp_sub") is not None:
         ax.plot(x_mid, np.maximum(np.asarray(d["exp_sub"], np.float64), fl), color=COL_SUB,
-                lw=lw, ls=(0, (4, 2.5)), zorder=2)
-        ax.plot(x_end[1:], np.maximum(np.asarray(d["exp_cum"], np.float64), fl), color=COL_CUM,
-                lw=lw, ls=(0, (4, 2.5)), zorder=2)
+                lw=lw, ls=dash, zorder=2)
+    for c in cums:
+        x_e = _dt(c["x_end_mjd"])
+        col = c.get("color") or COL_CUM
+        seg = np.zeros(x_e.size, int) if c.get("seg") is None else np.asarray(c["seg"])
+        for g in np.unique(seg):                          # a ring curve: one piece per wing
+            k = seg == g
+            if c.get("exp") is not None:
+                ax.plot(x_e[k], np.maximum(np.asarray(c["exp"], np.float64)[k], fl),
+                        color=col, lw=lw, ls=dash, zorder=2,
+                        gid=f"exp-cum-{c['label']}" if c.get("label") else None)
+            ax.plot(x_e[k], np.maximum(np.asarray(c["snr"], np.float64)[k], fl), color=col,
+                    lw=lw, zorder=3, gid=f"cum-{c['label']}" if c.get("label") else None)
     low = ~(s_sub > fl)                                       # <= floor or non-finite-safe
     ax.plot(x_mid, np.where(np.isfinite(s_sub), np.maximum(s_sub, fl), np.nan), color=COL_SUB,
             lw=lw, zorder=3)
@@ -363,10 +446,11 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     if lo_x:
         ax.plot(lo_x, [fl] * len(lo_x), ls="none", marker="o", ms=5.5, mfc="white",
                 mec=COL_SUB, mew=1.2, zorder=3.5, clip_on=False)
-    ax.plot(x_end[1:], np.maximum(s_cum, fl), color=COL_CUM, lw=lw, zorder=3)
-    tot = _f(d.get("snr_total"))
-    etot = _f(d.get("snr_expected")) if d.get("exp_cum") is not None else math.nan
-    parts = [s_sub, s_cum, [tot, etot]]
+    parts = [s_sub]
+    for c in cums:
+        parts += [np.asarray(c["snr"], np.float64),
+                  [_f(c.get("total")), _f(c.get("expected")) if c.get("exp") is not None
+                   else math.nan]]
     if d.get("exp_sub") is not None:
         parts.append(np.asarray(d["exp_sub"], np.float64))
     vals = np.concatenate([np.asarray(p, np.float64) for p in parts])
@@ -379,25 +463,32 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     ax.yaxis.set_minor_locator(LogLocator(base=10.0, subs=(3.0, 4.0, 6.0, 7.0, 8.0, 9.0)))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
     ax.yaxis.set_minor_formatter(NullFormatter())
-    ax.set_xlim(x_end[0], x_end[-1])
-    # direct labels right of the end: the fold's totals (the cumulative lines end there)
+    ax.set_xlim(x_lo, x_hi)
+    # direct labels right of each cumulative curve's end: that fold's totals
     lab_kw = dict(fontsize=8, color=INK, ha="left", zorder=6, annotation_clip=False,
                   textcoords="offset points",
                   bbox=dict(facecolor="white", edgecolor="none", pad=0.8, alpha=0.9))
-    close = (math.isfinite(tot) and math.isfinite(etot) and tot > 0 and etot > 0
-             and abs(math.log10(tot / etot)) < 0.07 * math.log10(hi * 1.6 / (lo / 1.25)))
-    up_tot = not math.isfinite(etot) or tot >= etot
-    x_last = float(date2num(x_end[-1]))
-    if math.isfinite(tot):
-        ax.plot([x_end[-1]], [tot], marker="D", ms=6, color=INK, mec="white", mew=0.8,
-                zorder=5, clip_on=False)
-        ax.annotate(f"fold S/N {tot:.1f}", (x_last, tot),
-                    xytext=(7, (4 if up_tot else -4) if close else 0),
-                    va=("bottom" if up_tot else "top") if close else "center", **lab_kw)
-    if math.isfinite(etot):
-        ax.annotate(f"expected {etot:.1f}", (x_last, etot),
-                    xytext=(7, (-4 if up_tot else 4) if close else 0),
-                    va=("top" if up_tot else "bottom") if close else "center", **lab_kw)
+    for c in cums:
+        tot = _f(c.get("total"))
+        etot = _f(c.get("expected")) if c.get("exp") is not None else math.nan
+        pre = f"{c['label']} " if c.get("label") else ""
+        x_e = _dt(c["x_end_mjd"])
+        if not x_e.size:
+            continue
+        close = (math.isfinite(tot) and math.isfinite(etot) and tot > 0 and etot > 0
+                 and abs(math.log10(tot / etot)) < 0.07 * math.log10(hi * 1.6 / (lo / 1.25)))
+        up_tot = not math.isfinite(etot) or tot >= etot
+        x_last = float(date2num(x_e[-1]))
+        if math.isfinite(tot):
+            ax.plot([x_e[-1]], [tot], marker="D", ms=6, color=INK, mec="white", mew=0.8,
+                    zorder=5, clip_on=False)
+            ax.annotate(f"{pre}fold S/N {tot:.1f}", (x_last, tot),
+                        xytext=(7, (4 if up_tot else -4) if close else 0),
+                        va=("bottom" if up_tot else "top") if close else "center", **lab_kw)
+        if math.isfinite(etot):
+            ax.annotate(f"{pre}expected {etot:.1f}", (x_last, etot),
+                        xytext=(7, (-4 if up_tot else 4) if close else 0),
+                        va=("top" if up_tot else "bottom") if close else "center", **lab_kw)
     if d.get("note"):
         ax.text(0.01, 0.97, d["note"], transform=ax.transAxes, ha="left", va="top",
                 fontsize=8, color=INK2,
@@ -410,8 +501,12 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     st.set_xlabel("UTC", fontsize=9, color=INK)
 
     handles = [Line2D([], [], color=COL_SUB, lw=lw, marker="o", ms=5.5, mec="white",
-                      label="per sub-integration"),
-               Line2D([], [], color=COL_CUM, lw=lw, label="cumulative")]
+                      label="per sub-integration")]
+    if any(c.get("label") for c in cums):
+        handles += [Line2D([], [], color=c.get("color") or COL_CUM, lw=lw,
+                           label=f"cumulative · {c['label']}") for c in cums]
+    else:
+        handles.append(Line2D([], [], color=COL_CUM, lw=lw, label="cumulative"))
     if d.get("exp_sub") is not None:
         handles += [Line2D([], [], color=INK2, lw=lw, ls=(0, (4, 2.5)),
                            label="expected (dashed)")]
@@ -428,11 +523,17 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     ax.set_title(title, loc="left", fontsize=10, color=INK, pad=8 + 13 * rows,
                  fontweight="semibold")
     sub_s = d["tobs_s"] / max(1, d["nsub"])
-    fig.text(0.065, 0.02, f"{d['nsub']} sub-integrations of {sub_s:.0f} s · on-pulse window "
-             f"bins {d['on_pulse'][0]}+{d['on_pulse'][1]} of {d['nbin']}"
-             + (f" · expected from the {d['track_source']}, scaled to the fold's expected S/N"
-                if d.get("track_source") else ""),
-             fontsize=7.5, color=INK2, ha="left", va="bottom")
+    if combined:
+        foot = (f"{d['n_box']} box + {d['n_ring']} ring sub-integrations of ~{sub_s:.0f} s · "
+                "each fold's own on-pulse window"
+                + (f" · expected from the {d['track_source']}, scaled per fold"
+                   if d.get("track_source") else ""))
+    else:
+        foot = (f"{d['nsub']} sub-integrations of {sub_s:.0f} s · on-pulse window "
+                f"bins {d['on_pulse'][0]}+{d['on_pulse'][1]} of {d['nbin']}"
+                + (f" · expected from the {d['track_source']}, scaled to the fold's expected S/N"
+                   if d.get("track_source") else ""))
+    fig.text(0.065, 0.02, foot, fontsize=7.5, color=INK2, ha="left", va="bottom")
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, facecolor="white")
     return buf.getvalue()

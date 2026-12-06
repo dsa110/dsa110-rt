@@ -119,6 +119,21 @@ duration_s, valid_frac, w_eff_ms, best_dm, result, plot (or `{"error": ...}`); t
 notes get a `WINGS: ...` line. The dashboard shows the beam as "wings", the summary on
 the transit page and the wing plot at `/pulsars/wings/<job_id>.png`.
 
+**Box and ring on the same figures (2026-12-06).** With both `fold.npz` and
+`wings/fold.npz` present, the transit page leads with the two folds joined
+(`dsart.x2.psr.combine`, rendered by the dashboard from the two npz; nothing new is
+written): `/pulsars/combined/<job_id>.png` is one fold page with the phase-time rows of
+both in time order (box / ring strip and switches), the box and ring profiles, S/N vs DM
+and S/N vs period overlaid (box blue, ring orange), phase-frequency combined
+(sqrt(samples)-weighted), and the box fold's S/N / expected / efficiency as the headline
+("box S/N") plus each fold's S/N (expected). `/pulsars/snr_time/<job_id>.png` spans the
+whole transit (`snr_time.compute_combined`): per-row S/N and expected from each fold, one
+cumulative per fold (box orange, ring aqua, broken across the box window) ending at its
+fold's S/N. Phase: each fold counts phase from its first KEPT sample, so the wing arrays
+are rolled by `-frac((tstart_main - tstart_wing) / P) * nbin` (P = `p_topo_ephem`) into
+the main fold's frame. The separate box-only and ring-only fold pages stay on the transit
+page (collapsed).
+
 Every fold also reports `eqw_factor = sum(g v dt) / sqrt(sum(v dt) sum(g^2 v dt))`
 over its normalisation blocks and `snr_expected_eqw` / `efficiency_eqw`: the expected
 S/N of an EQUAL-weight fold (what the fold does) rather than the matched-weight

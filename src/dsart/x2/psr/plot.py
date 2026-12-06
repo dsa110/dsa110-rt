@@ -16,7 +16,9 @@ truncated transit).
     python -m dsart.x2.psr.plot --synthetic out_dir/   # dev data (fold.npz + plot.png)
 
 Library: :func:`render` (path -> PNG), :func:`render_fold` (arrays + meta ->
-PNG), :func:`render_ppdot` / :func:`render_ppdot_file` (prepfold-style P-Pdot
+PNG), :func:`combined_png` (a wings job's box fold + ring-wing fold on one page: the
+second fold's profile / DM / period curves drawn over the first's in :data:`RING`;
+:mod:`dsart.x2.psr.combine`), :func:`render_ppdot` / :func:`render_ppdot_file` (prepfold-style P-Pdot
 optimisation figure, ``ppdot.png``), :func:`load_fold`, :func:`synthetic_fold` /
 :func:`write_fold_npz`.
 """
@@ -45,6 +47,8 @@ GRID = "#ebebeb"
 SPINE = "#bdbdbd"
 DATA = "#257de0"          # data lines (categorical slot 1)
 DATA_DARK = "#0f4a96"     # best-fit marker (same hue, darker step)
+RING = "#f47230"          # the ring-wing fold drawn over the box fold (categorical slot 2)
+RING_DARK = "#b84a12"     # its best-fit marker (same hue, darker step)
 ZAP_FACE = "#e4e4e4"      # zapped / no-data cells
 ZAP_HATCH = "#b8b8b8"
 # Single-hue sequential ramp (white -> deep blue), monotone in lightness.
@@ -62,7 +66,7 @@ SRC_STYLE = {
     "mixed": dict(face="#c2c2c2", edge="#4d4d4d", hatch="...", label="box+ring"),
     "gap": dict(face=ZAP_FACE, edge=ZAP_HATCH, hatch="////", label="no data"),
 }
-KIND_LABEL = {"ring": "ring beam", "mixed": "box + ring"}
+KIND_LABEL = {"ring": "ring beam", "mixed": "box + ring", "wings": "box + ring wings"}
 
 
 def _cmap():
@@ -240,7 +244,9 @@ def _two_turns(a: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def _panel_profile(ax, prof: np.ndarray) -> None:
+def _panel_profile(ax, prof: np.ndarray, ring: Optional[np.ndarray] = None) -> None:
+    """``ring``: a second profile (the ring-wing fold, already in this fold's phase frame)
+    drawn over the first in :data:`RING`."""
     _style(ax, "integrated profile")
     _grid(ax, "y")
     ax.set_xlim(0.0, 2.0)
@@ -251,7 +257,10 @@ def _panel_profile(ax, prof: np.ndarray) -> None:
     nbin = prof.size
     x = (np.arange(2 * nbin) + 0.5) / nbin
     ax.plot(x, _two_turns(prof), color=DATA, lw=1.1, drawstyle="steps-mid",
-            zorder=3)
+            zorder=3, gid="box-profile")
+    if ring is not None and ring.size == nbin and np.isfinite(ring).any():
+        ax.plot(x, _two_turns(ring), color=RING, lw=1.1, drawstyle="steps-mid",
+                zorder=3.2, gid="ring-profile")
     ax.axhline(0.0, color=SPINE, lw=0.6, zorder=1)
     ax.set_ylabel("amplitude (σ)")
     ax.margins(y=0.08)
@@ -406,20 +415,20 @@ def _panel_phase_time(ax, pt: np.ndarray, sub_mjd: np.ndarray,
                 fontsize=7, color=INK3, gid="src-tag")
 
 
-def _panel_phase_freq(ax, pf: np.ndarray, freqs: np.ndarray, cmap) -> int:
+def _panel_phase_freq(ax, pf: np.ndarray, freqs: np.ndarray, cmap,
+                      name: str = "phase – frequency") -> int:
     """Returns the number of zapped (all-NaN) channels."""
     _hatch_bg(ax)
     ax.set_xlim(0.0, 2.0)
     ax.set_xlabel("pulse phase (turns)")
     if pf.ndim != 2 or pf.size == 0:
-        _style(ax, "phase – frequency")
+        _style(ax, name)
         _note(ax, "no channel data")
         return 0
     nchan, nbin = pf.shape
     zapped_rows = ~np.isfinite(pf).any(axis=1)
     nzap = int(zapped_rows.sum())
-    _style(ax, f"phase – frequency   ({nzap}/{nchan} channels zapped)"
-               if nzap else "phase – frequency")
+    _style(ax, f"{name}   ({nzap}/{nchan} channels zapped)" if nzap else name)
     if freqs.size == nchan and np.isfinite(freqs).all():
         order = np.argsort(freqs)
         f, pf = freqs[order], pf[order]
@@ -467,37 +476,49 @@ def _ref_lines(ax, best: float, cat: float) -> None:
                     color=INK2)
 
 
-def _curve(ax, x: np.ndarray, y: np.ndarray) -> bool:
+def _curve(ax, x: np.ndarray, y: np.ndarray, *, color: str = DATA,
+           dark: str = DATA_DARK, gid: Optional[str] = None, union: bool = False) -> bool:
+    """S/N vs trial: line, small markers, the peak marked. ``union``: widen the current
+    x limits to also cover this curve (an overlay) instead of setting them."""
     ok = np.isfinite(x) & np.isfinite(y)
     if not ok.any():
         return False
     o = np.argsort(x[ok])
     xs, ys = x[ok][o], y[ok][o]
-    ax.plot(xs, ys, color=DATA, lw=1.1, zorder=3)
+    ax.plot(xs, ys, color=color, lw=1.1, zorder=3, gid=gid)
     if xs.size <= 80:
-        ax.plot(xs, ys, ls="none", marker="o", ms=2.6, color=DATA, zorder=3)
+        ax.plot(xs, ys, ls="none", marker="o", ms=2.6, color=color, zorder=3)
     k = int(np.argmax(ys))
     ax.plot([xs[k]], [ys[k]], ls="none", marker="o", ms=5.5,
-            mfc=DATA_DARK, mec="white", mew=1.0, zorder=4)
+            mfc=dark, mec="white", mew=1.0, zorder=4)
     pad = 0.02 * (xs[-1] - xs[0]) if xs[-1] > xs[0] else 0.5
-    ax.set_xlim(xs[0] - pad, xs[-1] + pad)
+    lo, hi = xs[0] - pad, xs[-1] + pad
+    if union:
+        a, b = ax.get_xlim()
+        lo, hi = min(lo, a), max(hi, b)
+    ax.set_xlim(lo, hi)
     return True
 
 
 def _panel_dm(ax, dm: np.ndarray, snr: np.ndarray, best_dm: float,
-              dm_cat: float) -> None:
+              dm_cat: float, ring: Optional[tuple] = None) -> None:
+    """``ring``: ``(dm_trials, snr)`` of the ring-wing fold, drawn over in :data:`RING`."""
     _style(ax, "S/N vs DM")
     _grid(ax)
     ax.set_xlabel("DM (pc cm$^{-3}$)")
     ax.set_ylabel("S/N")
-    if dm.size == 0 or dm.size != snr.size or not _curve(ax, dm, snr):
+    if dm.size == 0 or dm.size != snr.size or not _curve(ax, dm, snr, gid="box-dm"):
         _note(ax, "no DM trials")
         return
+    if ring is not None and ring[0].size and ring[0].size == ring[1].size:
+        _curve(ax, ring[0], ring[1], color=RING, dark=RING_DARK, gid="ring-dm", union=True)
     _ref_lines(ax, best_dm, dm_cat)
 
 
 def _panel_period(ax, p: np.ndarray, snr: np.ndarray, best_p: float,
-                  p_cat: float) -> None:
+                  p_cat: float, ring: Optional[tuple] = None) -> None:
+    """``ring``: ``(p_trials_s, snr)`` of the ring-wing fold, drawn over in :data:`RING`
+    on the same offset axis."""
     _style(ax, "S/N vs period")
     _grid(ax)
     ax.set_ylabel("S/N")
@@ -516,9 +537,12 @@ def _panel_period(ax, p: np.ndarray, snr: np.ndarray, best_p: float,
     else:
         scale, unit = 1e9, "ns"
     ax.set_xlabel(f"P − {ref * 1e3:.6f} ms ({ref_name}) [{unit}]")
-    if not _curve(ax, (p - ref) * scale, snr):
+    if not _curve(ax, (p - ref) * scale, snr, gid="box-period"):
         _note(ax, "no period trials")
         return
+    if ring is not None and ring[0].size and ring[0].size == ring[1].size:
+        _curve(ax, (ring[0] - ref) * scale, ring[1], color=RING, dark=RING_DARK,
+               gid="ring-period", union=True)
     _ref_lines(ax, (best_p - ref) * scale, (p_cat - ref) * scale)
 
 
@@ -594,8 +618,9 @@ def _header(ax, meta: Mapping, nzap: int, shapes: Mapping[str, int]) -> None:
     if nd:
         up = _num(meta.get("efficiency_upper"))
         eff_txt = f"< {up:.2f}" if not math.isnan(up) else DASH
-    ax.text(xh, y0, (f"S/N  ·  not detected (< {_fmt(meta.get('detect_snr_min'), 'g')})"
-                     if nd else "S/N"), transform=ax.transAxes, ha="left", va="top",
+    snr_label = str(meta.get("snr_label") or "S/N")
+    ax.text(xh, y0, (f"{snr_label}  ·  not detected (< {_fmt(meta.get('detect_snr_min'), 'g')})"
+                     if nd else snr_label), transform=ax.transAxes, ha="left", va="top",
             fontsize=8.5, color=INK2, gid="snr-label")
     ax.text(xh, y0 - 0.12, _fmt(snr, ".1f") if not math.isnan(snr)
             else "no detection", transform=ax.transAxes, ha="left", va="top",
@@ -687,23 +712,43 @@ def figure_fold(arrays: Mapping[str, Any], meta: Mapping[str, Any], *, dpi: int 
     ax_p = fig.add_subplot(right[1])
 
     mjd_t = _num(meta.get("mjd_transit"))
-    _panel_profile(ax_prof, prof)
+    prof_r = _arr(arrays, "profile_ring", 1)
+    overlay = prof_r.size > 0 or "dm_snr_ring" in arrays or "p_snr_ring" in arrays
+    _panel_profile(ax_prof, prof, ring=prof_r if prof_r.size else None)
     ax_prof.tick_params(labelbottom=False)
     _panel_phase_time(ax_pt, pt, sub_mjd, mjd_t, _num(meta.get("tobs_s")),
                       cmap, sub_source=arrays.get("sub_source"), seg_t=arrays.get("seg_t"),
                       seg_src=arrays.get("seg_src"), tstart_mjd=_num(meta.get("tstart_mjd")),
                       kind=meta.get("kind"))
-    nzap = _panel_phase_freq(ax_pf, pf, freqs, cmap)
+    nzap = _panel_phase_freq(ax_pf, pf, freqs, cmap,
+                             name="phase – frequency (box + ring)" if overlay
+                             else "phase – frequency")
+    ring_dm = ((_arr(arrays, "dm_trials_ring", 1), _arr(arrays, "dm_snr_ring", 1))
+               if overlay else None)
+    ring_p = ((_arr(arrays, "p_trials_s_ring", 1), _arr(arrays, "p_snr_ring", 1))
+              if overlay else None)
     _panel_dm(ax_dm, dm, dm_snr, _num(meta.get("best_dm")),
-              _num(meta.get("dm_cat")))
+              _num(meta.get("dm_cat")), ring=ring_dm)
     _panel_period(ax_p, p, p_snr, _num(meta.get("best_p")),
-                  _num(meta.get("p0_cat")))
+                  _num(meta.get("p0_cat")), ring=ring_p)
     _header(ax_hdr, meta, nzap, shapes)
+    if overlay:
+        from matplotlib.lines import Line2D
+        leg = fig.legend(handles=[Line2D([], [], color=DATA, lw=1.6, label="box (main window)"),
+                                  Line2D([], [], color=RING, lw=1.6, label="ring wings")],
+                         loc="upper right", bbox_to_anchor=(0.985, 0.985), ncol=2, fontsize=8.5,
+                         frameon=False, handlelength=2.0, columnspacing=1.2, labelcolor=INK)
+        leg.set_gid("overlay-legend")
+        if meta.get("combine_note"):
+            fig.text(0.985, 0.94, str(meta["combine_note"]), ha="right", va="center",
+                     fontsize=8, color=INK2)
 
     psr = str(meta.get("psr") or "unknown pulsar")
     fig.text(0.055, 0.965, f"PSR {psr}", ha="left", va="center",
              fontsize=15, color=INK, fontweight="semibold")
     sub = str(meta.get("job_id") or "")
+    if overlay:
+        sub += "  ·  box window and ring wings on the same axes"
     fig.text(0.055 + 0.0105 * (len(psr) + 5), 0.964, sub, ha="left",
              va="center", fontsize=9, color=INK2)
     fig.text(0.985, 0.012,
@@ -717,6 +762,20 @@ def render(npz_path: str, out_png: str, *, dpi: int = 100) -> str:
     """fold.npz -> PNG. Returns ``out_png``."""
     arrays, meta = load_fold(npz_path)
     return render_fold(arrays, meta, out_png, dpi=dpi)
+
+
+def combined_png(main_npz: str, wings_npz: str, *, dpi: int = 100) -> bytes:
+    """PNG bytes of a wings job's box fold and ring-wing fold on one page
+    (:func:`dsart.x2.psr.combine.combine_folds`)."""
+    import io
+
+    from .combine import combine_folds
+
+    arrays, meta = combine_folds(*load_fold(main_npz), *load_fold(wings_npz))
+    fig = figure_fold(arrays, meta, dpi=dpi)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, facecolor="white")
+    return buf.getvalue()
 
 
 def _save(fig, out_png: str, dpi: int) -> str:

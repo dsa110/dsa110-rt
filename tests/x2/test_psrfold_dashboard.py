@@ -688,3 +688,64 @@ def test_wings_job_kind_detail_and_plot(client, tmp_path, monkeypatch):
     (d / "result.json").write_text(json.dumps(rj))
     html = client.get("/pulsars/J1136%2B1551_w").get_data(as_text=True)
     assert "wing fold failed: keep_mjd selects only 0 samples" in html
+
+
+def test_wings_job_box_and_ring_on_the_same_figures(client, tmp_path, monkeypatch):
+    """A wings job with both fold.npz: the joined fold page and the whole-transit S/N vs
+    time replace the box-only figures; the separate folds stay one click away."""
+    import json
+
+    import psrfold_pages
+    import psrfold_synth
+    from dsart.x2.psr import plot as P
+    from dsart.x2.psr import snr_time as ST
+
+    mt = 61380.9356
+    d = tmp_path / "20261206" / "J1935+1616_w"
+    main, mm = P.synthetic_fold(psr="J1935+1616", job_id="J1935+1616_w", mjd_transit=mt,
+                                nsub=10, tobs_s=300.0, snr_expected=80.0, seed=3)
+    wing, wm = P.synthetic_fold(psr="J1935+1616", job_id="J1935+1616_w", mjd_transit=mt,
+                                nsub=20, tobs_s=600.0, snr=20.0, snr_expected=30.0, seed=4)
+    mm.update(tstart_mjd=mt - 150.0 / 86400.0, kind="box")
+    wm.update(tstart_mjd=mt - 300.0 / 86400.0, kind="ring")
+    P.write_fold_npz(str(d / "fold.npz"), main, mm)
+    P.write_fold_npz(str(d / "wings" / "fold.npz"), wing, wm)
+    for name in ("plot.png", "wings/plot.png"):
+        (d / name).write_bytes(PNG + b"\0" * 64)
+    (d / "result.json").write_text(json.dumps({
+        "kind": "box", "main_window": [mt - 150.0 / 86400.0, mt + 150.0 / 86400.0],
+        "wings": {"snr": 20.0, "snr_expected": 30.0, "efficiency_eqw": 0.7,
+                  "main_efficiency_eqw": 0.6, "ring_over_box": 1.17, "duration_s": 300.0}}))
+    con = sqlite3.connect(str(tmp_path / "psrfold.sqlite"))
+    con.execute(psrfold_synth.SCHEMA)
+    con.execute("INSERT INTO transits (job_id, psr, mjd_transit, state, snr, plot_path, "
+                "result_path) VALUES (?,?,?,?,?,?,?)",
+                ("J1935+1616_w", "J1935+1616", mt, "folded", 45.0, str(d / "plot.png"),
+                 str(d / "result.json")))
+    con.commit()
+    con.close()
+    monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
+    monkeypatch.delenv("DSA_PSRFOLD_DB", raising=False)
+    q = "J1935%2B1616_w"
+    html = client.get("/pulsars/" + q).get_data(as_text=True)
+    assert f'src="/pulsars/combined/{q}.png"' in html and 'id="psr-combined"' in html
+    assert f'src="/pulsars/snr_time/{q}.png"' in html
+    assert 'id="psr-separate-folds"' in html                  # both separate folds, collapsed
+    assert f'src="/pulsars/img/{q}.png"' in html and f'src="/pulsars/wings/{q}.png"' in html
+    assert "on the same axes" in html
+    psrfold_pages._COMBINED_CACHE.clear()
+    r = client.get(f"/pulsars/combined/{q}.png")
+    assert r.status_code == 200 and r.mimetype == "image/png" and r.data.startswith(PNG)
+    seen = []
+    real = ST.render_png
+    monkeypatch.setattr(ST, "render_png", lambda dd, **k: seen.append(dd) or real(dd, **k))
+    psrfold_pages._SNR_TIME_CACHE.clear()
+    r = client.get(f"/pulsars/snr_time/{q}.png")
+    assert r.status_code == 200 and r.data.startswith(PNG)
+    assert seen[-1].get("combined") and seen[-1]["n_box"] == 10 and seen[-1]["n_ring"] == 10
+    # without the wing fold: box-only page, no joined figure
+    (d / "wings" / "fold.npz").unlink()
+    html = client.get("/pulsars/" + q).get_data(as_text=True)
+    assert "/pulsars/combined/" not in html and 'id="psr-separate-folds"' not in html
+    assert f'src="/pulsars/img/{q}.png"' in html
+    assert client.get(f"/pulsars/combined/{q}.png").status_code == 404
