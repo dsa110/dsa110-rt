@@ -37,6 +37,8 @@ MJD_EPOCH = datetime(1858, 11, 17, tzinfo=timezone.utc)
 #: integration steps per sub-integration for the expected curves
 N_PER_SUB = 32
 #: categorical slots 1 / 2 (dataviz reference palette; slot 1 = dsart.x2.psr.plot.DATA)
+#: log y axis: S/N at or below this (noise, negative sub-integrations) is drawn on the floor
+LOG_FLOOR = 0.5
 COL_SUB = "#257de0"
 COL_CUM = "#f47230"
 
@@ -293,6 +295,7 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
+    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
     from .plot import GRID, INK, INK2, SPINE, SRC_STYLE, ZAP_FACE, ZAP_HATCH
 
@@ -338,34 +341,51 @@ def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
     st.set_yticks([])
     st.spines["left"].set_visible(False)
 
-    ax.axhline(0.0, color=SPINE, lw=0.7, zorder=1)
+    # log S/N axis (user request 2026-12-06): values <= LOG_FLOOR (noise, incl. negative
+    # sub-integrations) sit ON the floor as hollow markers; cumulative curves start at the
+    # first sub-integration's end (no 0 point on a log axis)
+    ax.set_yscale("log")
     s_sub = np.asarray(d["snr_sub"], np.float64)
     s_cum = np.asarray(d["snr_cum"], np.float64)
-    cum_y = np.concatenate([[0.0], s_cum])
     lw = 1.5                                                  # ~2 px at 100 dpi
+    fl = LOG_FLOOR
     if d.get("exp_sub") is not None:
-        ax.plot(x_mid, d["exp_sub"], color=COL_SUB, lw=lw, ls=(0, (4, 2.5)), zorder=2)
-        ax.plot(x_end, np.concatenate([[0.0], d["exp_cum"]]), color=COL_CUM, lw=lw,
-                ls=(0, (4, 2.5)), zorder=2)
-    ax.plot(x_mid, s_sub, color=COL_SUB, lw=lw, marker="o", ms=5.5, mec="white", mew=0.9,
-            zorder=3)
-    ax.plot(x_end, cum_y, color=COL_CUM, lw=lw, zorder=3)
+        ax.plot(x_mid, np.maximum(np.asarray(d["exp_sub"], np.float64), fl), color=COL_SUB,
+                lw=lw, ls=(0, (4, 2.5)), zorder=2)
+        ax.plot(x_end[1:], np.maximum(np.asarray(d["exp_cum"], np.float64), fl), color=COL_CUM,
+                lw=lw, ls=(0, (4, 2.5)), zorder=2)
+    low = ~(s_sub > fl)                                       # <= floor or non-finite-safe
+    ax.plot(x_mid, np.where(np.isfinite(s_sub), np.maximum(s_sub, fl), np.nan), color=COL_SUB,
+            lw=lw, zorder=3)
+    ax.plot(np.asarray(x_mid)[~low], s_sub[~low], ls="none", marker="o", ms=5.5, color=COL_SUB,
+            mec="white", mew=0.9, zorder=3.5)
+    lo_x = [x for x, b, v in zip(x_mid, low, s_sub) if b and np.isfinite(v)]
+    if lo_x:
+        ax.plot(lo_x, [fl] * len(lo_x), ls="none", marker="o", ms=5.5, mfc="white",
+                mec=COL_SUB, mew=1.2, zorder=3.5, clip_on=False)
+    ax.plot(x_end[1:], np.maximum(s_cum, fl), color=COL_CUM, lw=lw, zorder=3)
     tot = _f(d.get("snr_total"))
     etot = _f(d.get("snr_expected")) if d.get("exp_cum") is not None else math.nan
-    parts = [s_sub, cum_y, [tot, etot, 0.0, 1.0]]
+    parts = [s_sub, s_cum, [tot, etot]]
     if d.get("exp_sub") is not None:
         parts.append(np.asarray(d["exp_sub"], np.float64))
     vals = np.concatenate([np.asarray(p, np.float64) for p in parts])
-    vals = vals[np.isfinite(vals)]
-    lo, hi = float(vals.min()), float(vals.max())
-    ax.set_ylim(lo - 0.05 * (hi - lo), hi + 0.08 * (hi - lo))
+    vals = vals[np.isfinite(vals) & (vals > fl)]
+    hi = float(vals.max()) if vals.size else 10.0
+    lo = max(fl, float(vals.min())) if vals.size else fl
+    lo = fl if lo_x else lo
+    ax.set_ylim(lo / 1.25, hi * 1.6)
+    ax.yaxis.set_major_locator(LogLocator(base=10.0, subs=(1.0, 2.0, 5.0)))
+    ax.yaxis.set_minor_locator(LogLocator(base=10.0, subs=(3.0, 4.0, 6.0, 7.0, 8.0, 9.0)))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+    ax.yaxis.set_minor_formatter(NullFormatter())
     ax.set_xlim(x_end[0], x_end[-1])
     # direct labels right of the end: the fold's totals (the cumulative lines end there)
     lab_kw = dict(fontsize=8, color=INK, ha="left", zorder=6, annotation_clip=False,
                   textcoords="offset points",
                   bbox=dict(facecolor="white", edgecolor="none", pad=0.8, alpha=0.9))
-    close = (math.isfinite(tot) and math.isfinite(etot)
-             and abs(tot - etot) < 0.07 * (hi - lo))
+    close = (math.isfinite(tot) and math.isfinite(etot) and tot > 0 and etot > 0
+             and abs(math.log10(tot / etot)) < 0.07 * math.log10(hi * 1.6 / (lo / 1.25)))
     up_tot = not math.isfinite(etot) or tot >= etot
     x_last = float(date2num(x_end[-1]))
     if math.isfinite(tot):
