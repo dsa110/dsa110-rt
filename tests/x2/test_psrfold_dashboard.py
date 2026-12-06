@@ -584,6 +584,58 @@ def test_plan_beam_column_and_ring_planning(client, tmp_path, monkeypatch):
     assert '<span class="psr-beam wings">wings</span>' in html and "(box 450.2, wings 98.4)" in html
 
 
+def test_non_detections_show_upper_limits(client, tmp_path, monkeypatch):
+    """A fold below DETECT_SNR_MIN (6) is a non-detection: 'n.d.' and the efficiency as an
+    upper limit (6 / expected) in every table and on the detail page, judged from the DB
+    S/N (so folds from before the verdict are classified); detections are unchanged."""
+    import time as _t
+
+    import psrfold_pages as P
+    import psrfold_synth
+
+    assert P.DETECT_SNR_MIN == 6.0
+    v = P.view_row(dict(state="folded", snr=4.6, snr_expected=7.0, efficiency=0.657))
+    assert v["nd"] and v["efficiency"] == "< 0.86" and "not detected" in v["nd_title"]
+    v = P.view_row(dict(state="folded", snr=15.9, snr_expected=10.5, efficiency=1.514))
+    assert not v["nd"] and v["efficiency"] == "1.51"
+    assert not P.view_row(dict(state="failed", snr=None))["nd"]
+    now = _t.time()
+    con = sqlite3.connect(str(tmp_path / "psrfold.sqlite"))
+    con.execute(psrfold_synth.SCHEMA)
+    for jid, psr, mt, snr, exp, eff in (
+            ("J0611+1436_r", "J0611+1436", _mjd(now - 7200), 4.6, 7.0, 0.657),
+            ("J0659+1414_r", "J0659+1414", _mjd(now - 3600), 15.9, 10.5, 1.514)):
+        con.execute("INSERT INTO transits (job_id, psr, mjd_transit, state, snr, snr_expected, "
+                    "efficiency, updated_unix) VALUES (?,?,?,?,?,?,?,?)",
+                    (jid, psr, mt, "folded", snr, exp, eff, now))
+    con.commit()
+    con.close()
+    monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
+    monkeypatch.delenv("DSA_PSRFOLD_DB", raising=False)
+    monkeypatch.delenv("DSA_PSRFOLD_PLAN", raising=False)
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "0/1 detected" in html and "1/1 detected" in html
+    assert html.count('class="psr-nd"') == 1 and "&lt; 0.86" in html and "1.51" in html
+    html = client.get("/pulsars/history/J0611+1436").get_data(as_text=True)
+    assert 'class="psr-nd"' in html and "&lt; 0.86" in html
+    html = client.get("/pulsars/J0611%2B1436_r").get_data(as_text=True)
+    assert 'id="psr-nd"' in html and "efficiency (upper limit)" in html and "&lt; 0.86" in html
+    html = client.get("/pulsars/J0659%2B1414_r").get_data(as_text=True)
+    assert 'id="psr-nd"' not in html and re.search(r'efficiency</div><div class="v">1.51<', html)
+    # ring wings: a wing non-detection gives the upper limits; a main non-detection no ratio
+    w = dict(snr=4.1, snr_expected_eqw=16.5, efficiency_eqw=0.25, main_efficiency_eqw=0.8,
+             ring_over_box=0.31, detect_snr_min=6.0, efficiency_eqw_upper=6.0 / 16.5,
+             duration_s=640.0)
+    b = P.beam_view(dict(snr=60.0, snr_expected=65.0), dict(wings=w, main_window=[1, 2]))
+    assert b["wings"]["nd"] and b["wings"]["efficiency"] == "< 0.36"
+    assert b["wings"]["ring_over_box"] == "< 0.45"
+    b = P.beam_view(dict(snr=60.0, snr_expected=65.0),
+                    dict(wings=dict(w, snr=20.0, efficiency_eqw=1.21), main_window=[1, 2]))
+    assert not b["wings"]["nd"] and b["wings"]["ring_over_box"] == "0.31"
+    b = P.beam_view(dict(snr=4.0, snr_expected=65.0), dict(wings=w, main_window=[1, 2]))
+    assert b["wings"]["ring_over_box"] == P.DASH
+
+
 def test_wings_job_kind_detail_and_plot(client, tmp_path, monkeypatch):
     import json
     import time as _t

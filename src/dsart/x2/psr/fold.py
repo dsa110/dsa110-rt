@@ -549,6 +549,34 @@ def sub_sources(code: np.ndarray, nsub: int, tsamp: float) -> Tuple[np.ndarray, 
     return np.array(lab, dtype="<U5"), frac
 
 
+def detection(snr, snr_expected=None, snr_expected_eqw=None,
+              detect_snr_min=None) -> Dict[str, Any]:
+    """A fold's detection verdict: ``detected`` = S/N >= ``detect_snr_min`` (None when no
+    threshold is set or the S/N is not finite). Below it the fold is a NON-detection: its
+    S/N is the noise maximum over the DM / period / phase trials, so S/N / expected
+    ("efficiency") says nothing about the pulsar; the meaningful number is the upper limit
+    ``efficiency_upper = detect_snr_min / snr_expected`` (``efficiency_eqw_upper`` against
+    the equal-weight expectation). The raw ``efficiency`` keys are kept unchanged."""
+    out: Dict[str, Any] = dict(detect_snr_min=None, detected=None, efficiency_upper=None,
+                               efficiency_eqw_upper=None)
+    try:
+        thr = float(detect_snr_min) if detect_snr_min is not None else None
+        s = float(snr)
+    except (TypeError, ValueError):
+        return out
+    if thr is None or not (thr > 0) or not math.isfinite(s):
+        return out
+    out.update(detect_snr_min=thr, detected=bool(s >= thr))
+    if not out["detected"]:
+        for key, e in (("efficiency_upper", snr_expected), ("efficiency_eqw_upper", snr_expected_eqw)):
+            try:
+                if e is not None and float(e) > 0:
+                    out[key] = thr / float(e)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 def keep_rows(keep_mjd, tstart_mjd: float, tsamp: float, ns: int) -> Optional[np.ndarray]:
     """bool[ns]: rows whose mid time lies in any ``[mjd_from, mjd_to)`` of ``keep_mjd``
     (a None bound is open); None when ``keep_mjd`` is empty (keep everything)."""
@@ -843,6 +871,7 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
         st_["efficiency"] = float(st_["snr"] / e_) if e_ else None
     kind = meta.get("kind") or ("box" if present in ([], ["box"])
                                 else "ring" if present == ["ring"] else "mixed")
+    det = detection(snr, snr_exp, snr_exp_eqw, meta.get("detect_snr_min"))
 
     meta.update(dict(
         best_dm=best_dm, best_p=best_p, snr=float(snr), snr_expected=snr_exp,
@@ -861,6 +890,7 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
         efficiency_eqw=float(snr / snr_exp_eqw) if snr_exp_eqw else None,
         kind=str(kind), sources=src_stats,
         segments_s=[[float(a * tsamp), float((a + n) * tsamp), str(sx)] for a, n, sx in src_runs],
+        **det,
     ))
     meta.setdefault("dm_cat", float(dm))
     meta.setdefault("low_dm", False)

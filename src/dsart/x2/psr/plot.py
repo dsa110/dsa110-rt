@@ -586,10 +586,17 @@ def _header(ax, meta: Mapping, nzap: int, shapes: Mapping[str, int]) -> None:
                     fontsize=8.5, color=INK2)
             ax.text(x_v, y, v, transform=ax.transAxes, ha="left", va="top",
                     fontsize=8.5, color=INK)
-    # Hero: measured S/N, then expected + efficiency.
+    # Hero: measured S/N, then expected + efficiency. A non-detection (fold.detection:
+    # S/N below detect_snr_min) says so, and its efficiency is the upper limit.
     xh = 0.80
-    ax.text(xh, y0, "S/N", transform=ax.transAxes, ha="left", va="top",
-            fontsize=8.5, color=INK2)
+    nd = meta.get("detected") is False
+    eff_txt = _fmt(eff, ".2f")
+    if nd:
+        up = _num(meta.get("efficiency_upper"))
+        eff_txt = f"< {up:.2f}" if not math.isnan(up) else DASH
+    ax.text(xh, y0, (f"S/N  ·  not detected (< {_fmt(meta.get('detect_snr_min'), 'g')})"
+                     if nd else "S/N"), transform=ax.transAxes, ha="left", va="top",
+            fontsize=8.5, color=INK2, gid="snr-label")
     ax.text(xh, y0 - 0.12, _fmt(snr, ".1f") if not math.isnan(snr)
             else "no detection", transform=ax.transAxes, ha="left", va="top",
             fontsize=24 if not math.isnan(snr) else 14, color=INK,
@@ -600,8 +607,8 @@ def _header(ax, meta: Mapping, nzap: int, shapes: Mapping[str, int]) -> None:
             ha="left", va="top", fontsize=8.5, color=INK)
     ax.text(xh, y0 - 0.615, "efficiency", transform=ax.transAxes, ha="left",
             va="top", fontsize=8.5, color=INK2)
-    ax.text(xh + 0.085, y0 - 0.615, _fmt(eff, ".2f"), transform=ax.transAxes,
-            ha="left", va="top", fontsize=8.5, color=INK)
+    ax.text(xh + 0.085, y0 - 0.615, eff_txt, transform=ax.transAxes,
+            ha="left", va="top", fontsize=8.5, color=INK, gid="eff-value")
     # ring / mixed jobs: measured (expected) S/N per tap source; time per source in col A
     srcs = meta.get("sources") if isinstance(meta.get("sources"), Mapping) else {}
     if kind in KIND_LABEL and srcs:

@@ -60,6 +60,25 @@ OBSERVED_STATES = ("folded", "failed", "missing")         # finished, counted as
 PLAN_STALE_S = 600.0          # the service rewrites plan.json every 30-60 s
 PLAN_MATCH_DAYS = 0.02        # planned transit <-> DB row: same psr, transit within ~29 min
 SNR_TIME_CACHE_N = 64         # rendered S/N-vs-time PNGs kept in memory (~100 kB each)
+#: a folded transit below this S/N is a NON-detection (= psrfold.yaml
+#: expected.detect_snr_min; dsart.x2.psr.fold.detection). Judged from the DB S/N, so folds
+#: from before the verdict existed are classified too. Its S/N is the noise maximum over the
+#: trials: the efficiency shown is the upper limit DETECT_SNR_MIN / expected.
+DETECT_SNR_MIN = 6.0
+
+
+def detection_view(snr: Any, snr_expected: Any, thr: Any = None) -> dict:
+    """``{"nd": bool, "eff_upper": str, "title": str}`` for one fold (``nd`` False when the
+    S/N is missing or at / above the threshold)."""
+    t = _num(thr if thr is not None else DETECT_SNR_MIN)
+    s, e = _num(snr), _num(snr_expected)
+    if math.isnan(s) or math.isnan(t) or s >= t:
+        return {"nd": False, "eff_upper": "", "title": ""}
+    up = f"< {t / e:.2f}" if e > 0 else DASH
+    return {"nd": True, "eff_upper": up,
+            "title": (f"not detected: fold S/N {s:.1f} < {t:g}; the S/N of a non-detection is "
+                      f"the noise maximum over the DM / period / phase trials, so the "
+                      f"efficiency is an upper limit ({t:g} / expected)")}
 
 bp = Blueprint("psrfold", __name__)
 
@@ -332,6 +351,8 @@ def view_row(row: dict) -> dict:
     tobs = _num(row.get("tobs_s"))
     state = str(row.get("state") or "unknown")
     kind = str(row.get("kind") or "box").lower()
+    det = (detection_view(row.get("snr"), row.get("snr_expected")) if state == "folded"
+           else detection_view(None, None))
     return {
         "job_id": str(row.get("job_id") or ""),
         "psr": str(row.get("psr") or ""),
@@ -345,7 +366,9 @@ def view_row(row: dict) -> dict:
         "state_cls": state if state in STATES else "unknown",
         "snr": fmt(row.get("snr"), ".1f"),
         "snr_expected": fmt(row.get("snr_expected"), ".1f"),
-        "efficiency": fmt(row.get("efficiency"), ".2f"),
+        "efficiency": det["eff_upper"] if det["nd"] else fmt(row.get("efficiency"), ".2f"),
+        "nd": det["nd"],
+        "nd_title": det["title"],
         "tobs": DASH if math.isnan(tobs) else f"{tobs:.0f}",
         "flags": _flags(row),
         "notes": str(row.get("notes") or ""),
@@ -376,7 +399,8 @@ def pulsar_summary(rows: list[dict]) -> list[dict]:
     as ``fetch_observed`` returns them); pulsars ordered by their latest transit.
     ``n_obs`` counts folded + failed + missing (cancelled transits never ran); S/N,
     expected S/N and efficiency are from the latest *folded* transit, the catalogue
-    properties from the latest transit."""
+    properties from the latest transit; ``n_detected`` counts folds at S/N >=
+    :data:`DETECT_SNR_MIN`."""
     by_psr: dict[str, list[dict]] = {}
     for r in rows:
         by_psr.setdefault(str(r.get("psr") or ""), []).append(r)
@@ -386,6 +410,7 @@ def pulsar_summary(rows: list[dict]) -> list[dict]:
         folded = [r for r in rs if str(r.get("state")) == "folded"]
         last_f = view_row(folded[0]) if folded else None
         snrs = [v for v in (_num(r.get("snr")) for r in folded) if not math.isnan(v)]
+        n_det = sum(1 for v in snrs if v >= DETECT_SNR_MIN)
         kinds = [str(r.get("kind") or "box").lower() for r in rs]
         out.append({
             "psr": psr,
@@ -396,6 +421,9 @@ def pulsar_summary(rows: list[dict]) -> list[dict]:
             "s1400": latest["s1400"],
             "n_obs": len(rs),
             "n_folded": len(folded),
+            "n_detected": n_det,
+            "last_nd": bool(last_f and last_f["nd"]),
+            "last_nd_title": last_f["nd_title"] if last_f else "",
             "last_utc": latest["utc"],
             "last_state": latest["state"],
             "last_state_cls": latest["state_cls"],
@@ -438,12 +466,26 @@ def beam_view(row: dict, result: Optional[dict]) -> dict:
     w = r.get("wings") if isinstance(r.get("wings"), dict) else None
     wings = None
     if w is not None:
+        wd = detection_view(w.get("snr"), w.get("snr_expected_eqw"), w.get("detect_snr_min"))
+        main_nd = detection_view(row.get("snr"), row.get("snr_expected"),
+                                 r.get("detect_snr_min"))["nd"]
+        rob = fmt(w.get("ring_over_box"), ".2f")
+        e_m = _num(w.get("main_efficiency_eqw"))
+        if main_nd:
+            rob = DASH                                    # no box reference on this transit
+        elif wd["nd"]:
+            e_up = _num(w.get("efficiency_eqw_upper"))
+            if math.isnan(e_up):
+                t_, e_ = _num(w.get("detect_snr_min") or DETECT_SNR_MIN), _num(w.get("snr_expected_eqw"))
+                e_up = t_ / e_ if e_ > 0 else math.nan
+            rob = f"< {e_up / e_m:.2f}" if e_m > 0 and not math.isnan(e_up) else DASH
         wings = {"error": str(w.get("error") or ""),
                  "snr": fmt(w.get("snr"), ".1f"),
                  "snr_expected": fmt(w.get("snr_expected_eqw"), ".1f"),
-                 "efficiency": fmt(w.get("efficiency_eqw"), ".2f"),
+                 "efficiency": wd["eff_upper"] if wd["nd"] else fmt(w.get("efficiency_eqw"), ".2f"),
                  "box_efficiency": fmt(w.get("main_efficiency_eqw"), ".2f"),
-                 "ring_over_box": fmt(w.get("ring_over_box"), ".2f"),
+                 "ring_over_box": rob,
+                 "nd": wd["nd"], "nd_title": wd["title"],
                  "duration": fmt(w.get("duration_s"), ".0f")}
     return {
         "kind": kind,
@@ -708,7 +750,7 @@ def pulsars_index():
         "pulsars.html", active_tab="pulsars", pulsars=pulsars,
         n_obs=sum(p["n_obs"] for p in pulsars), counts=counts, states=STATES,
         error=error, psr=psr, db=db_path(), plan=plan, current=current,
-        plan_note=plan_note, plan_file=plan_path()))
+        plan_note=plan_note, plan_file=plan_path(), detect_snr_min=f"{DETECT_SNR_MIN:g}"))
     resp.headers["Cache-Control"] = "no-cache"
     return resp
 

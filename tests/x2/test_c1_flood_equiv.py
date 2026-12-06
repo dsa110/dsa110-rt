@@ -28,6 +28,16 @@ from dsart.x2.search.engine import EngineConfig, merge_c1_split
 from dsart.x2.search.filters import FilterBank, pack_tk
 from dsart.x2.search.service import c1_rows_for_cycle
 
+#: counters C1CyclePool gained after fb53a1d (2026-12-06: the fan-beam annulus rows' path
+#: through C1, published on /mon); telemetry only, never part of the emitted output
+NEW_COUNTERS = {"annulus_dropped_width", "annulus_width_escaped", "annulus_dropped_throttled",
+                "annulus_dropped_meter", "annulus_out"}
+
+
+def _same_counters(new: dict, old: dict) -> bool:
+    """fb53a1d's counters equal, and the only extra keys are :data:`NEW_COUNTERS`."""
+    return set(new) - set(old) == NEW_COUNTERS and {k: new[k] for k in old} == old
+
 _HERE = Path(__file__).resolve().parent
 
 
@@ -292,7 +302,7 @@ def test_c1_pool_equals_reference_over_cycles(cfg, caplog):
         assert log_new == log_old, cycle
         assert sigs(c1_rows_for_cycle(k_new, geom=geom)) == \
             sigs(ref.c1_rows_for_cycle(k_old, geom=geom)), cycle
-        assert new.counters == old.counters, cycle
+        assert _same_counters(new.counters, old.counters), cycle
         assert (new.gov.tokens, new.gov._t_last) == (old.gov.tokens, old.gov._t_last)
 
 
@@ -320,5 +330,5 @@ def test_cycle_path_rows_identical(oplan, level, cycles):
         b = p_old.run(k, per, now_s=now)
         for x, y in zip(a, b):                   # decoded, merged, kept, legacy, rows
             assert sigs(x) == sigs(y), (level, k)
-    assert p_new.pool.counters == p_old.pool.counters
+    assert _same_counters(p_new.pool.counters, p_old.pool.counters)
     assert not math.isnan(p_new.pool.gov.tokens)

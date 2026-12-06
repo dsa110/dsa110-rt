@@ -120,7 +120,11 @@ DEFAULTS: Dict[str, Any] = {
                  "search_mon_prefix": "/mon/search_rt/", "kernel_cache_s": 300.0,
                  # effective width (RESULTS 9.11): the fold's measured on-pulse width at
                  # S/N >= this, else W50 broadened in quadrature (expected.width_model_ms)
-                 "width_snr_min": 15.0},
+                 "width_snr_min": 15.0,
+                 # a fold below this S/N is a NON-detection (fold.detection): its S/N is the
+                 # noise maximum over the trials; the efficiency becomes an upper limit
+                 # (detect_snr_min / expected). null = no verdict
+                 "detect_snr_min": 6.0},
 }
 
 
@@ -904,7 +908,8 @@ class PsrFoldService:
                     binary=bool(binary), low_dm=bool(low_dm),
                     coarse_d=jobj.get("coarse_d", spec.get("coarse_d")),
                     coarse_dm=bj.get("coarse_dm"), kind=kind, job_segments=segs_mjd,
-                    ra_deg=p.ra_deg if p else None, dec_deg=p.dec_deg if p else None)
+                    ra_deg=p.ra_deg if p else None, dec_deg=p.dec_deg if p else None,
+                    detect_snr_min=self.cfg["expected"].get("detect_snr_min"))
         # ring wings (schedule module doc): the main fold is the main window only, folded
         # exactly as a box job; the wings are folded apart below (_fold_wings)
         mw = spec.get("main_window") or jobj.get("main_window")
@@ -1010,6 +1015,7 @@ class PsrFoldService:
             except Exception as exc:                               # noqa: BLE001
                 LOG.warning("%s: result.json wings summary not written: %s", job_id, exc)
             wing_note = self._wing_note(wings)
+        nd_note = self._nd_note(res)
         if self.db is not None:
             if not row:                                    # product folded outside the scheduler
                 self.db.upsert_transit(
@@ -1023,13 +1029,24 @@ class PsrFoldService:
                 tobs_s=res.get("tobs_s"), valid_frac=res.get("valid_frac"),
                 plot_path=plot_path, archive_path=res.get("archive"),
                 fil_path=str(dest / "beam.fil"), result_path=str(dest / "result.json"))
-            if wing_note:
+            if wing_note or nd_note:
                 cur = (self.db.get_transit(job_id) or {}).get("notes") or ""
-                self.db.upsert_transit(job_id, notes=(cur + wing_note)[:1000])
-        LOG.info("folded %s: S/N %.1f (exp %s) DM %.2f P %.6f%s", job_id, res.get("snr", 0.0),
+                self.db.upsert_transit(job_id, notes=(nd_note + cur + wing_note)[:1000])
+        LOG.info("folded %s: S/N %.1f (exp %s) DM %.2f P %.6f%s%s", job_id, res.get("snr", 0.0),
                  res.get("snr_expected"), res.get("best_dm", 0.0), res.get("best_p", 0.0),
+                 f"; {nd_note.strip()}" if nd_note else "",
                  f"; {wing_note.strip()}" if wing_note else "")
         return res
+
+    @staticmethod
+    def _nd_note(res: Mapping[str, Any]) -> str:
+        """The DB-notes line of a non-detection (fold.detection), '' otherwise."""
+        if res.get("detected") is not False:
+            return ""
+        up = res.get("efficiency_upper")
+        return (f"NOT DETECTED: S/N {float(res.get('snr', 0.0)):.1f} < "
+                f"{float(res['detect_snr_min']):g}"
+                + (f" (efficiency < {float(up):.2f})" if up is not None else "") + "; ")
 
     def _fold_wings(self, dest: Path, par: Path, fold_kw: Dict[str, Any], meta: Dict[str, Any],
                     main_window: List[float], segs_mjd, res: Dict[str, Any],
@@ -1060,10 +1077,23 @@ class PsrFoldService:
                 LOG.warning("wing plot %s failed: %s", job_id, exc)
         ring = (rw.get("sources") or {}).get("ring") or {}
         e_w, e_m = rw.get("efficiency_eqw"), res.get("efficiency_eqw")
+        # a non-detection (fold.detection) on either side: no ratio; with the main window
+        # detected and the wings not, ring/box is an upper limit
+        det_w, det_m = rw.get("detected"), res.get("detected")
+        rob = rob_up = None
+        if det_m is not False and e_m:
+            if det_w is False:
+                up = rw.get("efficiency_eqw_upper")
+                rob_up = float(up) / float(e_m) if up is not None else None
+            elif e_w:
+                rob = float(e_w) / float(e_m)
         return dict(snr=rw.get("snr"), snr_expected=rw.get("snr_expected"),
                     efficiency=rw.get("efficiency"), snr_expected_eqw=rw.get("snr_expected_eqw"),
                     efficiency_eqw=e_w, main_efficiency_eqw=e_m,
-                    ring_over_box=float(e_w) / float(e_m) if e_w and e_m else None,
+                    ring_over_box=rob, ring_over_box_upper=rob_up,
+                    detected=det_w, detect_snr_min=rw.get("detect_snr_min"),
+                    efficiency_eqw_upper=rw.get("efficiency_eqw_upper"),
+                    main_detected=det_m,
                     duration_s=ring.get("duration_s"), valid_frac=rw.get("valid_frac"),
                     w_eff_ms=rw.get("w_eff_ms"), best_dm=rw.get("best_dm"),
                     result=str(wdir / "result.json"), plot=plot)
@@ -1076,6 +1106,12 @@ class PsrFoldService:
 
         def f(v, spec):
             return format(float(v), spec) if v is not None and math.isfinite(float(v)) else "-"
+        if w.get("detected") is False:
+            return (f"WINGS: ring NOT DETECTED, S/N {f(w.get('snr'), '.1f')} < "
+                    f"{f(w.get('detect_snr_min'), 'g')} vs exp {f(w.get('snr_expected_eqw'), '.1f')} "
+                    f"(eff < {f(w.get('efficiency_eqw_upper'), '.2f')}; box eff "
+                    f"{f(w.get('main_efficiency_eqw'), '.2f')}; ring/box < "
+                    f"{f(w.get('ring_over_box_upper'), '.2f')}) over {f(w.get('duration_s'), '.0f')} s; ")
         return (f"WINGS: ring S/N {f(w.get('snr'), '.1f')} vs exp {f(w.get('snr_expected_eqw'), '.1f')} "
                 f"(eff {f(w.get('efficiency_eqw'), '.2f')}; box eff {f(w.get('main_efficiency_eqw'), '.2f')}; "
                 f"ring/box {f(w.get('ring_over_box'), '.2f')}) over {f(w.get('duration_s'), '.0f')} s; ")

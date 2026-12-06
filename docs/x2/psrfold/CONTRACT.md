@@ -124,6 +124,19 @@ over its normalisation blocks and `snr_expected_eqw` / `efficiency_eqw`: the exp
 S/N of an EQUAL-weight fold (what the fold does) rather than the matched-weight
 radiometer number (0.977 of it for a box window, 0.918 for ring wings).
 
+**Detection verdict (2026-12-06).** psrfold passes `expected.detect_snr_min` (6) into the
+fold's meta; every `result.json` then carries `detect_snr_min`, `detected` (S/N >= it;
+null without a threshold) and, for a NON-detection, `efficiency_upper = detect_snr_min /
+snr_expected` and `efficiency_eqw_upper` (against `snr_expected_eqw`). A non-detection's
+S/N is the noise maximum over the DM / period / phase trials, so its `efficiency` (kept,
+raw) means nothing; the DB notes get `NOT DETECTED: S/N x < 6 (efficiency < y); `, the
+plot header says "not detected" with the upper limit, and the dashboard shows "n.d." and
+"< y" (judged from the DB S/N, `psrfold_pages.DETECT_SNR_MIN`, so older folds are
+classified too). A wings summary adds `detected`, `detect_snr_min`,
+`efficiency_eqw_upper`, `main_detected` and `ring_over_box_upper` (wing upper limit /
+main efficiency when the wings are not detected); `ring_over_box` is null whenever either
+side is a non-detection.
+
 ## Node status -- etcd `/mon/psrtrack/<job_id>/s<sid>g<g>` (JSON; tap writes)
 
 ```json

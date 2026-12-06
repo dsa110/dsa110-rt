@@ -91,3 +91,6 @@ psrfold:
     n_pol: 2
     width_snr_min: 15.0               # W_eff = measured on-pulse width at fold S/N >= this, else
                                       # W50 (+) P/nbin (+) tsamp (+) stage-1 smearing (RESULTS 9.11)
+    detect_snr_min: 6.0               # a fold below this S/N is a NON-detection: its S/N is the noise
+                                      # maximum over the DM / P / phase trials, so the efficiency is
+                                      # reported as an upper limit (6 / expected); null = no verdict

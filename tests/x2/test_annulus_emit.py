@@ -70,6 +70,25 @@ def test_gate_veto_reasons_in_order():
     assert g2.verdicts(7, [_bal(_c(20.0, flags=A | W))]) == ["warmup"]
 
 
+def test_gate_width_cap_is_c1s_in_external_samples():
+    """Filter names are tier-relative: tier B's q32 is 64 external samples (33.5 ms), above
+    C1's width cap, so the node gate vetoes it as "wide" (12-06: 64 % of the emitted ring
+    rows); tier A q32 and tier B q16 (32 = 16.8 ms) pass. The default IS C1's cap, so the
+    gate never emits a row that C1 would drop for width."""
+    from dataclasses import replace
+
+    from dsart.x2.search.annulus import AnnulusEmitRules
+    from dsart.x2.search.c1_cycle import C1CycleConfig
+    assert AnnulusEmitRules().max_width_ext == C1CycleConfig().max_width_ext == 32
+    g = _gate()
+    items = [_bal(replace(_c(20.0, m=10, filt="q32"), tier="B", width_ext=64)),
+             _bal(replace(_c(20.0, m=30, filt="q32"), tier="A", width_ext=32)),
+             _bal(replace(_c(20.0, m=50, filt="q16"), tier="B", width_ext=32))]
+    assert g.verdicts(5, items) == ["wide", None, None]
+    assert _gate(max_width_ext=None).verdicts(6, [items[0]]) == [None]
+    assert AnnulusEmitRules().as_dict()["max_width_ext"] == 32
+
+
 def test_gate_dense_dm_cycle():
     """> 6 balanced entries within 0.5x of the DM-cycle's brightest: an RFI-lit DM-cycle
     (all vetoed); a bright source with its row response (unbalanced: E ~ noise) and

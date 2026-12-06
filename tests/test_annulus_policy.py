@@ -160,6 +160,27 @@ def test_fire_gate_own_holdoff_and_rate():
     assert p.counters["fires"] == 3
 
 
+def test_fire_check_consumes_nothing_until_commit():
+    """The ring budget is charged only when the dump goes out (fire_commit): any number of
+    checks that are then suppressed downstream leave the holdoff and the tokens alone."""
+    clk = _Clock()
+    p = AnnulusPolicy(AnnulusPolicyConfig(fires_per_hour=2.0, fire_burst=2.0, holdoff_s=30.0),
+                      clock=clk)
+    for _ in range(5):                                    # e.g. 5 comb-vetoed ring clusters
+        assert p.fire_check() is None
+        clk.t += 1
+    assert p.counters["fires"] == 0 and p.counters["fire_eligible"] == 5
+    p.fire_commit()                                       # the 6th one dumps
+    assert p.counters["fires"] == 1
+    assert p.fire_check() == "holdoff"                    # holdoff starts at the dump
+    clk.t += 31
+    assert p.fire_check() is None
+    p.fire_commit()
+    clk.t += 31
+    assert p.fire_check() == "rate_cap"                   # both tokens spent by real dumps
+    assert p.counters["fire_commit_overdraw"] == 0
+
+
 def test_cluster_position_uses_the_peak_when_an_annulus_member_is_present():
     """Item 6: box-only clusters keep the median; a mixed box + annulus cluster (and an
     annulus-only one) carries the peak member's (l, m)."""
@@ -223,8 +244,10 @@ trigger_classes:
     svc._annulus = AnnulusPolicy(cfg.annulus, clock=clk)
     fired: List[tuple] = []
 
-    async def _fire(stats, members, tc, *, prev_holdoff=None):
+    async def _fire(stats, members, tc, *, prev_holdoff=None, on_fire=None):
         fired.append((stats, list(members), tc.name))
+        if on_fire is not None:                                       # the dump "went out"
+            on_fire()
     svc._fire = _fire
     return svc, clk, fired
 
@@ -287,6 +310,58 @@ def test_coincidencer_vetoes_a_broadband_annulus_impulse(tmp_path):
         await svc._on_batch(_heartbeat(), "hb")
         assert fired == []
         assert svc._annulus.counters["vetoed_broadband"] >= 1
+    asyncio.run(run())
+
+
+def test_ring_budget_is_charged_only_when_the_dump_goes_out(tmp_path):
+    """Through the REAL ``_fire``: an annulus-only cluster that the cluster-rate limiter or
+    the dumps gate suppresses leaves the ring's tokens and holdoff alone (until 12-06 the
+    fire gate consumed them before those checks); the cluster that dumps is charged once."""
+    import types
+
+    from dsart.services.coincidencer import CoincidencerConfig, CoincidencerService
+    crit = tmp_path / "c.yaml"
+    crit.write_text("""
+trigger_classes:
+  - name: ringdump
+    require:
+      n_events_min: 1
+      snr_max_min: 10.0
+    action: dump_all_gpus
+    holdoff_s: 30.0
+""")
+    cfg = CoincidencerConfig(
+        bind_host="127.0.0.1", bind_port=0, window_s=30.0,
+        csv_dir_c1=tmp_path / "c1", csv_dir_c2=tmp_path / "c2",
+        event_archive_root=tmp_path / "events", trigger_criteria_path=crit,
+        name_allocator_offline=True, gal_dm_poll_interval_s=60.0, startup_grace_s=0.0,
+    )
+    svc = CoincidencerService(config=cfg, mon_store=_StubStore(), broadcaster=_NoopBroadcaster())
+    clk = _Clock()
+    svc._annulus = AnnulusPolicy(cfg.annulus, clock=clk)
+    gate = types.SimpleNamespace(on=True)
+    svc._dumps_gate = types.SimpleNamespace(enabled=lambda: gate.on, read_count=0, fail_count=0)
+
+    async def run():
+        # an RFI storm (cluster rate over the cap): no dump, no ring charge
+        svc._cluster_rate.exceeded = lambda: True
+        await svc._decide_annulus_cluster([_e(20.0, node=2, l=0.03)], None)
+        assert svc._counters["dumps_cluster_rate_limited"] == 1
+        assert svc._annulus.counters["fires"] == 0
+        # dumps disabled: same
+        svc._cluster_rate.exceeded = lambda: False
+        gate.on = False
+        await svc._decide_annulus_cluster([_e(20.0, node=2, l=0.06)], None)
+        assert svc._counters["triggers_suppressed"] == 1
+        assert svc._annulus.counters["fires"] == 0
+        assert svc._annulus.fire_check() is None                    # no holdoff started
+        # the dump that goes out is charged exactly once
+        gate.on = True
+        await svc._decide_annulus_cluster([_e(20.0, node=2, l=0.09)], None)
+        assert svc._counters["triggers_dump"] == 1
+        assert svc._annulus.counters["fires"] == 1
+        assert svc._annulus.fire_check() == "holdoff"
+        assert svc._mon_counters()["annulus_fires"] == 1
     asyncio.run(run())
 
 

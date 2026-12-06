@@ -445,6 +445,18 @@ def test_source_styles_read_in_greyscale():
     assert len({st[k]["hatch"] for k in st}) == len(st)     # and distinct patterns
 
 
+def test_plot_header_says_not_detected_with_the_upper_limit():
+    arrays, meta = P.synthetic_fold()
+    fig = P.figure_fold(arrays, dict(meta, snr=4.6, snr_expected=7.0, efficiency=0.657,
+                                     detected=False, detect_snr_min=6.0,
+                                     efficiency_upper=6.0 / 7.0))
+    assert _texts(fig, "snr-label") == ["S/N  ·  not detected (< 6)"]
+    assert _texts(fig, "eff-value") == ["< 0.86"]
+    fig = P.figure_fold(arrays, dict(meta, snr=15.9, snr_expected=10.5, efficiency=None,
+                                     detected=True))
+    assert _texts(fig, "snr-label") == ["S/N"] and _texts(fig, "eff-value") == ["1.51"]
+
+
 def test_box_fold_renders_as_before_plus_a_tag(tmp_path):
     arrays, meta = P.synthetic_fold()                       # a pre-x2/fu-psr fold.npz
     fig = P.figure_fold(arrays, meta)
@@ -562,6 +574,72 @@ def test_wing_fold_drops_the_main_window(tmp_path):
     # the expectation counts the wings' blocks only
     full = _fold(tmp_path, tmp_path / "all", segments=segs, gain_track=gt, snr_expected_fn=fn)
     assert r["snr_expected"] < 0.9 * full["snr_expected"]
+
+
+def test_detection_verdict_and_upper_limits():
+    d = F.detection(4.6, 7.0, 6.4, 6.0)                       # J0611+1436 on 12-06
+    assert d["detected"] is False and d["detect_snr_min"] == 6.0
+    assert d["efficiency_upper"] == pytest.approx(6.0 / 7.0)
+    assert d["efficiency_eqw_upper"] == pytest.approx(6.0 / 6.4)
+    d = F.detection(15.9, 10.5, 10.0, 6.0)                    # B0656+14 on 12-06
+    assert d["detected"] is True and d["efficiency_upper"] is None
+    assert F.detection(4.0, 7.0, None, None)["detected"] is None          # no threshold
+    assert F.detection(float("nan"), 7.0, None, 6.0)["detected"] is None
+    assert F.detection(5.0, None, None, 6.0) == dict(
+        detect_snr_min=6.0, detected=False, efficiency_upper=None, efficiency_eqw_upper=None)
+
+
+def test_fold_reports_the_verdict(tmp_path):
+    """fold_file carries meta's detect_snr_min into result.json: pure noise is a
+    non-detection with an efficiency upper limit, a pulsar a detection."""
+    gt = None
+
+    def fn(g, dt, v):
+        return 7.0
+    for amp, seed, det in ((0.0, 7, False), (0.06, 4, True)):
+        d = tmp_path / f"a{amp}"
+        d.mkdir()
+        hdr = F.synth_fil(d / "beam.fil", p0_s=P0, dm=DM, nsamp=60_000, tsamp=TS, nchan=NCH,
+                          amp=amp, duty=0.02, seed=seed)
+        F.synth_par(d / "psr.par", p0_s=P0, dm=DM)
+        gt = np.array([[hdr["tstart"], 1.0], [hdr["tstart"] + 60_000 * TS / 86400.0, 1.0]])
+        r = _fold(d, d / "out", gain_track=gt, snr_expected_fn=fn,
+                  meta=dict(detect_snr_min=6.0))
+        assert r["detected"] is det and r["detect_snr_min"] == 6.0
+        rj = json.loads((d / "out" / "result.json").read_text())
+        assert rj["detected"] is det
+        if det:
+            assert r["snr"] >= 6.0 and r["efficiency_upper"] is None
+        else:
+            assert r["snr"] < 6.0 and r["efficiency_upper"] == pytest.approx(6.0 / r["snr_expected"])
+            assert r["efficiency"] == pytest.approx(r["snr"] / r["snr_expected"])   # raw kept
+
+
+def test_nd_and_wing_notes_and_wing_upper_limit(tmp_path):
+    nd = SV.PsrFoldService._nd_note(dict(detected=False, snr=4.6, detect_snr_min=6.0,
+                                         efficiency_upper=6.0 / 7.0))
+    assert nd == "NOT DETECTED: S/N 4.6 < 6 (efficiency < 0.86); "
+    assert SV.PsrFoldService._nd_note(dict(detected=True, snr=15.9)) == ""
+    assert SV.PsrFoldService._nd_note(dict(snr=4.0)) == ""            # no verdict (old fold)
+    cfg = SV.load_config(None)
+    assert cfg["expected"]["detect_snr_min"] == 6.0
+    cfg["fold"]["plot"] = False
+    svc = SV.PsrFoldService(cfg, etcd=None, db=None, catalog_fn=lambda d: [], plan=_plan(),
+                            start_worker=False)
+    wing = dict(snr=4.1, snr_expected=18.0, snr_expected_eqw=16.5, efficiency=0.23,
+                efficiency_eqw=0.25, detected=False, detect_snr_min=6.0,
+                efficiency_eqw_upper=6.0 / 16.5, sources={"ring": {"duration_s": 640.0}})
+    svc._fold_fn = lambda *a, **k: dict(wing)
+    main = dict(efficiency_eqw=0.8, detected=True, w_eff_ms=3.0)
+    w = svc._fold_wings(tmp_path, tmp_path / "psr.par", {}, {}, [1.0, 2.0], None, main, "J_W")
+    assert w["ring_over_box"] is None and w["detected"] is False
+    assert w["ring_over_box_upper"] == pytest.approx((6.0 / 16.5) / 0.8)
+    note = svc._wing_note(w)
+    assert note.startswith("WINGS: ring NOT DETECTED, S/N 4.1 < 6") and "ring/box < 0.45" in note
+    # a main window that is itself a non-detection: no ratio either way
+    w = svc._fold_wings(tmp_path, tmp_path / "psr.par", {}, {}, [1.0, 2.0], None,
+                        dict(main, detected=False), "J_W")
+    assert w["ring_over_box"] is None and w["ring_over_box_upper"] is None
 
 
 def test_fold_product_folds_the_main_window_and_the_wings_apart(tmp_path):

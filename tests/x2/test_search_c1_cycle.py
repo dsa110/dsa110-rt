@@ -81,6 +81,41 @@ def test_governor_tokens_go_to_the_brightest_escape_across_dms():
     assert pool.counters["escape_throttled"] == 2
 
 
+def test_annulus_counters_follow_ring_rows_through_c1():
+    """The fan-beam annulus rows' path through C1 is counted (published on the compute key):
+    in -> per-cycle cap -> width cap (tier B q32 = 64 T_ext > 32) / escape -> metering ->
+    out; box rows never touch the annulus counters."""
+    from dataclasses import replace
+
+    from dsart.x2.search.candidates import ANNULUS_FLAG
+    from dsart.x2.search.service import C1_WIDTH_ANNULUS_MON, _c1_width_annulus_mon
+
+    rng = np.random.default_rng(5)
+    A = lambda c: replace(c, flags=int(c.flags) | ANNULUS_FLAG)   # noqa: E731
+    pool = C1CyclePool(C1CycleConfig(noise_color_strength=None, dm_width_floor_frac=None,
+                                     max_annulus_per_cycle=2))
+    # cycle 1: a wide (64 T_ext) ring row and a narrow one, plus a box row
+    c1 = [A(_cand(rng, 16, "B", 15.0, 64, 100, l=10)), A(_cand(rng, 2, "A", 13.0, 8, 100, l=20)),
+          _cand(rng, 1, "A", 30.0, 64, 100, l=30)]
+    kept, _ = pool.filter(c1, now_s=0.0)
+    c = pool.counters
+    assert (c["annulus_in"], c["annulus_dropped_width"], c["annulus_out"]) == (2, 1, 1)
+    assert c["dropped_width"] == 1 and c["width_escaped"] == 1      # the box row escaped
+    assert c["annulus_width_escaped"] == 0
+    # cycle 2: three ring rows -> the per-cycle cap keeps the 2 brightest; a wide bright one
+    # escapes (>= 20 sigma) while the governor has a token
+    c2 = [A(_cand(rng, 16, "B", 25.0, 64, 200, l=40)), A(_cand(rng, 3, "A", 14.0, 4, 200, l=50)),
+          A(_cand(rng, 3, "A", 12.5, 4, 200, l=60))]
+    pool.filter(c2, now_s=1.0)
+    assert c["annulus_in"] == 5 and c["dropped_annulus_cap"] == 1
+    assert c["annulus_width_escaped"] == 1 and c["annulus_out"] == 3
+    assert (c["annulus_dropped_throttled"], c["annulus_dropped_meter"]) == (0, 0)
+    mon = _c1_width_annulus_mon(pool)
+    assert set(mon) == {k for k, _ in C1_WIDTH_ANNULUS_MON}
+    assert mon["c1_annulus_rows_total"] == 3 and mon["c1_annulus_dropped_width_total"] == 1
+    assert _c1_width_annulus_mon(None) == {k: 0 for k, _ in C1_WIDTH_ANNULUS_MON}
+
+
 def test_tier_b_units_in_derate_and_floor():
     """Tier-B candidates are judged in their own 1.048576 ms samples:
     the same physical width/DM keeps the same factor as at 1x."""

@@ -17,9 +17,9 @@
         <a class="psr-small" href="/pulsars">← all pulsars</a>
     </div>
     <div class="psr-grid">
-        <div class="psr-stat"><div class="k">S/N</div><div class="v">{{ v.snr }}</div></div>
+        <div class="psr-stat"><div class="k">S/N</div><div class="v">{{ v.snr }}{% if v.nd %} <span class="psr-nd" id="psr-nd" title="{{ v.nd_title }}">not detected</span>{% endif %}</div></div>
         <div class="psr-stat"><div class="k">expected S/N</div><div class="v">{{ v.snr_expected }}</div></div>
-        <div class="psr-stat"><div class="k">efficiency</div><div class="v">{{ v.efficiency }}</div></div>
+        <div class="psr-stat"{% if v.nd %} title="{{ v.nd_title }}"{% endif %}><div class="k">efficiency{% if v.nd %} (upper limit){% endif %}</div><div class="v">{{ v.efficiency }}</div></div>
         <div class="psr-stat"><div class="k">DM (cat.)</div><div class="v">{{ v.dm }}</div></div>
         <div class="psr-stat"><div class="k">P0 (ms)</div><div class="v">{{ v.p0_ms }}</div></div>
         <div class="psr-stat"><div class="k">S1400 (mJy)</div><div class="v">{{ v.s1400 }}</div></div>
@@ -40,7 +40,7 @@
         <p class="psr-small">wing fold failed: {{ beam.wings.error }}</p>
         {% else %}
         <div class="psr-grid">
-            <div class="psr-stat"><div class="k">wing S/N</div><div class="v">{{ beam.wings.snr }}</div></div>
+            <div class="psr-stat"><div class="k">wing S/N</div><div class="v">{{ beam.wings.snr }}{% if beam.wings.nd %} <span class="psr-nd" title="{{ beam.wings.nd_title }}">not detected</span>{% endif %}</div></div>
             <div class="psr-stat" title="equal-weight expected S/N (the fold weights samples equally) with the ring response map and the main fold's pulse width"><div class="k">expected</div><div class="v">{{ beam.wings.snr_expected }}</div></div>
             <div class="psr-stat"><div class="k">efficiency</div><div class="v">{{ beam.wings.efficiency }}</div></div>
             <div class="psr-stat" title="the main (box) fold's efficiency against the same equal-weight expectation"><div class="k">box efficiency</div><div class="v">{{ beam.wings.box_efficiency }}</div></div>

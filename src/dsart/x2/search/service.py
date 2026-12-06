@@ -538,6 +538,29 @@ def _kbring_mon(svc: OwnerService) -> dict:
     return dict(owner_kernel=ok.label(), owner_id=owner_id, overlap=overlap, annulus=annulus)
 
 
+#: compute-key field -> C1CyclePool counter: the width cap / escape governor for every row,
+#: and the fan-beam annulus rows' path through C1 (in -> per-cycle cap -> width cap ->
+#: escape governor -> metering -> out = sent to C2). Flat scalars (the Influx pusher keeps
+#: scalars only); a pool without a counter reads 0.
+C1_WIDTH_ANNULUS_MON = (
+    ("c1_cands_dropped_width_total", "dropped_width"),
+    ("c1_cands_width_escaped_total", "width_escaped"),
+    ("c1_cands_escape_throttled_total", "escape_throttled"),
+    ("c1_annulus_in_total", "annulus_in"),
+    ("c1_annulus_dropped_cap_total", "dropped_annulus_cap"),
+    ("c1_annulus_dropped_width_total", "annulus_dropped_width"),
+    ("c1_annulus_width_escaped_total", "annulus_width_escaped"),
+    ("c1_annulus_dropped_throttled_total", "annulus_dropped_throttled"),
+    ("c1_annulus_dropped_meter_total", "annulus_dropped_meter"),
+    ("c1_annulus_rows_total", "annulus_out"),
+)
+
+
+def _c1_width_annulus_mon(pool) -> dict:
+    cnt = getattr(pool, "counters", None) or {}
+    return {k: int(cnt.get(c, 0)) for k, c in C1_WIDTH_ANNULUS_MON}
+
+
 def mon_payloads(svc: OwnerService, *, opoint: str) -> Dict[str, dict]:
     """``{etcd key: payload}`` for WS-D's D11 keys (``cn`` = search_node_id)."""
     eng, m = svc.eng, svc.mon
@@ -563,6 +586,7 @@ def mon_payloads(svc: OwnerService, *, opoint: str) -> Dict[str, dict]:
         c1_cands_dropped_color_total=(svc.c1.counters["dropped_color"] if svc.c1 else 0),
         c1_cands_dropped_dmfloor_total=(svc.c1.counters["dropped_dmfloor"] if svc.c1 else 0),
         c1_cands_dropped_meter_total=(svc.c1.counters["dropped_meter"] if svc.c1 else 0),
+        **_c1_width_annulus_mon(svc.c1),
         pattern_build_ok=int(all(v.get("ok") for v in eng.build_status.values())),
         pattern_id=str(next(iter(eng.build_status.values()), {}).get("pattern_id", "")),
         plan_id=plan.plan_id, ts_wall_unix=now)

@@ -55,12 +55,12 @@
             <td class="num">{{ p.dm }}</td>
             <td class="num">{{ p.p0_ms }}</td>
             <td class="num">{{ p.s1400 }}</td>
-            <td class="num">{{ p.n_obs }}{% if p.n_folded < p.n_obs %} <span class="psr-small">({{ p.n_obs - p.n_folded }} not folded)</span>{% endif %}</td>
+            <td class="num">{{ p.n_obs }}{% if p.n_folded < p.n_obs %} <span class="psr-small">({{ p.n_obs - p.n_folded }} not folded)</span>{% endif %}{% if p.n_folded %} <span class="psr-small" title="folds at S/N &ge; {{ detect_snr_min }} / folds">· {{ p.n_detected }}/{{ p.n_folded }} detected</span>{% endif %}</td>
             <td>{% for k, n in p.beams %}<span class="psr-beam {{ k }}">{{ k }}{% if p.beams|length > 1 or n > 1 %} {{ n }}{% endif %}</span> {% endfor %}</td>
             <td class="mono">{{ p.last_utc }}{% if p.last_state != 'folded' %} <span class="psr-state {{ p.last_state_cls }}">{{ p.last_state }}</span>{% endif %}</td>
-            <td class="num">{{ p.last_snr }}</td>
+            <td class="num">{{ p.last_snr }}{% if p.last_nd %} <span class="psr-nd" title="{{ p.last_nd_title }}">n.d.</span>{% endif %}</td>
             <td class="num">{{ p.last_snr_expected }}</td>
-            <td class="num">{{ p.last_efficiency }}</td>
+            <td class="num"{% if p.last_nd %} title="{{ p.last_nd_title }}"{% endif %}>{{ p.last_efficiency }}</td>
             <td class="num">{{ p.best_snr }}</td>
         </tr>
         {% endfor %}

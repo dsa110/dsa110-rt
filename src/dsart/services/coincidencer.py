@@ -1975,7 +1975,10 @@ class CoincidencerService:
         """An annulus-only cluster after its hold: the broadband veto, the
         trigger criteria, then the annulus fire cap (own holdoff + rate) -- an
         annulus-only cluster never consumes a trigger class's holdoff, so it
-        cannot block a box trigger. Never raises."""
+        cannot block a box trigger. The cap is only CHECKED here; ``_fire``
+        charges it (``on_fire``) once the dump actually goes out, so a cluster
+        that the sidereal / DM-comb vetoes or the rate limits suppress does not
+        burn the ring's budget. Never raises."""
         try:
             stats = compute_stats(members, gal_dm_max_los=gal_dm)
             self._counters["components_evaluated"] += 1
@@ -1994,7 +1997,7 @@ class CoincidencerService:
                 return
             prev = snap.get(tc.holdoff_key)
             self._criteria.restore_last_fired_at(tc.holdoff_key, prev)
-            cap = self._annulus.fire_gate()
+            cap = self._annulus.fire_check()
             if cap is not None:
                 _LOG.info(
                     "WOULD-FIRE class=%s n=%d snr_max=%.2f dm_med=%.2f "
@@ -2008,7 +2011,8 @@ class CoincidencerService:
             )
             _LOG.exception("annulus cluster decision failed (ignored)")
             return
-        await self._fire(stats, members, tc, prev_holdoff=prev)
+        await self._fire(stats, members, tc, prev_holdoff=prev,
+                         on_fire=self._annulus.fire_commit)
         self._criteria.restore_last_fired_at(tc.holdoff_key, prev)
 
     def _dm_comb_vetoed(self, stats: ClusterStats) -> bool:
@@ -2050,8 +2054,14 @@ class CoincidencerService:
         trigger_class,
         *,
         prev_holdoff: Optional[float] = None,
+        on_fire: Optional[Callable[[], None]] = None,
     ) -> None:
         """Dispatch on the trigger-class action.
+
+        ``on_fire`` (annulus-only clusters: ``AnnulusPolicy.fire_commit``) is
+        called exactly when a dump broadcast goes out -- after the mute, startup
+        grace, dedupe, sidereal and DM-comb vetoes, the cluster-rate limiter,
+        the dumps gate and the dump-rate cap -- and never for ``log_only``.
 
         ``prev_holdoff`` is the per-class ``last_fired_at`` snapshot
         captured before :meth:`CriteriaEvaluator.evaluate` advanced it.
@@ -2270,6 +2280,11 @@ class CoincidencerService:
                 )
                 return
             self._record_dump_fire()
+            if on_fire is not None:
+                try:
+                    on_fire()
+                except Exception:  # noqa: BLE001 -- accounting must not stop a dump
+                    _LOG.exception("on_fire callback failed (ignored)")
             if self._config.dedupe_fired_clusters:
                 self._remember_dumped(members)
 

@@ -405,6 +405,8 @@ def test_mon_payload_gridkern_fields():
     for f in ("gpu_duty", "cycle_ms_p50", "cycle_ms_p99", "host_ms_p99", "pattern_id",
               "lag_recovery_seeks_total"):
         assert f in comp                                  # existing keys kept
+    for f, _c in xs.C1_WIDTH_ANNULUS_MON:                 # C1 width cap + annulus path, flat
+        assert isinstance(comp[f], int)
     assert comp["owner_kernel"] == "nearest"
     csr = next(iter(svc.eng.states.values())).inp.csr
     assert comp["owner_id"] == csr.pattern_id             # nearest: the CSR's own id

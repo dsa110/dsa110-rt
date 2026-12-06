@@ -70,7 +70,8 @@ Emit gate (:class:`AnnulusEmitRules`, :class:`AnnulusEmitGate`; evaluated in BOT
 the shadow JSONL carries ``emit`` / ``veto`` per record and :meth:`AnnulusEngine.status` the
 would-emit counters). The decode / log threshold stays the C1 base (9.55); a candidate is
 emitted only if it is not a ghost, not NOISE_WARMUP, not PARTIAL_FANIN (valid fraction below
-``min_valid_fraction``), S >= 12, not the q64 filter, both arms carry >= 0.5 of their
+``min_valid_fraction``), S >= 12, not the q64 filter and no wider than C1's width cap
+(``max_width_ext`` 32 external samples = 16.8 ms: tier B's q32 is 33.5 ms), both arms carry >= 0.5 of their
 point-source share (``E >= 0.5 aw S``, ``N >= 0.5 bw S``), and its DM-cycle / half-cycle /
 column is not RFI-like: > 6 balanced entries within 0.5x of the DM-cycle's brightest
 (``dense``), balanced entries within 0.5x of the brightest in >= 2 of the half's coarse DMs
@@ -1360,6 +1361,13 @@ class AnnulusEmitRules:
     threshold: float = 12.0              # annulus emit S/N (decode / log stay at the C1 base)
     min_valid_fraction: float = 1.0      # PARTIAL_FANIN below this -> never emitted
     exclude_filters: tuple = ("q64",)    # 33.5 / 67 ms: wider than any extragalactic C2 class
+    #: widest emitted filter in EXTERNAL samples (2x: 524.288 us) = C1's width cap
+    #: (``C1CycleConfig.max_width_ext``, 32 = 16.8 ms). Filter names are tier-relative: tier B
+    #: (1.048576 ms) q32 is 64 external samples = 33.5 ms, which the q64-only exclusion let
+    #: through. On 12-06 05:40-16:43 those were 316 of the 490 emitted ring rows (64 %); C1
+    #: dropped them (or, >= 20 sigma, escaped them to C2 where no extragalactic class takes
+    #: > 16.8 ms) after they had taken the cycle's 2 annulus slots. None = no width rule.
+    max_width_ext: Optional[int] = 32
     arm_min_share: float = 0.5           # E >= f aw S and N >= f bw S ("balanced")
     dense_max: int = 6                   # > this many balanced entries in a DM-cycle ...
     dense_frac: float = 0.5              # ... counting those >= frac x its brightest
@@ -1469,7 +1477,8 @@ class AnnulusEmitGate:
                 why = "partial"
             elif float(c.snr) < r.threshold:
                 why = "threshold"
-            elif c.filt in r.exclude_filters:
+            elif c.filt in r.exclude_filters or (
+                    r.max_width_ext is not None and int(c.width_ext) > int(r.max_width_ext)):
                 why = "wide"
             elif not b:
                 why = "arm_balance"

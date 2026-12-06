@@ -19,9 +19,9 @@
         <td class="num">{{ r.p0_ms }}</td>
         <td class="num">{{ r.s1400 }}</td>
         <td><span class="psr-state {{ r.state_cls }}">{{ r.state }}</span></td>
-        <td class="num">{{ r.snr }}</td>
+        <td class="num">{{ r.snr }}{% if r.nd %} <span class="psr-nd" title="{{ r.nd_title }}">n.d.</span>{% endif %}</td>
         <td class="num">{{ r.snr_expected }}</td>
-        <td class="num">{{ r.efficiency }}</td>
+        <td class="num"{% if r.nd %} title="{{ r.nd_title }}"{% endif %}>{{ r.efficiency }}</td>
         <td class="num">{{ r.tobs }}</td>
         <td><a href="/pulsars/{{ r.job_id|urlencode }}">details</a></td>
     </tr>

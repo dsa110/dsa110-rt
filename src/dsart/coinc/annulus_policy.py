@@ -17,11 +17,18 @@ that are annulus-only, so box candidates and box-only clusters are never touched
   the cluster's peak with S/N >= 0.5 x its peak, from >= 3 search halves or spanning
   > 300 pc/cc, are a broadband impulse (a real burst lights one coarse DM, i.e. one half,
   two at a boundary); annulus-only clusters are then vetoed for ``broadband_tail_s`` (30 s).
-* **fire cap** (:meth:`fire_gate`): annulus-only clusters never consume a trigger class's
-  holdoff (they cannot block a box trigger); instead they have their own 30 s holdoff and a
-  token bucket of ``fires_per_hour`` (2/h, burst 2). Measured on the 2026-12-05 shadow
-  JSONL (3.57 fleet-hours) with the node gate + the vetoes above + the 2x criteria: 1.1
-  annulus-only triggers/h, so the cap binds only in floods.
+* **fire cap** (:meth:`fire_check` / :meth:`fire_commit`): annulus-only clusters never
+  consume a trigger class's holdoff (they cannot block a box trigger); instead they have
+  their own 30 s holdoff and a token bucket of ``fires_per_hour`` (2/h, burst 2). Measured
+  on the 2026-12-05 shadow JSONL (3.57 fleet-hours) with the node gate + the vetoes above +
+  the 2x criteria: 1.1 annulus-only triggers/h, so the cap binds only in floods.
+  The check consumes nothing; the token and the holdoff are charged only when the dump
+  actually goes out (the coincidencer calls :meth:`fire_commit` from ``_fire`` after the
+  sidereal / DM-comb vetoes, the cluster-rate limiter, the dumps gate and the dump-rate
+  cap). Until 2026-12-06 one call did both BEFORE those suppressions, so comb-vetoed and
+  rate-limited ring clusters burned the ring's 2/h budget and holdoff (``fires`` counted 3
+  on 12-06 05:40-15:40 with zero ring dumps). ``fire_eligible`` counts clusters that passed
+  the check; ``fires`` counts ring dumps.
 
 All state is in-process; :attr:`AnnulusPolicy.counters` feeds ``/mon/c2``.
 """
@@ -103,10 +110,18 @@ class _Bucket:
         self.tokens = float(burst)
         self.t: Optional[float] = None
 
-    def take(self, now: float) -> bool:
+    def _refill(self, now: float) -> None:
         if self.t is not None:
             self.tokens = min(self.burst, self.tokens + max(0.0, now - self.t) * self.rate)
         self.t = now
+
+    def available(self, now: float) -> bool:
+        """A token could be taken now (nothing is taken)."""
+        self._refill(now)
+        return self.tokens >= 1.0
+
+    def take(self, now: float) -> bool:
+        self._refill(now)
         if self.tokens >= 1.0:
             self.tokens -= 1.0
             return True
@@ -243,18 +258,38 @@ class AnnulusPolicy:
             return "broadband_tail"
         return None
 
-    def fire_gate(self) -> Optional[str]:
-        """Consume a fire: None if allowed, else ``"holdoff"`` / ``"rate_cap"``."""
+    def fire_check(self) -> Optional[str]:
+        """May an annulus-only cluster fire now? None if so, else ``"holdoff"`` /
+        ``"rate_cap"`` (counted). Consumes nothing: :meth:`fire_commit` charges the fire
+        once the dump has actually gone out, so a cluster that C2's later vetoes / rate
+        limits suppress leaves the ring's budget and holdoff untouched."""
         now = self._clock()
         if self._last_fire is not None and now - self._last_fire < self.config.holdoff_s:
             self.counters["fire_holdoff"] += 1
             return "holdoff"
-        if not self._fire_bucket.take(now):
+        if not self._fire_bucket.available(now):
             self.counters["fire_rate_capped"] += 1
             return "rate_cap"
-        self._last_fire = now
-        self.counters["fires"] += 1
+        self.counters["fire_eligible"] += 1
         return None
+
+    def fire_commit(self) -> None:
+        """Charge one fire (a ring dump went out): start the holdoff and take a token.
+        The coincidencer's check -> commit has no ``await`` in between, so the token taken
+        here is the one :meth:`fire_check` saw; an empty bucket is counted, never raised."""
+        now = self._clock()
+        self._last_fire = now
+        if not self._fire_bucket.take(now):
+            self.counters["fire_commit_overdraw"] += 1
+        self.counters["fires"] += 1
+
+    def fire_gate(self) -> Optional[str]:
+        """:meth:`fire_check` then, if allowed, :meth:`fire_commit` (for a caller whose
+        fire cannot be suppressed afterwards)."""
+        why = self.fire_check()
+        if why is None:
+            self.fire_commit()
+        return why
 
     def snapshot(self) -> Dict[str, Any]:
         out: Dict[str, Any] = dict(self.counters)

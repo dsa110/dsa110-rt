@@ -68,9 +68,15 @@ class C1CyclePool:
         self.cfg = cfg
         self.gov = WideEscapeGovernor(cfg.escape_per_block, cfg.escape_burst,
                                       cfg.escape_refill_s)
+        # annulus_* (ANNULUS_FLAG rows only): annulus_in / dropped_annulus_cap at step 2b;
+        # annulus_dropped_width (over the width cap, not escaped), annulus_width_escaped
+        # (over it but >= the escape S/N, before the governor), annulus_dropped_throttled
+        # (escapes the governor refused), annulus_dropped_meter, annulus_out (sent to C2)
         self.counters = dict(dropped_color=0, dropped_dmfloor=0, dropped_width=0,
                              width_escaped=0, escape_throttled=0, dropped_meter=0, cycles=0,
-                             annulus_in=0, dropped_annulus_cap=0)
+                             annulus_in=0, dropped_annulus_cap=0, annulus_dropped_width=0,
+                             annulus_width_escaped=0, annulus_dropped_throttled=0,
+                             annulus_dropped_meter=0, annulus_out=0)
         # (dm, width_ext, tier) -> (applied de-rate, passes the DM floor): both are pure
         # functions of the key and cfg, evaluated per candidate before (RESULTS §9 item 13)
         self._per_key: Dict[tuple, tuple] = {}
@@ -164,6 +170,10 @@ class C1CyclePool:
             by_d.setdefault(int(c.d), []).append(lg)
         groups = [(d, by_d[d]) for d in sorted(by_d)] or [(-1, [])]
         now = float(now_s)
+        ann_ids = {id(lg) for lg, c in zip(legacy, cands) if int(c.flags) & ANNULUS_FLAG}
+
+        def n_ann(rows) -> int:
+            return sum(1 for r in rows if id(r) in ann_ids) if ann_ids else 0
 
         def chain(pooled: list) -> list:
             mw = cfg.max_width_ext
@@ -175,16 +185,22 @@ class C1CyclePool:
                            and esc is not None and float(c.snr) >= esc]
                 cnt["dropped_width"] += len(pooled) - len(narrow) - len(escapes)
                 cnt["width_escaped"] += len(escapes)
+                a_esc = n_ann(escapes)
+                cnt["annulus_dropped_width"] += n_ann(pooled) - n_ann(narrow) - a_esc
+                cnt["annulus_width_escaped"] += a_esc
                 if escapes:
                     admitted, n_thr = self.gov.admit(escapes, now)
                     cnt["escape_throttled"] += n_thr
+                    cnt["annulus_dropped_throttled"] += a_esc - n_ann(admitted)
                     escapes = admitted
                 pooled = narrow + escapes
             kept, n_met = meter_candidates(pooled, cfg.max_candidates_per_cycle,
                                            always_keep_predicate=cal_probe_predicate,
                                            snr_protected_slots=int(cfg.snr_protected_slots))
             cnt["dropped_meter"] += n_met
+            cnt["annulus_dropped_meter"] += n_ann(pooled) - n_ann(kept)
             return list(kept)
 
         kept_l = [c for _d, surv in pool_cycle(groups, chain) for c in surv]
+        cnt["annulus_out"] += n_ann(kept_l)
         return [back[id(lg)] for lg in kept_l], list(kept_l)
