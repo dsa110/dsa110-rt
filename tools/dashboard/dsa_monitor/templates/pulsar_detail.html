@@ -36,6 +36,12 @@
     {% endif %}
 </div>
 
+{% if snr_time_ok %}
+<div class="plot-card">
+    <a href="/pulsars/snr_time/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/snr_time/{{ v.job_id|urlencode }}.png" alt="S/N vs time across the transit of {{ v.psr }}"></a>
+</div>
+{% endif %}
+
 {% if ppdot_ok %}
 <div class="plot-card">
     <a href="/pulsars/ppdot/{{ v.job_id|urlencode }}.png"><img class="psr-fig psr-fig-ppdot" src="/pulsars/ppdot/{{ v.job_id|urlencode }}.png" alt="P–Ṗ optimisation for {{ v.psr }}"></a>

@@ -187,6 +187,66 @@ def test_par_file_and_ppdot_figure(client, env_tree):
         "/pulsars/history/" + quote(sched["psr"], safe="")).get_data(as_text=True)
 
 
+def test_snr_time_figure_route_and_cache(client, env_tree, monkeypatch):
+    import psrfold_pages
+    from dsart.x2.psr import snr_time as ST
+
+    root, rows = env_tree
+    folded = next(r for r in rows if r["psr"] == "B1933+16")
+    q = quote(folded["job_id"], safe="")
+    html = client.get("/pulsars/" + q).get_data(as_text=True)
+    assert f'src="/pulsars/snr_time/{q}.png"' in html
+    calls = []
+    real = ST.compute
+    monkeypatch.setattr(ST, "compute", lambda *a, **k: calls.append(a) or real(*a, **k))
+    psrfold_pages._SNR_TIME_CACHE.clear()
+    for _ in range(2):
+        r = client.get(f"/pulsars/snr_time/{q}.png")
+        assert r.status_code == 200 and r.mimetype == "image/png" and r.data.startswith(PNG)
+    assert len(calls) == 1                                  # second request: from the cache
+    # no fold.npz (scheduled), unknown job: 404 and no figure on the page
+    sched = next(r for r in rows if r["state"] == "scheduled")
+    sq = quote(sched["job_id"], safe="")
+    assert client.get(f"/pulsars/snr_time/{sq}.png").status_code == 404
+    assert "/pulsars/snr_time/" not in client.get("/pulsars/" + sq).get_data(as_text=True)
+    assert client.get("/pulsars/snr_time/nope.png").status_code == 404
+
+
+def test_snr_time_uses_the_job_track(client, tmp_path, monkeypatch):
+    import json
+
+    import psrfold_pages
+    import psrfold_synth
+    from dsart.x2.psr import plot as P
+    from dsart.x2.psr import snr_time as ST
+
+    arrays, meta = P.synthetic_fold(psr="J1935+1616", job_id="J1935+1616_t", nsub=20,
+                                    tobs_s=600.0, snr_expected=55.0, seed=2)
+    jdir = tmp_path / "20261205" / "J1935+1616_t"
+    P.write_fold_npz(str(jdir / "fold.npz"), arrays, meta)
+    mt = meta["mjd_transit"]
+    spec = {"track": [[mt - 0.004, -0.015, 0.002], [mt, 0.0, 0.002], [mt + 0.004, 0.015, 0.002]]}
+    con = sqlite3.connect(tmp_path / "psrfold.sqlite")
+    con.execute(psrfold_synth.SCHEMA)
+    con.execute("CREATE TABLE jobs (job_id TEXT PRIMARY KEY, spec_json TEXT)")
+    con.execute("INSERT INTO transits (job_id, psr, state, result_path) VALUES (?,?,?,?)",
+                ("J1935+1616_t", "J1935+1616", "folded", str(jdir / "result.json")))
+    con.execute("INSERT INTO jobs VALUES (?, ?)", ("J1935+1616_t", json.dumps(spec)))
+    con.commit()
+    con.close()
+    monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
+    monkeypatch.delenv("DSA_PSRFOLD_DB", raising=False)
+    seen = []
+    real = ST.render_png
+    monkeypatch.setattr(ST, "render_png", lambda d, **k: seen.append(d) or real(d, **k))
+    psrfold_pages._SNR_TIME_CACHE.clear()
+    r = client.get("/pulsars/snr_time/J1935%2B1616_t.png")
+    assert r.status_code == 200 and r.data.startswith(PNG)
+    d = seen[-1]
+    assert d["track_source"] == "job track" and d["exp_cum"][-1] == pytest.approx(55.0)
+    assert d["nsub"] == 20 and d["exp_sub"][10] > d["exp_sub"][0]   # the beam peaks mid-track
+
+
 def test_index_has_no_tagline(client, env_tree):
     html = client.get("/pulsars").get_data(as_text=True)
     assert "folded from the 2x search" not in html

@@ -1,0 +1,430 @@
+"""S/N vs time across one folded pulsar transit (dashboard ``/pulsars/snr_time/<job_id>.png``).
+
+Built from the fold's own products only -- ``fold.npz`` (CONTRACT.md), never ``beam.fil``:
+
+* **measured, per sub-integration**: ``phase_time`` rows are the sub-integration profiles
+  the total S/N is measured on (best DM, ephemeris period; :func:`dsart.x2.psr.fold.fold_file`),
+  each already normalised by the fold to unit per-bin noise. A row's S/N is its on-pulse sum
+  at the fold's global window ``on_pulse = [i0, w]`` over ``sqrt(w)`` -- the boxcar S/N of the
+  total, at the total's window (as fold.py measures its per-source S/N);
+* **measured, cumulative**: the S/N of the plain sum of rows ``0..k`` (what the fold adds up),
+  ``sum_i sigma_i S_i / sqrt(sum_i sigma_i^2)``, ``sigma_i`` the row's raw per-bin noise. The
+  fold's samples are unit-variance, so ``sigma_i = sqrt(valid samples per bin)``; it is taken
+  proportional to ``sqrt`` of the row's non-gap fraction (``sub_frac``: zero-filled tap pauses
+  are the one large variation). At ``k = nsub`` this reproduces the fold's total S/N up to the
+  median / noise-floor details of :func:`dsart.x2.psr.fold.noise_sigma` (a few per cent);
+* **expected**: the radiometer model the fold uses (:mod:`dsart.x2.psr.expected`:
+  S/N^2 accumulates as ``sum (g s)^2 v dt``), with the gain x response track built the way
+  dsart_psrfold builds it for the job (:func:`gain_response_track`: the posted spec's track,
+  else beam.json's positions; box map in box segments, ring map in ring segments) and
+  ``v = 0`` in gap rows. Per sub-integration and cumulative, scaled so the cumulative ends at
+  the fold's own ``snr_expected`` (the valid-band fraction and the constant radiometer
+  factors are in that number already).
+
+:mod:`dsart.x2.psr.expected` and :mod:`dsart.x2.psr.schedule` are only called, never changed.
+"""
+from __future__ import annotations
+
+import io
+import json
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+MJD_EPOCH = datetime(1858, 11, 17, tzinfo=timezone.utc)
+#: integration steps per sub-integration for the expected curves
+N_PER_SUB = 32
+#: categorical slots 1 / 2 (dataviz reference palette; slot 1 = dsart.x2.psr.plot.DATA)
+COL_SUB = "#257de0"
+COL_CUM = "#f47230"
+
+
+# ---------------------------------------------------------------------------- measured
+def on_off(nbin: int, i0: int, w: int) -> Tuple[np.ndarray, np.ndarray]:
+    """``(on indices, off mask)`` of a circular window, with boxcar_snr's off-pulse rule
+    (the window padded by ``w // 2`` each side, unpadded when too few bins remain)."""
+    w = int(max(1, min(int(w), nbin)))
+    on = (np.arange(int(i0), int(i0) + w)) % nbin
+    pad = max(1, w // 2)
+    off = np.ones(nbin, bool)
+    off[(np.arange(int(i0) - pad, int(i0) + w + pad)) % nbin] = False
+    if off.sum() < max(4, nbin // 4):
+        off = np.ones(nbin, bool)
+        off[on] = False
+    return on, off
+
+
+def row_ok(phase_time: np.ndarray) -> np.ndarray:
+    """Rows with data: all finite and not all zero (fold.py writes 0 for an empty row)."""
+    pt = np.asarray(phase_time, np.float64)
+    return np.all(np.isfinite(pt), axis=1) & np.any(pt != 0.0, axis=1)
+
+
+def subint_snr(phase_time, on_pulse: Sequence[int], weights=None
+               ) -> Tuple[np.ndarray, np.ndarray]:
+    """``(snr_sub[nsub], snr_cum[nsub])`` from unit-noise sub-integration profiles.
+
+    ``snr_sub[i]``: the on-pulse sum of row i (less its off-pulse median) over sqrt(w);
+    NaN for an empty row. ``snr_cum[k]``: the S/N of the raw sum of rows 0..k,
+    ``sum w_i S_i / sqrt(sum w_i^2)`` with ``weights`` w_i proportional to each row's raw
+    per-bin noise (default 1; empty rows weigh 0); NaN before the first row with data."""
+    from .fold import _robust
+    pt = np.asarray(phase_time, np.float64)
+    nsub, nbin = pt.shape
+    i0, w = int(on_pulse[0]), int(max(1, min(int(on_pulse[1]), nbin)))
+    on, off = on_off(nbin, i0, w)
+    ok = row_ok(pt)
+    wt = np.ones(nsub) if weights is None else np.clip(np.asarray(weights, np.float64), 0.0, None)
+    wt = np.where(ok & np.isfinite(wt), wt, 0.0)
+    s = np.full(nsub, np.nan)
+    for i in np.flatnonzero(ok):
+        med = _robust(pt[i, off])[0]
+        s[i] = float((pt[i, on] - med).sum() / math.sqrt(w))
+    num = np.cumsum(np.where(wt > 0, wt * np.nan_to_num(s), 0.0))
+    den = np.sqrt(np.cumsum(wt * wt))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cum = np.where(den > 0, num / np.where(den > 0, den, 1.0), np.nan)
+    return s, cum
+
+
+def subint_weights(sub_frac, nsub: int) -> Optional[np.ndarray]:
+    """Relative raw noise per row: ``sqrt(1 - gap fraction)`` from fold.npz ``sub_frac``
+    (``[nsub, 3]`` box / ring / gap), None when absent / mismatched."""
+    if sub_frac is None:
+        return None
+    try:
+        f = np.asarray(sub_frac, np.float64).reshape(-1, 3)
+    except (TypeError, ValueError):
+        return None
+    if f.shape[0] != nsub:
+        return None
+    return np.sqrt(np.clip(1.0 - f[:, 2], 0.0, 1.0))
+
+
+def source_runs(seg_t, seg_src, tobs_s: float) -> List[Tuple[float, float, str]]:
+    """``[(t0_s, t1_s, "box"|"ring"|"gap"), ...]`` from fold.npz ``seg_t`` / ``seg_src``
+    (seconds from the file start); one box run for products without them."""
+    try:
+        t = np.asarray(seg_t, np.float64).reshape(-1, 2)
+        s = [str(x) for x in np.asarray(seg_src).astype(str).ravel()]
+    except (TypeError, ValueError):
+        t, s = np.zeros((0, 2)), []
+    if t.shape[0] == 0 or len(s) != t.shape[0]:
+        return [(0.0, float(tobs_s), "box")]
+    return [(float(a), float(b), x if x in ("box", "ring", "gap") else "box")
+            for (a, b), x in zip(t, s)]
+
+
+# ---------------------------------------------------------------------------- expected
+def gain_response_track(meta: Dict[str, Any], *, track=None, positions=None,
+                        cell_rad: Optional[float] = None, n_grid: Optional[int] = None,
+                        response_dir=None) -> Optional[np.ndarray]:
+    """``[[mjd, g * s], ...]``: primary-beam gain x image response along the job's track,
+    as dsart_psrfold builds the fold's ``gain_track`` (services/psrfold.py
+    ``fold_product``). ``track``: the posted spec's ``[[mjd, l, m], ...]`` (sky-offset gain
+    when the fold meta has ra/dec + dec_pointing, else the image-frame gain); else
+    ``positions``: beam.json's ``[[mjd, row, col], ...]``. Box jobs use the box response
+    map; ring / mixed jobs the box map in box segments and the ring map in ring segments
+    (meta ``job_segments``). None without a track."""
+    from . import expected as _exp
+    segs = meta.get("job_segments") or None
+    kind = str(meta.get("kind") or "box")
+    kern = meta.get("owner_kernel") or None
+    op = meta.get("opoint") or None
+    ng = int(n_grid or _exp.N_GRID)
+
+    def _resp(l_, m_, cell_, t_):
+        if not segs or kind == "box":
+            return _exp.response_taper(l_, m_, owner_kernel=kern, opoint=op, cell_rad=cell_,
+                                       n_grid=ng, directory=response_dir)[0]
+        from . import schedule as _sch
+        return _exp.segment_response(l_, m_, _sch.src_per_time(segs, t_), owner_kernel=kern,
+                                     opoint=op, cell_rad=cell_, n_grid=ng,
+                                     directory=response_dir)[0]
+
+    if track is not None and len(track) >= 1:
+        tra = np.asarray(track, np.float64).reshape(-1, 3)
+        g, _dt = _exp.track_gain_dt(tra)                          # image-frame fallback
+        ra, dec, dpt = meta.get("ra_deg"), meta.get("dec_deg"), meta.get("dec_pointing")
+        if ra is not None and dec is not None and dpt is not None:
+            try:
+                from . import schedule as _sch
+                ls, ms = _sch._radec_to_c1_lm(float(ra), float(dec), tra[:, 0], float(dpt),
+                                              instrument=False, correct=False)
+                g = _exp.gain_from_lm(ls, ms)
+            except Exception:                                     # noqa: BLE001
+                pass
+        s = _resp(tra[:, 1], tra[:, 2], float(cell_rad or _exp.CELL_RAD), tra[:, 0])
+        return np.column_stack([tra[:, 0], g * s])
+    if positions is not None and len(positions) >= 1:
+        pos = np.asarray(positions, np.float64).reshape(-1, 3)
+        cell = float(cell_rad or _exp.CELL_RAD)
+        half = ng // 2
+        l_ = cell * (pos[:, 2] - half)
+        m_ = cell * (pos[:, 1] - half)
+        s = _resp(l_, m_, cell, pos[:, 0])
+        return np.column_stack([pos[:, 0], _exp.gain_from_lm(l_, m_) * s])
+    return None
+
+
+def expected_curves(gs_track, tstart_mjd: float, tobs_s: float, nsub: int,
+                    runs: Sequence[Tuple[float, float, str]], snr_expected: float,
+                    n_per_sub: int = N_PER_SUB) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """``(exp_sub[nsub], exp_cum[nsub])``: radiometer S/N per sub-integration and
+    cumulative, ``K sqrt(sum (g s)^2 v dt)`` with ``v = 0`` in gap runs and ``K`` such that
+    the cumulative ends at ``snr_expected``. None when the track integrates to 0."""
+    gt = np.asarray(gs_track, np.float64).reshape(-1, 2)
+    if gt.shape[0] == 0 or not (snr_expected and math.isfinite(float(snr_expected))):
+        return None
+    n = max(1, int(n_per_sub))
+    step = float(tobs_s) / (nsub * n)
+    t = (np.arange(nsub * n) + 0.5) * step
+    order = np.argsort(gt[:, 0])
+    gs = np.interp(float(tstart_mjd) + t / 86400.0, gt[order, 0], gt[order, 1])
+    v = np.ones_like(t)
+    for a, b, src in runs:
+        if src == "gap":
+            v[(t >= a) & (t < b)] = 0.0
+    inc = (gs * gs * v * step).reshape(nsub, n).sum(axis=1)
+    tot = float(inc.sum())
+    if not tot > 0:
+        return None
+    k = float(snr_expected) / math.sqrt(tot)
+    return k * np.sqrt(inc), k * np.sqrt(np.cumsum(inc))
+
+
+# ---------------------------------------------------------------------------- compute
+def _f(x: Any) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return math.nan
+    return v if math.isfinite(v) else math.nan
+
+
+def load_npz(npz_path) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """``(arrays, meta)`` of a fold.npz (only the keys this module reads)."""
+    with np.load(npz_path, allow_pickle=False) as z:
+        keys = set(z.files)
+        arrays = {k: np.asarray(z[k]) for k in ("phase_time", "sub_mjd", "profile", "sub_frac",
+                                                 "seg_t", "seg_src") if k in keys}
+        raw = str(z["meta"]) if "meta" in keys else "{}"
+    try:
+        meta = json.loads(raw)
+    except ValueError:
+        meta = {}
+    return arrays, (meta if isinstance(meta, dict) else {})
+
+
+def compute(npz_path, *, track=None, positions=None, cell_rad: Optional[float] = None,
+            response_dir=None) -> Dict[str, Any]:
+    """Everything the figure shows, from one fold.npz (+ the job's track for the
+    expected curves; see :func:`gain_response_track`)."""
+    arrays, meta = load_npz(npz_path)
+    pt = np.asarray(arrays["phase_time"], np.float64)
+    if pt.ndim != 2 or pt.shape[0] < 1 or pt.shape[1] < 2:
+        raise ValueError("fold.npz phase_time is not [nsub, nbin]")
+    nsub, nbin = pt.shape
+    sub_mjd = np.asarray(arrays.get("sub_mjd", np.zeros(0)), np.float64).ravel()
+    tobs = _f(meta.get("tobs_s"))
+    if math.isnan(tobs) and sub_mjd.size == nsub and nsub > 1:
+        tobs = float(np.median(np.diff(sub_mjd))) * 86400.0 * nsub
+    if math.isnan(tobs) or tobs <= 0:
+        raise ValueError("fold has no observation length")
+    tstart = _f(meta.get("tstart_mjd"))
+    if math.isnan(tstart):
+        if sub_mjd.size == nsub:
+            tstart = float(sub_mjd[0]) - 0.5 * tobs / nsub / 86400.0
+        else:
+            raise ValueError("fold has no start time")
+    ok = row_ok(pt)
+    op = meta.get("on_pulse")
+    if not (isinstance(op, (list, tuple)) and len(op) == 2):
+        from .fold import boxcar_snr                       # older folds: the summed rows' window
+        prof = pt[ok].sum(axis=0) if ok.any() else np.zeros(nbin)
+        _s, i0, w, *_ = boxcar_snr(prof)
+        op = [i0, w]
+    weights = subint_weights(arrays.get("sub_frac"), nsub)
+    snr_sub, snr_cum = subint_snr(pt, op, weights)
+    runs = source_runs(arrays.get("seg_t"), arrays.get("seg_src"), tobs)
+    snr_exp = _f(meta.get("snr_expected"))
+    exp_sub = exp_cum = None
+    note, src = "", None
+    if math.isnan(snr_exp) or snr_exp <= 0:
+        note = "no expected S/N for this fold"
+    else:
+        try:
+            gs = gain_response_track(meta, track=track, positions=positions, cell_rad=cell_rad,
+                                     response_dir=response_dir)
+        except Exception as exc:                                   # noqa: BLE001
+            gs, note = None, f"expected S/N track failed: {exc}"
+        if gs is None:
+            note = note or "no gain track (no job spec or beam.json positions)"
+        else:
+            src = "job track" if track is not None and len(track) else "beam.json positions"
+            ec = expected_curves(gs, tstart, tobs, nsub, runs, snr_exp)
+            if ec is None:
+                note = "gain track integrates to zero"
+            else:
+                exp_sub, exp_cum = ec
+    edges = tstart + np.linspace(0.0, tobs, nsub + 1) / 86400.0
+    return dict(
+        psr=str(meta.get("psr") or ""), job_id=str(meta.get("job_id") or ""),
+        tstart_mjd=float(tstart), tobs_s=float(tobs), nsub=int(nsub), nbin=int(nbin),
+        on_pulse=[int(op[0]), int(op[1])], t_edges_mjd=edges,
+        t_mid_mjd=0.5 * (edges[:-1] + edges[1:]), snr_sub=snr_sub, snr_cum=snr_cum,
+        weights=weights, exp_sub=exp_sub, exp_cum=exp_cum, snr_total=_f(meta.get("snr")),
+        snr_expected=snr_exp, runs=runs, track_source=src, note=note,
+    )
+
+
+# ---------------------------------------------------------------------------- figure
+def _dt(mjd) -> np.ndarray:
+    return np.array([MJD_EPOCH + timedelta(days=float(m)) for m in np.atleast_1d(mjd)])
+
+
+def render_png(d: Dict[str, Any], *, dpi: int = 100) -> bytes:
+    """PNG bytes of the S/N-vs-time figure for :func:`compute`'s dict (matplotlib object
+    API, Agg: no pyplot state, safe in the dashboard's threads)."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.dates import AutoDateLocator, ConciseDateFormatter, date2num
+    from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    from .plot import GRID, INK, INK2, SPINE, SRC_STYLE, ZAP_FACE, ZAP_HATCH
+
+    fig = Figure(figsize=(10.0, 4.4), dpi=dpi, facecolor="white")
+    FigureCanvasAgg(fig)
+    gs = fig.add_gridspec(2, 1, height_ratios=[1.0, 0.055], hspace=0.06,
+                          left=0.065, right=0.875, top=0.8, bottom=0.14)
+    ax = fig.add_subplot(gs[0])
+    st = fig.add_subplot(gs[1], sharex=ax)
+    for a in (ax, st):
+        for s in ("top", "right"):
+            a.spines[s].set_visible(False)
+        for s in ("left", "bottom"):
+            a.spines[s].set_color(SPINE)
+            a.spines[s].set_linewidth(0.8)
+        a.tick_params(colors=INK2, labelcolor=INK, labelsize=8, width=0.6, length=3)
+    ax.grid(True, color=GRID, linewidth=0.6, zorder=0)
+    ax.set_axisbelow(True)
+    title = "S/N vs time" + (f" — PSR {d['psr']}" if d.get("psr") else "")
+    ax.set_ylabel("S/N", fontsize=9, color=INK)
+
+    t0 = float(d["tstart_mjd"])
+    edges = np.asarray(d["t_edges_mjd"], np.float64)
+    x_mid, x_end = _dt(d["t_mid_mjd"]), _dt(edges)
+    t_of = (lambda sec: MJD_EPOCH + timedelta(days=t0 + sec / 86400.0))
+
+    # source segments: gaps hatched across the panel, the strip below names every run
+    for a_s, b_s, src in d["runs"]:
+        sty = SRC_STYLE.get(src, SRC_STYLE["box"])
+        st.axvspan(t_of(a_s), t_of(b_s), facecolor=sty["face"], edgecolor=sty["edge"],
+                   hatch=sty["hatch"], lw=0.0)
+        if src == "gap":
+            ax.axvspan(t_of(a_s), t_of(b_s), facecolor=ZAP_FACE, edgecolor=ZAP_HATCH,
+                       hatch="////", lw=0.0, alpha=0.55, zorder=0.5)
+    bounds, last = [], None
+    for a_s, _b, src in d["runs"]:
+        if src in ("box", "ring"):
+            if last is not None and src != last:
+                bounds.append(a_s)
+            last = src
+    for a_s in bounds:
+        ax.axvline(t_of(a_s), color=INK, lw=0.9, ls=(0, (5, 2)), zorder=1.5)
+    st.set_yticks([])
+    st.spines["left"].set_visible(False)
+
+    ax.axhline(0.0, color=SPINE, lw=0.7, zorder=1)
+    s_sub = np.asarray(d["snr_sub"], np.float64)
+    s_cum = np.asarray(d["snr_cum"], np.float64)
+    cum_y = np.concatenate([[0.0], s_cum])
+    lw = 1.5                                                  # ~2 px at 100 dpi
+    if d.get("exp_sub") is not None:
+        ax.plot(x_mid, d["exp_sub"], color=COL_SUB, lw=lw, ls=(0, (4, 2.5)), zorder=2)
+        ax.plot(x_end, np.concatenate([[0.0], d["exp_cum"]]), color=COL_CUM, lw=lw,
+                ls=(0, (4, 2.5)), zorder=2)
+    ax.plot(x_mid, s_sub, color=COL_SUB, lw=lw, marker="o", ms=5.5, mec="white", mew=0.9,
+            zorder=3)
+    ax.plot(x_end, cum_y, color=COL_CUM, lw=lw, zorder=3)
+    tot = _f(d.get("snr_total"))
+    etot = _f(d.get("snr_expected")) if d.get("exp_cum") is not None else math.nan
+    parts = [s_sub, cum_y, [tot, etot, 0.0, 1.0]]
+    if d.get("exp_sub") is not None:
+        parts.append(np.asarray(d["exp_sub"], np.float64))
+    vals = np.concatenate([np.asarray(p, np.float64) for p in parts])
+    vals = vals[np.isfinite(vals)]
+    lo, hi = float(vals.min()), float(vals.max())
+    ax.set_ylim(lo - 0.05 * (hi - lo), hi + 0.08 * (hi - lo))
+    ax.set_xlim(x_end[0], x_end[-1])
+    # direct labels right of the end: the fold's totals (the cumulative lines end there)
+    lab_kw = dict(fontsize=8, color=INK, ha="left", zorder=6, annotation_clip=False,
+                  textcoords="offset points",
+                  bbox=dict(facecolor="white", edgecolor="none", pad=0.8, alpha=0.9))
+    close = (math.isfinite(tot) and math.isfinite(etot)
+             and abs(tot - etot) < 0.07 * (hi - lo))
+    up_tot = not math.isfinite(etot) or tot >= etot
+    x_last = float(date2num(x_end[-1]))
+    if math.isfinite(tot):
+        ax.plot([x_end[-1]], [tot], marker="D", ms=6, color=INK, mec="white", mew=0.8,
+                zorder=5, clip_on=False)
+        ax.annotate(f"fold S/N {tot:.1f}", (x_last, tot),
+                    xytext=(7, (4 if up_tot else -4) if close else 0),
+                    va=("bottom" if up_tot else "top") if close else "center", **lab_kw)
+    if math.isfinite(etot):
+        ax.annotate(f"expected {etot:.1f}", (x_last, etot),
+                    xytext=(7, (-4 if up_tot else 4) if close else 0),
+                    va=("top" if up_tot else "bottom") if close else "center", **lab_kw)
+    if d.get("note"):
+        ax.text(0.01, 0.97, d["note"], transform=ax.transAxes, ha="left", va="top",
+                fontsize=8, color=INK2,
+                bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.9))
+
+    loc = AutoDateLocator(minticks=4, maxticks=9)
+    st.xaxis.set_major_locator(loc)
+    st.xaxis.set_major_formatter(ConciseDateFormatter(loc))
+    ax.tick_params(labelbottom=False)
+    st.set_xlabel("UTC", fontsize=9, color=INK)
+
+    handles = [Line2D([], [], color=COL_SUB, lw=lw, marker="o", ms=5.5, mec="white",
+                      label="per sub-integration"),
+               Line2D([], [], color=COL_CUM, lw=lw, label="cumulative")]
+    if d.get("exp_sub") is not None:
+        handles += [Line2D([], [], color=INK2, lw=lw, ls=(0, (4, 2.5)),
+                           label="expected (dashed)")]
+    present = [s for s in ("box", "ring", "gap") if any(r[2] == s for r in d["runs"])]
+    handles += [Patch(facecolor=SRC_STYLE[s]["face"], edgecolor=SRC_STYLE[s]["edge"],
+                      hatch=SRC_STYLE[s]["hatch"], lw=0.6, label=SRC_STYLE[s]["label"])
+                for s in present]
+    if bounds:
+        handles.append(Line2D([], [], color=INK, lw=0.9, ls=(0, (5, 2)), label="box/ring switch"))
+    rows = 1 if len(handles) <= 5 else 2
+    ax.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.0, 1.0),
+              ncol=int(math.ceil(len(handles) / rows)), fontsize=7.5, frameon=False,
+              handlelength=2.2, columnspacing=1.1, borderaxespad=0.2, labelcolor=INK)
+    ax.set_title(title, loc="left", fontsize=10, color=INK, pad=8 + 13 * rows,
+                 fontweight="semibold")
+    sub_s = d["tobs_s"] / max(1, d["nsub"])
+    fig.text(0.065, 0.02, f"{d['nsub']} sub-integrations of {sub_s:.0f} s · on-pulse window "
+             f"bins {d['on_pulse'][0]}+{d['on_pulse'][1]} of {d['nbin']}"
+             + (f" · expected from the {d['track_source']}, scaled to the fold's expected S/N"
+                if d.get("track_source") else ""),
+             fontsize=7.5, color=INK2, ha="left", va="bottom")
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, facecolor="white")
+    return buf.getvalue()
+
+
+def render_file(npz_path, out_png, **kw) -> str:
+    """Compute + render to ``out_png`` (CLI / dev use)."""
+    with open(out_png, "wb") as fh:
+        fh.write(render_png(compute(npz_path, **kw)))
+    return str(out_png)
+
+
+if __name__ == "__main__":                                       # pragma: no cover
+    import sys
+    print(render_file(sys.argv[1], sys.argv[2]))
