@@ -235,6 +235,18 @@ def test_engine_emit_drops_warmup_and_logs_verdicts(tmp_path):
     assert st["layer2"]["burnin_done"] == 0 and st["warming"]
 
 
+def test_engine_emit_min_valid_fraction_comes_from_the_engine_config(tmp_path):
+    """--annulus-emit-min-vf reaches the gate (and the mon rules); unset keeps the strict 1.0.
+    2026-12-06: production runs 0.9 (gridkern RESULTS 10.10)."""
+    from dataclasses import replace
+    from dsart.x2.search.annulus import AnnulusEmitRules
+    for kw, want in (({}, 1.0), (dict(annulus_emit_min_vf=0.9), 0.9)):
+        eng, _spec = _engine("emit", tmp_path / str(want), cfg_kw=kw)
+        st = eng.annulus_status()
+        assert st["rules"]["min_valid_fraction"] == want, st["rules"]
+        assert st["rules"] == replace(AnnulusEmitRules(), min_valid_fraction=want).as_dict()
+
+
 @pytest.mark.slow
 def test_engine_emit_passes_a_clean_bright_annulus_burst(tmp_path):
     """No burn-in (the twins' tests): a bright annulus burst passes the gate -> in C1,

@@ -244,6 +244,8 @@ def test_gridkern_flags_parse_to_one_engine_config(env):
             got.append((ok, cfg))
             if env["op"].value_kind != "baselines":
                 assert ok.is_nearest and mode == "off"
+            else:     # 2026-12-06 user decision: ring candidates live, partial cycles >= 0.9
+                assert mode == "emit" and cfg.annulus_emit_min_vf == 0.9
         assert got[0] == got[1], host
 
 

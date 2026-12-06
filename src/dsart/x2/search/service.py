@@ -671,6 +671,16 @@ def _positive_float(v: str) -> float:
     return x
 
 
+def _unit_fraction(v: str) -> float:
+    try:
+        x = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{v!r} is not a number") from None
+    if not (np.isfinite(x) and 0.0 <= x <= 1.0):
+        raise argparse.ArgumentTypeError(f"{x} must be in [0, 1]")
+    return x
+
+
 RING_C_ENV = "DSART_X2_RING_C_HALVES"
 
 
@@ -753,6 +763,11 @@ def add_kbring_arguments(p: argparse.ArgumentParser) -> None:
     r.add_argument("--annulus-r-px", type=_r_px_arg, default=None, metavar="auto|PX",
                    help="disc radius in image pixels (auto = the 10%% primary-beam point, "
                         "230.4 px at 1405 MHz)")
+    r.add_argument("--annulus-emit-min-vf", type=_unit_fraction, default=None, metavar="F",
+                   help="emit gate: a partial-fan-in cycle is emitted only if at least this "
+                        "fraction of its images had every stream row (unset = EngineConfig, "
+                        "1.0 = drop any cycle with a missing row; 0.9 keeps the ring searching "
+                        "~90-95 %% of the time, gridkern RESULTS 10.10)")
 
 
 def owner_kernel_from_args(a):
@@ -766,7 +781,7 @@ def owner_kernel_from_args(a):
 #: EngineConfig fields set from the Phase O / R flags when given (unset = the dataclass default).
 _ENGINE_FLAG_FIELDS = ("fetch_threads", "fetch_chunks", "prefetch_next", "dm_order",
                        "layer1_device", "stream_poll_ms", "stream_max_sleep_ms",
-                       "annulus_n1", "annulus_r_px")
+                       "annulus_n1", "annulus_r_px", "annulus_emit_min_vf")
 
 
 def engine_config_from_args(a, **base):

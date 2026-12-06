@@ -1598,7 +1598,8 @@ class AnnulusEngine:
         self.warming = True
         from .geometry import CYCLE_NATIVE
         any_ann = next(iter(self.dm.values())).ann if self.dm else None
-        self.rules = self.RULES
+        self.rules = replace(self.RULES, min_valid_fraction=float(
+            getattr(cfg, "annulus_emit_min_vf", self.RULES.min_valid_fraction)))
         self.gate = AnnulusEmitGate(self.rules, aw=(any_ann.aw if any_ann else 0.8),
                                     bw=(any_ann.bw if any_ann else 0.6),
                                     cycle_s=CYCLE_NATIVE * 32.768e-6)

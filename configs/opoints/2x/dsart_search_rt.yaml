@@ -189,7 +189,11 @@ routines:
   #   --fetch-threads/--fetch-chunks/--[no-]prefetch-next/--dm-order tier|ready/
   #     --[no-]layer1-device (Phase O host/GPU overlap; candidates bit-identical);
   #   --annulus off|shadow|emit, --annulus-dir/-n1/-r-px (Phase R fan-beam annulus;
-  #     baselines only; emit needs the h23 side).
+  #     baselines only; emit needs the h23 side), --annulus-emit-min-vf F (emit gate:
+  #     partial-fan-in cycles need valid fraction >= F; 1.0 drops any missing row).
+  # 2026-12-06 (user decision): annulus EMIT at --annulus-emit-min-vf 0.9 (strict 1.0 left
+  # the ring blind in ~74 % of cycles, 94 % on n01; gridkern RESULTS 10.10). Rollback to
+  # shadow = --annulus shadow (same code, C2 untouched).
   # 2026-12-05 on-sky test set (PLAN.md §8 step 4: both supports pass the Phase B gates,
   # 1.75^2 runs first; the user picks the support from RESULTS.md): KB 1.75^2, overlap on
   # (OVL's recommended fetch_threads 12 / chunks 1 / prefetch / ready), fan-beam annulus in
@@ -229,7 +233,8 @@ routines:
       --prefetch-next
       --dm-order ready
       --no-layer1-device
-      --annulus shadow
+      --annulus emit
+      --annulus-emit-min-vf 0.9
       --annulus-dir /home/ubuntu/data/psrtrack/annulus
       --annulus-n1 2048
       --annulus-r-px auto
@@ -314,7 +319,8 @@ routines:
       --prefetch-next
       --dm-order ready
       --no-layer1-device
-      --annulus shadow
+      --annulus emit
+      --annulus-emit-min-vf 0.9
       --annulus-dir /home/ubuntu/data/psrtrack/annulus
       --annulus-n1 2048
       --annulus-r-px auto

@@ -152,6 +152,8 @@ class EngineConfig:
     annulus_n1: int = 2048                   # 1-D grid cells at 45" output sampling
     annulus_r_px: Optional[float] = None     # disc radius in pixels (None: 10 % PB point, 230.4)
     annulus_dir: Optional[str] = None        # shadow/emit candidate JSONL directory (None: log only)
+    annulus_emit_min_vf: float = 1.0         # emit gate: PARTIAL_FANIN cycles below this valid
+                                             # fraction are not emitted (1.0 = any missing row)
 
     @classmethod
     def compat_1x(cls, **kw) -> "EngineConfig":
