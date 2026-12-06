@@ -49,7 +49,7 @@
             <td class="num">{{ r.p0_ms }}</td>
             <td class="num">{{ r.s1400 }}</td>
             <td class="num">{{ r.gain }}</td>
-            <td class="num"{% if r.snr_by_src %} title="by beam: {{ r.snr_by_src }}"{% endif %}>{{ r.snr_expected }}{% if r.snr_by_src and r.kind == 'mixed' %} <span class="psr-small">({{ r.snr_by_src }})</span>{% endif %}</td>
+            <td class="num"{% if r.snr_by_src %} title="by beam: {{ r.snr_by_src }}"{% endif %}>{{ r.snr_expected }}{% if r.snr_by_src and r.kind in ('mixed', 'wings') %} <span class="psr-small">({{ r.snr_by_src }})</span>{% endif %}</td>
             <td><span class="psr-state {{ r.state_cls }}">{{ r.state }}</span>{% if r.note %} <span class="psr-small">{{ r.note }}</span>{% endif %}</td>
             <td>{% if r.job_id %}<a href="/pulsars/{{ r.job_id|urlencode }}">details</a>{% endif %}</td>
         </tr>

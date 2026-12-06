@@ -454,3 +454,163 @@ def test_box_fold_renders_as_before_plus_a_tag(tmp_path):
     fig = P.figure_fold(arrays, dict(meta, kind="box"))
     assert _texts(fig, "src-tag") == ["box beam"] and "box + ring" not in " ".join(_texts(fig))
     assert P.render_fold(arrays, meta, str(tmp_path / "box.png"))
+
+
+# ---------------------------------------------------------------------------- ring wings
+def test_bright_box_transits_record_ring_wings():
+    base = _plan_tp(DEC0 + 0.3, ring=RING)
+    assert base.kind == "box" and base.main_window is None and base.snr_wings is None
+    # below the threshold, or a ring transit: exactly as without wings
+    faint = _plan_tp(DEC0 + 0.3, ring=dict(RING, wings_snr_min=2.0 * base.snr_expected))
+    assert faint.main_window is None and faint.segments == base.segments
+    rt = _plan_tp(DEC0 + 2.0, ring=dict(RING, wings_snr_min=0.1))
+    assert rt.kind == "ring" and rt.main_window is None
+    tp = _plan_tp(DEC0 + 0.3, ring=dict(RING, wings_snr_min=0.5 * base.snr_expected))
+    # the main window, its expected S/N and the priority are the box job's
+    assert tp.main_window == [base.mjd_start, base.mjd_stop]
+    assert tp.snr_expected == pytest.approx(base.snr_expected, rel=1e-12)
+    assert tp.snr_by_src == pytest.approx(base.snr_by_src, rel=1e-12)
+    # ring wings on both sides, out to the ring's gain_min reach (g = 0.10)
+    assert tp.kind == "mixed" and [s[2] for s in tp.segments] == ["ring", "box", "ring"]
+    assert tp.segments[0][1] == tp.main_window[0] and tp.segments[-1][0] == tp.main_window[1]
+    assert tp.mjd_start < base.mjd_start and tp.mjd_stop > base.mjd_stop
+    assert 0.09 < tp.gain[0] < 0.13 and 0.09 < tp.gain[-1] < 0.13
+    for wing_s in ((base.mjd_start - tp.mjd_start) * 86400.0, (tp.mjd_stop - base.mjd_stop) * 86400.0):
+        assert 200.0 < wing_s < 420.0
+    assert np.max(np.diff(np.asarray(tp.track)[:, 0])) * 86400.0 <= 10.0 + 1e-6
+    # the wings' own expected S/N: ~0.24 x the box (matched weight, ring map)
+    assert 0.12 < tp.snr_wings / tp.snr_expected < 0.4
+    spec = S.job_spec(tp, "J0000+0000_W", created_unix=NOW)
+    assert spec["schema"] == 2 and spec["kind"] == "mixed"
+    assert spec["main_window"] == tp.main_window and spec["snr_expected_wings"] > 0
+    assert spec["priority"] == pytest.approx(round(base.snr_expected, 3))
+    S.validate_job_spec(spec)
+    job = TrackJob.from_dict(json.loads(json.dumps(spec)))                 # what the tap reads
+    assert job.kind == "mixed" and job.spec["main_window"] == tp.main_window   # -> beam.json
+    assert job.src_at(tp.mjd_start + 1e-5) == "ring" and job.src_at(tp.mjd_transit) == "box"
+
+
+def test_clip_segments():
+    segs = [[1.0, 2.0, "ring"], [2.0, 5.0, "box"], [5.0, 6.0, "ring"]]
+    assert S.clip_segments(segs, [[2.0, 5.0]]) == [[2.0, 5.0, "box"]]
+    assert S.clip_segments(segs, [[None, 2.0], [5.0, None]]) == [[1.0, 2.0, "ring"], [5.0, 6.0, "ring"]]
+    assert S.clip_segments(segs, [[1.5, 2.5]]) == [[1.5, 2.0, "ring"], [2.0, 2.5, "box"]]
+    assert S.clip_segments(None, [[0, 1]]) == []
+
+
+def _fold(d, out, **kw):
+    return F.fold_file(d / "beam.fil", d / "psr.par", dm=DM, out_dir=out,
+                       meta=dict(w50_ms=5.0, **kw.pop("meta", {})), phase_model="topo-const",
+                       write_archive=False, sub_s=4.0, **kw)
+
+
+def test_keep_one_range_folds_like_a_product_recorded_over_it(tmp_path):
+    hdr = F.synth_fil(tmp_path / "beam.fil", p0_s=P0, dm=DM, nsamp=90_000, tsamp=TS, nchan=NCH,
+                      amp=0.06, duty=0.02, seed=4)
+    F.synth_par(tmp_path / "psr.par", p0_s=P0, dm=DM)
+    a, b = 20_000, 70_000
+    _h, data = F.read_fil(tmp_path / "beam.fil")
+    cut = tmp_path / "cut"
+    cut.mkdir()
+    F.write_fil(cut / "beam.fil", dict(hdr, tstart=hdr["tstart"] + a * TS / 86400.0), data[a:b].copy())
+    F.synth_par(cut / "psr.par", p0_s=P0, dm=DM)
+    t0 = hdr["tstart"]
+    keep = [[t0 + a * TS / 86400.0, t0 + b * TS / 86400.0]]
+    gt = np.array([[t0, 1.0], [t0 + 90_000 * TS / 86400.0, 1.0]])
+
+    def fn(g, dt, v):
+        return float(np.sum(g * g * v * dt))
+    want = _fold(cut, tmp_path / "o_cut", gain_track=gt, snr_expected_fn=fn)
+    got = _fold(tmp_path, tmp_path / "o_keep", keep_mjd=keep, gain_track=gt, snr_expected_fn=fn)
+    za, zb = np.load(tmp_path / "o_cut" / "fold.npz"), np.load(tmp_path / "o_keep" / "fold.npz")
+    for k in ("profile", "phase_time", "phase_freq", "dm_snr", "p_snr", "sub_mjd"):
+        np.testing.assert_array_equal(za[k], zb[k], err_msg=k)
+    for k in ("snr", "snr_expected", "tobs_s", "tstart_mjd", "valid_frac", "best_dm"):
+        assert got[k] == want[k], k
+    assert got["tobs_s"] == pytest.approx((b - a) * TS) and got["keep_mjd"] == keep
+    assert got["eqw_factor"] == pytest.approx(1.0) and got["efficiency_eqw"] == pytest.approx(
+        got["efficiency"])                                    # constant gain: no equal-weight loss
+    with pytest.raises(ValueError, match="selects only"):
+        _fold(tmp_path, tmp_path / "o_none", keep_mjd=[[t0 - 1.0, t0 - 0.5]])
+
+
+def test_wing_fold_drops_the_main_window(tmp_path):
+    F.synth_fil(tmp_path / "beam.fil", p0_s=P0, dm=DM, nsamp=120_000, tsamp=TS, nchan=NCH,
+                amp=0.06, duty=0.02, seed=5)
+    F.synth_par(tmp_path / "psr.par", p0_s=P0, dm=DM)
+    t0 = F.read_fil_header(tmp_path / "beam.fil")[0]["tstart"]
+    a, b = 30_000, 100_000                    # main window: 70 % of the file (> the zap limit)
+    ma, mb = t0 + a * TS / 86400.0, t0 + b * TS / 86400.0
+    segs = [[0, a, "ring"], [a, b - a, "box"], [b, 120_000 - b, "ring"]]
+    gt = np.array([[t0, 0.2], [t0 + 120_000 * TS / 86400.0, 1.0]])           # rising gain
+
+    def fn(g, dt, v, w_eff_ms=None):
+        return float(np.sqrt(np.sum(g * g * v * dt)))
+    r = _fold(tmp_path, tmp_path / "wings", keep_mjd=[[None, ma], [mb, None]], segments=segs,
+              gain_track=gt, snr_expected_fn=fn, fixed_w_eff_ms=3.25, meta=dict(kind="ring"))
+    assert r["kind"] == "ring" and set(r["sources"]) == {"ring"}
+    assert r["sources"]["ring"]["n_samples"] == 120_000 - (b - a)
+    assert [s[2] for s in r["segments_s"]] == ["ring", "gap", "ring"]
+    assert r["segments_s"][1][0] == pytest.approx(a * TS) and r["segments_s"][1][1] == pytest.approx(b * TS)
+    # zapping and the valid fraction see the wings only (the main window is 58 % of the rows)
+    assert r["n_zapped"] < NCH // 4 and r["valid_frac"] > 0.95
+    assert r["snr"] > 8.0
+    assert r["w_eff_ms"] == 3.25 and r["width_source"] == "fixed"
+    # a rising gain: the equal-weight expectation is below the matched-weight one
+    assert 0.8 < r["eqw_factor"] < 1.0
+    assert r["snr_expected_eqw"] == pytest.approx(r["snr_expected"] * r["eqw_factor"])
+    # the expectation counts the wings' blocks only
+    full = _fold(tmp_path, tmp_path / "all", segments=segs, gain_track=gt, snr_expected_fn=fn)
+    assert r["snr_expected"] < 0.9 * full["snr_expected"]
+
+
+def test_fold_product_folds_the_main_window_and_the_wings_apart(tmp_path):
+    cfg = SV.load_config(None)
+    cfg["products"]["root"] = str(tmp_path / "products")
+    cfg["products"]["db"] = str(tmp_path / "products" / "psrfold.sqlite")
+    cfg["fold"].update(phase_model="topo-const", write_archive=False, sub_s=4.0, plot=True)
+    cfg["expected"]["owner_kernel"] = KB175
+    svc = SV.PsrFoldService(cfg, etcd=None, db=PsrDb(cfg["products"]["db"]),
+                            catalog_fn=lambda d: [], plan=_plan(), start_worker=False)
+    d = tmp_path / "products" / "20261206" / "J0000+0000_W"
+    d.mkdir(parents=True)
+    ns, a, b = 120_000, 30_000, 100_000
+    hdr = F.synth_fil(d / "beam.fil", p0_s=P0, dm=DM, nsamp=ns, tsamp=TS, nchan=NCH, amp=0.06,
+                      duty=0.02, seed=6)
+    F.synth_par(d / "psr.par", p0_s=P0, dm=DM)
+    t0 = hdr["tstart"]
+    mjd = lambda i: t0 + i * TS / 86400.0                                 # noqa: E731
+    segs_mjd = [[mjd(0), mjd(a), "ring"], [mjd(a), mjd(b), "box"], [mjd(b), mjd(ns), "ring"]]
+    track = [[mjd(i), 1e-4 * (i / ns - 0.5), 0.0] for i in range(0, ns + 1, 10_000)]
+    spec = dict(schema=2, job_id=d.name, psr="J0000+0000", dm=DM, coarse_d=0, fine_global=0,
+                priority=50.0, mjd_start=mjd(0), mjd_stop=mjd(ns), track=track, created_unix=NOW,
+                kind="mixed", segments=segs_mjd, main_window=[mjd(a), mjd(b)],
+                snr_expected_wings=10.0)
+    S.validate_job_spec(spec)
+    (d / "beam.json").write_text(json.dumps(dict(
+        job=dict(job_id=d.name, psr="J0000+0000", dm=DM),
+        segments=[[0, a, "ring"], [a, b - a, "box"], [b, ns - b, "ring"]])))
+    svc.db.upsert_job(d.name, psr="J0000+0000", spec_json=spec)
+    svc.db.upsert_transit(d.name, psr="J0000+0000", mjd_transit=mjd(ns // 2), dm_cat=DM, p0_cat=P0,
+                          s1400_mjy=5.0, w50_ms=5.0, low_dm=0, state="collected",
+                          notes="WINGS job (box window + ring wings, folded apart): ...; ")
+    res = svc.fold_product(d, job_id=d.name)
+    # main fold: the box window only, as a box job
+    assert res["kind"] == "box" and res["main_window"] == spec["main_window"]
+    assert res["tobs_s"] == pytest.approx((b - a) * TS)
+    assert [s[2] for s in res["segments_s"]] == ["box"]
+    # wing fold apart, summarised in the main result.json and the DB notes
+    w = res["wings"]
+    assert w.get("error") is None and w["snr"] > 5.0 and w["duration_s"] == pytest.approx((ns - b + a) * TS)
+    assert w["ring_over_box"] == pytest.approx(w["efficiency_eqw"] / w["main_efficiency_eqw"])
+    rj = json.loads((d / "result.json").read_text())
+    assert rj["wings"]["snr"] == pytest.approx(w["snr"])
+    rw = json.loads((d / "wings" / "result.json").read_text())
+    assert rw["kind"] == "ring" and rw["wing_of"] == d.name and rw["width_source"] == "fixed"
+    assert rw["w_eff_ms"] == pytest.approx(res["w_eff_ms"])
+    assert rw["response_map_ring"] == "baselines:ring"
+    assert (d / "wings" / "plot.png").stat().st_size > 10_000 and (d / "plot.png").exists()
+    row = svc.db.get_transit(d.name)
+    assert row["state"] == "folded" and row["tobs_s"] == pytest.approx((b - a) * TS)
+    assert row["notes"].startswith("WINGS job") and "WINGS: ring S/N" in row["notes"]
+    assert "ring/box" in row["notes"]

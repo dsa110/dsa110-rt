@@ -549,6 +549,30 @@ def sub_sources(code: np.ndarray, nsub: int, tsamp: float) -> Tuple[np.ndarray, 
     return np.array(lab, dtype="<U5"), frac
 
 
+def keep_rows(keep_mjd, tstart_mjd: float, tsamp: float, ns: int) -> Optional[np.ndarray]:
+    """bool[ns]: rows whose mid time lies in any ``[mjd_from, mjd_to)`` of ``keep_mjd``
+    (a None bound is open); None when ``keep_mjd`` is empty (keep everything)."""
+    if not keep_mjd:
+        return None
+    t = float(tstart_mjd) + (np.arange(int(ns), dtype=np.float64) + 0.5) * (float(tsamp) / 86400.0)
+    keep = np.zeros(int(ns), bool)
+    for a, b in keep_mjd:
+        lo = -np.inf if a is None else float(a)
+        hi = np.inf if b is None else float(b)
+        keep |= (t >= lo) & (t < hi)
+    return keep
+
+
+def _runs_from_code(code: np.ndarray) -> List[list]:
+    """``[[first, n, src]]`` runs of a per-row SRC_NAMES code array."""
+    if code.size == 0:
+        return []
+    chg = np.flatnonzero(np.diff(code)) + 1
+    starts = np.concatenate([[0], chg]).astype(np.int64)
+    ends = np.concatenate([chg, [code.size]]).astype(np.int64)
+    return [[int(a), int(b - a), SRC_NAMES[int(code[a])]] for a, b in zip(starts, ends)]
+
+
 def _accepts_width(fn) -> bool:
     import inspect
     try:
@@ -567,6 +591,7 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
               gain_track: Optional[np.ndarray] = None, snr_expected_fn=None,
               python: str = PULSAR_PYTHON, write_archive: bool = True,
               segments=None, width_snr_min: Optional[float] = None,
+              keep_mjd=None, fixed_w_eff_ms: Optional[float] = None,
               log=None) -> Dict[str, Any]:
     """Fold ``fil_path``; write ``fold.npz`` + ``result.json`` (+ ``fold.ar``) into
     ``out_dir`` (default: the file's directory). ``gain_track``: optional
@@ -577,7 +602,17 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
     again with ``w_eff_ms=None`` for the catalogue-W50 number (``snr_expected_w50``).
     ``segments``: beam.json's per-row tap sources (:func:`sample_sources`): blocks never
     straddle a box / ring change, and ``sub_source`` / per-source S/N go into the
-    outputs. Returns the meta dict."""
+    outputs. ``keep_mjd``: fold only the rows inside these ``[mjd_from, mjd_to]`` ranges
+    (None bound = open): the file is cut to the first..last kept row (``tstart`` moves
+    with it, so one range folds exactly like a product recorded over just that range)
+    and rows in between are zeroed and named "gap" (a ring-wing fold: both wings, the
+    box window between them left out). ``fixed_w_eff_ms``: use this effective width for
+    the expected S/N instead of measuring one (a wing fold takes its main fold's, so
+    the duty factor cancels in their efficiency ratio). Every fold also reports
+    ``snr_expected_eqw`` / ``efficiency_eqw``: the expected S/N of an EQUAL-weight fold
+    (what the fold does) instead of the matched-weight radiometer number, by
+    ``eqw_factor = sum(g v dt) / sqrt(sum(v dt) sum(g^2 v dt))`` over its blocks.
+    Returns the meta dict."""
     t_start = time.time()
     fil_path = Path(fil_path)
     out_dir = Path(out_dir) if out_dir is not None else fil_path.parent
@@ -585,19 +620,48 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
     meta = dict(meta or {})
     hdr, data = read_fil(fil_path)
     ns, nch = data.shape
-    if ns < 16:
-        raise ValueError(f"{fil_path}: only {ns} samples")
     tsamp = float(hdr["tsamp"])
     tstart = float(hdr["tstart"])
+    keep = keep_rows(keep_mjd, tstart, tsamp, ns)
+    keep_bounds: List[int] = []
+    if keep is not None:
+        idx = np.flatnonzero(keep)
+        if idx.size < 16:
+            raise ValueError(f"{fil_path}: keep_mjd selects only {idx.size} samples")
+        a0, a1 = int(idx[0]), int(idx[-1]) + 1
+        code0, _e, _r = sample_sources(segments, ns)
+        data = data[a0:a1]
+        keep = keep[a0:a1]
+        tstart += a0 * tsamp / 86400.0
+        if segments or not keep.all():
+            code0 = code0[a0:a1].copy()
+            code0[~keep] = SRC_NAMES.index("gap")
+            segments = _runs_from_code(code0)
+        if keep.all():
+            keep = None
+        else:
+            keep_bounds = [int(i) for i in np.flatnonzero(np.diff(keep.astype(np.int8))) + 1]
+        meta["keep_mjd"] = [[None if a is None else float(a), None if b is None else float(b)]
+                            for a, b in keep_mjd]
+        ns = int(data.shape[0])
+    if ns < 16:
+        raise ValueError(f"{fil_path}: only {ns} samples")
     freqs = channel_freqs_mhz(hdr)
     ftop = float(freqs.max())
     tobs = ns * tsamp
     data_cn = np.ascontiguousarray(data.T, dtype=np.float32)
     del data
-    valid_raw_frac = float(np.mean(data_cn != 0.0))
+    if keep is not None:
+        data_cn[:, ~keep] = 0.0
+        valid_raw_frac = float(np.mean(data_cn[:, keep] != 0.0))
+    else:
+        valid_raw_frac = float(np.mean(data_cn != 0.0))
     src_code, src_edges, src_runs = sample_sources(segments, ns)
+    blk_edges = sorted(set(src_edges or []) | set(keep_bounds)) or None
     data_cn, valid_cn, stats = clean_channels(data_cn, tsamp, block_s=block_s, clip_sigma=clip_sigma,
-                                              edges=src_edges)
+                                              edges=blk_edges)
+    if keep is not None:              # zap on the kept rows' valid fraction, not the whole span
+        stats["valid_frac"] = valid_cn[:, keep].mean(axis=1)
     zap = zap_mask(stats, zap_z=zap_z, extra=extra_zap)
 
     # zero-DM clip (only when the pulsar sweeps > 20 samples across the band)
@@ -710,6 +774,8 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
     w_eff_ms, w_src = _exp.effective_width_ms(
         w_model_ms, w_meas_ms, snr,
         snr_min=_exp.WIDTH_SNR_MIN if width_snr_min is None else float(width_snr_min))
+    if fixed_w_eff_ms is not None and math.isfinite(float(fixed_w_eff_ms)) and fixed_w_eff_ms > 0:
+        w_eff_ms, w_src = float(fixed_w_eff_ms), "fixed"
     # ---- tap sources per sub-integration; per-source profile S/N at the global on-pulse
     # window (mixed jobs: each source folded on its own rows)
     sub_source, sub_frac = sub_sources(src_code, nsub, tsamp)
@@ -738,6 +804,7 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
     # expected S/N along the track (valid = non-zapped valid fraction vs time)
     snr_exp = meta.get("snr_expected")
     snr_exp_w50 = meta.get("snr_expected_w50")
+    eqw = None
     if gain_track is not None and snr_expected_fn is not None and len(gain_track) >= 1:
         # per normalisation block: gain interpolated from the track, valid fraction of the
         # non-zapped channels (zapped channels count as lost band)
@@ -748,6 +815,10 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
         tb = 0.5 * (bst[:-1] + bst[1:]) * tsamp
         dtb = np.diff(bst) * tsamp
         g_at = np.interp(tstart + tb / 86400.0, gt[:, 0], gt[:, 1])
+        # equal-weight fold vs the matched-weight radiometer expectation, over these blocks
+        _vd = vb * dtb
+        _den = math.sqrt(float(np.sum(_vd)) * float(np.sum(g_at * g_at * _vd)))
+        eqw = float(np.sum(g_at * _vd)) / _den if _den > 0 else None
         with_w = _accepts_width(snr_expected_fn)
 
         def _exp_snr(sel=slice(None), wv=w_eff_ms):
@@ -766,6 +837,7 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
                 src_stats[name]["snr_expected"] = (_exp_snr(blk_src == c) if len(present) > 1
                                                    else snr_exp)
     eff = float(snr / snr_exp) if snr_exp else None
+    snr_exp_eqw = float(snr_exp * eqw) if (snr_exp and eqw) else None
     for st_ in src_stats.values():
         e_ = st_.get("snr_expected")
         st_["efficiency"] = float(st_["snr"] / e_) if e_ else None
@@ -785,6 +857,8 @@ def fold_file(fil_path, par_path, *, dm: float, out_dir=None, meta: Optional[Dic
         w_meas_ms=float(w_meas_ms), w_model_ms=float(w_model_ms), w_eff_ms=float(w_eff_ms),
         width_source=w_src, snr_expected_w50=snr_exp_w50,
         efficiency_w50=float(snr / snr_exp_w50) if snr_exp_w50 else None,
+        eqw_factor=eqw, snr_expected_eqw=snr_exp_eqw,
+        efficiency_eqw=float(snr / snr_exp_eqw) if snr_exp_eqw else None,
         kind=str(kind), sources=src_stats,
         segments_s=[[float(a * tsamp), float((a + n) * tsamp), str(sx)] for a, n, sx in src_runs],
     ))

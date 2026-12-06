@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -90,7 +91,10 @@ DEFAULTS: Dict[str, Any] = {
                  # Posted only while EVERY search half's mon psrtrack says ring (the
                  # tap reads schema 2 and has the annulus geometry); else box-only
                  "ring": {"enabled": False, "gain_min": 0.10, "gain_rel": 0.375,
-                          "snr_min": 5.0, "dec_half_width_deg": 2.9}},
+                          "snr_min": 5.0, "dec_half_width_deg": 2.9,
+                          # ring wings for bright box transits (expected main-window
+                          # S/N >= this; None = off): folded apart into <product>/wings/
+                          "wings_snr_min": None}},
     "pointing": {"stable_min_s": 120.0, "fresh_s": 120.0, "max_el_err_deg": 0.2,
                  "max_moving_frac": 0.10, "max_dec_disagree_deg": 0.1, "min_fresh": 10,
                  "replan_dec_deg": 0.05, "unstable_grace_s": 25.0, "slew_settle_s": 600.0,
@@ -538,7 +542,10 @@ class PsrFoldService:
                 snr_expected=_finite(tp.snr_expected),
                 kind=str(tp.kind), segments=[[float(a), float(b), str(c)] for a, b, c in tp.segments],
                 snr_by_src={k: _finite(v) for k, v in tp.snr_by_src.items()},
-                w_model_ms=_finite(tp.w_model_ms), snr_expected_w50=_finite(tp.snr_expected_w50)))
+                w_model_ms=_finite(tp.w_model_ms), snr_expected_w50=_finite(tp.snr_expected_w50),
+                main_window=([float(tp.main_window[0]), float(tp.main_window[1])]
+                             if tp.main_window is not None else None),
+                snr_wings=_finite(tp.snr_wings)))
         return snap
 
     def write_plan(self, check: _sch.PointingCheck, stable: Optional[float], now: float) -> None:
@@ -675,6 +682,13 @@ class PsrFoldService:
         420 s; "`` (the DB has no kind column: the dashboard shows notes); "" for box."""
         if tp.kind == "box":
             return ""
+        if tp.main_window is not None:
+            a, b = tp.main_window
+            main_s = (float(b) - float(a)) * 86400.0
+            wing_s = tp.duration_s - main_s
+            exp = ", ".join(f"{k} {v:.1f}" for k, v in tp.snr_by_src.items())
+            return (f"WINGS job (box window + ring wings, folded apart): main {main_s:.0f} s "
+                    f"(S/N_exp {exp}); wings {wing_s:.0f} s (S/N_exp {float(tp.snr_wings or 0):.1f}); ")
         dur: Dict[str, float] = {}
         for a, b, src in tp.segments:
             dur[src] = dur.get(src, 0.0) + (float(b) - float(a)) * 86400.0
@@ -891,6 +905,15 @@ class PsrFoldService:
                     coarse_d=jobj.get("coarse_d", spec.get("coarse_d")),
                     coarse_dm=bj.get("coarse_dm"), kind=kind, job_segments=segs_mjd,
                     ra_deg=p.ra_deg if p else None, dec_deg=p.dec_deg if p else None)
+        # ring wings (schedule module doc): the main fold is the main window only, folded
+        # exactly as a box job; the wings are folded apart below (_fold_wings)
+        mw = spec.get("main_window") or jobj.get("main_window")
+        main_window = None
+        if isinstance(mw, (list, tuple)) and len(mw) == 2:
+            main_window = [float(mw[0]), float(mw[1])]
+            segs_main = _sch.clip_segments(segs_mjd, [main_window])
+            meta.update(main_window=main_window, job_kind=kind, job_segments=segs_main,
+                        kind=_sch.kind_of(segs_main) if segs_main else "box")
         # expected-S/N gain track: the job's track (sky gain), else beam.json positions
         # gain x gridding response: the primary-beam gain from the TRUE sky offset, the
         # EXACT image response of the active (format, owner kernel) at the IMAGE position
@@ -948,15 +971,17 @@ class PsrFoldService:
                                          gain=gain, dt_s=dt, valid=valid, sefd_jy=float(e["sefd_jy"]),
                                          bandwidth_hz=float(e["bandwidth_hz"]), n_pol=int(e["n_pol"]))
         f = self.cfg["fold"]
+        fold_kw = dict(
+            dm=dm_cat, out_dir=dest, meta=meta,
+            block_s=f["block_s"], sub_s=f["sub_s"], zap_z=f["zap_z"],
+            clip_sigma=f["clip_sigma"], zerodm_sigma=f["zerodm_sigma"],
+            extra_zap=f.get("extra_zap_chans") or (), phase_model=f["phase_model"],
+            ra_deg=meta["ra_deg"], dec_deg=meta["dec_deg"], gain_track=gtrack,
+            snr_expected_fn=snr_fn, python=f["python"], write_archive=bool(f["write_archive"]),
+            segments=bj.get("segments"), width_snr_min=e.get("width_snr_min"), log=LOG)
+        main_kw = dict(fold_kw, keep_mjd=[main_window]) if main_window else fold_kw
         try:
-            res = (self._fold_fn or _fold.fold_file)(
-                dest / "beam.fil", par, dm=dm_cat, out_dir=dest, meta=meta,
-                block_s=f["block_s"], sub_s=f["sub_s"], zap_z=f["zap_z"],
-                clip_sigma=f["clip_sigma"], zerodm_sigma=f["zerodm_sigma"],
-                extra_zap=f.get("extra_zap_chans") or (), phase_model=f["phase_model"],
-                ra_deg=meta["ra_deg"], dec_deg=meta["dec_deg"], gain_track=gtrack,
-                snr_expected_fn=snr_fn, python=f["python"], write_archive=bool(f["write_archive"]),
-                segments=bj.get("segments"), width_snr_min=e.get("width_snr_min"), log=LOG)
+            res = (self._fold_fn or _fold.fold_file)(dest / "beam.fil", par, **main_kw)
         except Exception as exc:                                   # noqa: BLE001
             LOG.exception("fold %s failed", job_id)
             if self.db is not None:
@@ -974,6 +999,17 @@ class PsrFoldService:
                 _plot.render_ppdot_file(str(dest / "fold.npz"), str(dest / "ppdot.png"))
             except Exception as exc:                               # noqa: BLE001
                 LOG.warning("P-Pdot plot %s failed: %s", job_id, exc)
+        wing_note = ""
+        if main_window:
+            wings = self._fold_wings(dest, par, fold_kw, meta, main_window, segs_mjd, res, job_id)
+            res["wings"] = wings
+            try:                                   # the main result.json carries the summary
+                rj = json.loads((dest / "result.json").read_text())
+                rj["wings"] = wings
+                (dest / "result.json").write_text(json.dumps(_fold._jsonable(rj), indent=1))
+            except Exception as exc:                               # noqa: BLE001
+                LOG.warning("%s: result.json wings summary not written: %s", job_id, exc)
+            wing_note = self._wing_note(wings)
         if self.db is not None:
             if not row:                                    # product folded outside the scheduler
                 self.db.upsert_transit(
@@ -987,9 +1023,62 @@ class PsrFoldService:
                 tobs_s=res.get("tobs_s"), valid_frac=res.get("valid_frac"),
                 plot_path=plot_path, archive_path=res.get("archive"),
                 fil_path=str(dest / "beam.fil"), result_path=str(dest / "result.json"))
-        LOG.info("folded %s: S/N %.1f (exp %s) DM %.2f P %.6f", job_id, res.get("snr", 0.0),
-                 res.get("snr_expected"), res.get("best_dm", 0.0), res.get("best_p", 0.0))
+            if wing_note:
+                cur = (self.db.get_transit(job_id) or {}).get("notes") or ""
+                self.db.upsert_transit(job_id, notes=(cur + wing_note)[:1000])
+        LOG.info("folded %s: S/N %.1f (exp %s) DM %.2f P %.6f%s", job_id, res.get("snr", 0.0),
+                 res.get("snr_expected"), res.get("best_dm", 0.0), res.get("best_p", 0.0),
+                 f"; {wing_note.strip()}" if wing_note else "")
         return res
+
+    def _fold_wings(self, dest: Path, par: Path, fold_kw: Dict[str, Any], meta: Dict[str, Any],
+                    main_window: List[float], segs_mjd, res: Dict[str, Any],
+                    job_id: str) -> Dict[str, Any]:
+        """Fold a wings job's ring wings (everything outside ``main_window``) apart into
+        ``dest/wings/`` with the main fold's effective width, and summarise: the wing
+        S/N, expected S/N, efficiency, their equal-weight versions, and ``ring_over_box``
+        = wing / main equal-weight efficiency (the ring response against its model,
+        relative to the box, on one transit). Never raises."""
+        from dsart.x2.psr import fold as _fold
+        wdir = dest / "wings"
+        outside = [[None, main_window[0]], [main_window[1], None]]
+        wmeta = {k: v for k, v in meta.items() if k not in ("main_window", "job_kind")}
+        wmeta.update(kind="ring", wing_of=job_id, job_segments=_sch.clip_segments(segs_mjd, outside))
+        kw = dict(fold_kw, out_dir=wdir, meta=wmeta, write_archive=False, keep_mjd=outside,
+                  fixed_w_eff_ms=res.get("w_eff_ms"))
+        try:
+            rw = (self._fold_fn or _fold.fold_file)(dest / "beam.fil", par, **kw)
+        except Exception as exc:                                   # noqa: BLE001
+            LOG.warning("wing fold %s failed: %s", job_id, exc)
+            return dict(error=str(exc)[:300])
+        plot = None
+        if self.cfg["fold"].get("plot", True):
+            try:
+                from dsart.x2.psr import plot as _plot
+                plot = _plot.render(str(wdir / "fold.npz"), str(wdir / "plot.png"))
+            except Exception as exc:                               # noqa: BLE001
+                LOG.warning("wing plot %s failed: %s", job_id, exc)
+        ring = (rw.get("sources") or {}).get("ring") or {}
+        e_w, e_m = rw.get("efficiency_eqw"), res.get("efficiency_eqw")
+        return dict(snr=rw.get("snr"), snr_expected=rw.get("snr_expected"),
+                    efficiency=rw.get("efficiency"), snr_expected_eqw=rw.get("snr_expected_eqw"),
+                    efficiency_eqw=e_w, main_efficiency_eqw=e_m,
+                    ring_over_box=float(e_w) / float(e_m) if e_w and e_m else None,
+                    duration_s=ring.get("duration_s"), valid_frac=rw.get("valid_frac"),
+                    w_eff_ms=rw.get("w_eff_ms"), best_dm=rw.get("best_dm"),
+                    result=str(wdir / "result.json"), plot=plot)
+
+    @staticmethod
+    def _wing_note(w: Mapping[str, Any]) -> str:
+        """The DB-notes line for a wing fold (the dashboard shows notes)."""
+        if w.get("error"):
+            return f"WINGS: fold failed ({w['error'][:120]}); "
+
+        def f(v, spec):
+            return format(float(v), spec) if v is not None and math.isfinite(float(v)) else "-"
+        return (f"WINGS: ring S/N {f(w.get('snr'), '.1f')} vs exp {f(w.get('snr_expected_eqw'), '.1f')} "
+                f"(eff {f(w.get('efficiency_eqw'), '.2f')}; box eff {f(w.get('main_efficiency_eqw'), '.2f')}; "
+                f"ring/box {f(w.get('ring_over_box'), '.2f')}) over {f(w.get('duration_s'), '.0f')} s; ")
 
     def resume(self) -> None:
         """Restart safety: re-fold products that were collected but not folded."""

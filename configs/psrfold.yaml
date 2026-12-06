@@ -35,6 +35,10 @@ psrfold:
                                       # signal; Gaussian track optimum = 0.375 of the peak)
       snr_min: 5.0                    # pure ring transits below this expected S/N are not posted
       dec_half_width_deg: 2.9         # catalogue |DECJ - dec| while ring jobs are on (R10)
+      wings_snr_min: 50.0             # box transits with expected S/N >= this also record the ring
+                                      # wings out to gain_min (~2 x 5.4 min); the main fold stays the
+                                      # box window, the wings fold apart into <product>/wings/ for a
+                                      # same-transit ring/box efficiency (wing S/N ~0.24 x box); null = off
 
   pointing:                           # nothing is planned until pointed and still for stable_min_s
     stable_min_s: 120.0

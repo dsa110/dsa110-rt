@@ -32,6 +32,24 @@
     </div>
     {% if beam.maps %}<p class="psr-small">expected S/N response: {{ beam.maps }}</p>{% endif %}
     {% if beam.note %}<p class="psr-small">{{ beam.note }}</p>{% endif %}
+    {% if beam.kind == 'wings' %}<p class="psr-small">S/N, expected and efficiency above are the main (box) window only, folded exactly as a box job; the ring wings are folded apart below.</p>{% endif %}
+    {% if beam.wings %}
+    <div class="psr-wings" id="psr-wings">
+        <h3 style="margin:0;">Ring wings <span class="psr-beam ring">ring</span></h3>
+        {% if beam.wings.error %}
+        <p class="psr-small">wing fold failed: {{ beam.wings.error }}</p>
+        {% else %}
+        <div class="psr-grid">
+            <div class="psr-stat"><div class="k">wing S/N</div><div class="v">{{ beam.wings.snr }}</div></div>
+            <div class="psr-stat" title="equal-weight expected S/N (the fold weights samples equally) with the ring response map and the main fold's pulse width"><div class="k">expected</div><div class="v">{{ beam.wings.snr_expected }}</div></div>
+            <div class="psr-stat"><div class="k">efficiency</div><div class="v">{{ beam.wings.efficiency }}</div></div>
+            <div class="psr-stat" title="the main (box) fold's efficiency against the same equal-weight expectation"><div class="k">box efficiency</div><div class="v">{{ beam.wings.box_efficiency }}</div></div>
+            <div class="psr-stat" title="ring efficiency / box efficiency on this transit: the measured ring response relative to its model (1 = the 0.71 ring map is right)"><div class="k">ring / box</div><div class="v">{{ beam.wings.ring_over_box }}</div></div>
+            <div class="psr-stat"><div class="k">wings (s)</div><div class="v">{{ beam.wings.duration }}</div></div>
+        </div>
+        {% endif %}
+    </div>
+    {% endif %}
     {% if v.flags %}<p class="psr-small">flags: {{ v.flags }}</p>{% endif %}
     {% if v.notes %}<p class="psr-small">notes: {{ v.notes }}</p>{% endif %}
 </div>
@@ -47,6 +65,13 @@
 {% if snr_time_ok %}
 <div class="plot-card">
     <a href="/pulsars/snr_time/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/snr_time/{{ v.job_id|urlencode }}.png" alt="S/N vs time across the transit of {{ v.psr }}"></a>
+</div>
+{% endif %}
+
+{% if wings_plot_ok %}
+<div class="plot-card">
+    <p class="psr-small" style="margin:0 0 6px;">Ring-wing fold (both wings, the box window left out)</p>
+    <a href="/pulsars/wings/{{ v.job_id|urlencode }}.png"><img class="psr-fig" src="/pulsars/wings/{{ v.job_id|urlencode }}.png" alt="ring-wing fold of {{ v.psr }}"></a>
 </div>
 {% endif %}
 

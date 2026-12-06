@@ -93,6 +93,37 @@ emit); `psrtrack.ring_error` says why not. Ring windows: gain >= 0.10 (R10) and
 ring transit needs expected S/N >= 5; ring stubs < 30 s at a box window's ends are
 trimmed (`schedule.ring` in psrfold.yaml).
 
+Ring WINGS (2026-12-06, user: "I would like to extend the recording for bright
+pulsars"; `schedule.ring.wings_snr_min`, 50, null = off): a transit through the box
+whose expected main-window S/N is >= that also records the ring on both sides out to
+`gain_min` (0.10, ~2 x 5.4 min), below the 0.375 cut. It posts as a schema-2 `mixed`
+job (ring / box / ring segments; the tap needs nothing new) with two extras the tap
+ignores (carried into beam.json): `"main_window": [mjd_from, mjd_to]` (the window
+the job would have had without wings) and `"snr_expected_wings"`. `priority` and the
+DB `snr_expected` stay the main window's.
+
+## h23 wings products
+
+For a wings job psrfold folds `beam.fil` twice (`fold.fold_file(keep_mjd=...)`): the
+MAIN fold keeps only `main_window` (the file is cut there and `tstart` moves, so it
+folds exactly like a box job: `fold.npz`, `plot.png`, `ppdot.png`, `fold.ar`,
+`result.json`, the DB row; `tobs_s` is the main window), and the WING fold keeps
+everything outside it (the box window zeroed and named "gap"; zapping uses the kept
+rows' valid fraction) into `wings/` (`fold.npz`, `plot.png`, `result.json`, no
+archive), with the main fold's effective width (`fixed_w_eff_ms`, so the duty factor
+cancels). The main `result.json` gets `main_window`, `job_kind` and a `wings` summary:
+snr, snr_expected, efficiency, snr_expected_eqw, efficiency_eqw,
+main_efficiency_eqw, `ring_over_box` (= wing / main equal-weight efficiency: the
+ring response against its 0.71 model, relative to the box, on one transit),
+duration_s, valid_frac, w_eff_ms, best_dm, result, plot (or `{"error": ...}`); the DB
+notes get a `WINGS: ...` line. The dashboard shows the beam as "wings", the summary on
+the transit page and the wing plot at `/pulsars/wings/<job_id>.png`.
+
+Every fold also reports `eqw_factor = sum(g v dt) / sqrt(sum(v dt) sum(g^2 v dt))`
+over its normalisation blocks and `snr_expected_eqw` / `efficiency_eqw`: the expected
+S/N of an EQUAL-weight fold (what the fold does) rather than the matched-weight
+radiometer number (0.977 of it for a box window, 0.918 for ring wings).
+
 ## Node status -- etcd `/mon/psrtrack/<job_id>/s<sid>g<g>` (JSON; tap writes)
 
 ```json
@@ -195,7 +226,8 @@ job_tag, mjd_transit, mjd_start, mjd_stop, mjd_post, utc_transit, utc_start,
 utc_stop, duration_s, dm, p0_s, s1400_mjy, w50_ms, binary, low_dm, coarse_d, fine_dm,
 gain_peak, min_sep_deg, snr_expected; since x2/fu-psr also kind, segments, snr_by_src,
 w_model_ms, snr_expected_w50 per transit and a top-level `ring` {enabled, capable,
-reason, n_halves}. The dashboard joins a planned transit to its
+reason, n_halves}; since the ring wings also main_window and snr_wings (null for
+jobs without wings). The dashboard joins a planned transit to its
 DB row by psr + transit within 0.02 d (live row preferred over a cancelled one).
 
 ## Slews (user requirement: must work automatically at any new dec)

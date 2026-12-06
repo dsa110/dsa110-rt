@@ -114,7 +114,8 @@ _ORDER = ("ORDER BY (mjd_transit IS NULL), mjd_transit DESC, "
           "updated_unix DESC")
 
 
-BEAM_KINDS = ("box", "ring", "mixed")
+#: "wings" = a bright box transit that also recorded the ring wings (folded apart)
+BEAM_KINDS = ("box", "ring", "mixed", "wings")
 
 
 def _kind_of_segments(segs: Any) -> Optional[str]:
@@ -136,6 +137,8 @@ def _spec_kind(spec_json: Any) -> Optional[str]:
         return None
     if not isinstance(s, dict):
         return None
+    if s.get("main_window"):
+        return "wings"
     k = str(s.get("kind") or "").lower()
     if k in BEAM_KINDS:
         return k
@@ -144,7 +147,10 @@ def _spec_kind(spec_json: Any) -> Optional[str]:
 
 def _notes_kind(notes: Any) -> Optional[str]:
     n = str(notes or "").lstrip().upper()
-    return "ring" if n.startswith("RING JOB") else ("mixed" if n.startswith("MIXED JOB") else None)
+    for prefix, k in (("RING JOB", "ring"), ("MIXED JOB", "mixed"), ("WINGS JOB", "wings")):
+        if n.startswith(prefix):
+            return k
+    return None
 
 
 def _attach_kind(rows: list[dict]) -> list[dict]:
@@ -413,6 +419,8 @@ def beam_view(row: dict, result: Optional[dict]) -> dict:
     these keys and read as box."""
     r = result if isinstance(result, dict) else {}
     kind = str(r.get("kind") or row.get("kind") or "box").lower()
+    if r.get("main_window") or isinstance(r.get("wings"), dict) or row.get("kind") == "wings":
+        kind = "wings"
     secs: dict[str, float] = {}
     for s in r.get("segments_s") or []:
         try:
@@ -427,6 +435,16 @@ def beam_view(row: dict, result: Optional[dict]) -> dict:
         if m and str(m) not in [x for _, x in maps]:
             maps.append((lab, str(m)))
     sec = (lambda k: f"{secs[k]:.0f}" if k in secs else ("0" if secs else DASH))
+    w = r.get("wings") if isinstance(r.get("wings"), dict) else None
+    wings = None
+    if w is not None:
+        wings = {"error": str(w.get("error") or ""),
+                 "snr": fmt(w.get("snr"), ".1f"),
+                 "snr_expected": fmt(w.get("snr_expected_eqw"), ".1f"),
+                 "efficiency": fmt(w.get("efficiency_eqw"), ".2f"),
+                 "box_efficiency": fmt(w.get("main_efficiency_eqw"), ".2f"),
+                 "ring_over_box": fmt(w.get("ring_over_box"), ".2f"),
+                 "duration": fmt(w.get("duration_s"), ".0f")}
     return {
         "kind": kind,
         "kind_cls": kind if kind in BEAM_KINDS else "unknown",
@@ -434,6 +452,7 @@ def beam_view(row: dict, result: Optional[dict]) -> dict:
         "has_segments": bool(secs),
         "maps": ", ".join(f"{lab} {m}" for lab, m in maps),
         "note": BOX_ONLY_NOTE if kind == "box" and secs else "",
+        "wings": wings,
     }
 
 
@@ -581,8 +600,12 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
         kind = str(t.get("kind") or "").lower()
         if kind not in BEAM_KINDS:
             kind = _kind_of_segments(t.get("segments")) or "box"
+        if t.get("main_window"):
+            kind = "wings"
         sbs = t.get("snr_by_src") if isinstance(t.get("snr_by_src"), dict) else {}
         by_src = ", ".join(f"{k} {fmt(sbs[k], '.1f')}" for k in ("box", "ring") if k in sbs)
+        if t.get("main_window") and t.get("snr_wings") is not None:
+            by_src = (by_src + ", " if by_src else "") + f"wings {fmt(t.get('snr_wings'), '.1f')}"
         v["rows"].append({
             "psr": str(t.get("psr") or ""),
             "name": str(t.get("psr_name") or ""),
@@ -707,6 +730,7 @@ def pulsar_detail(job_id: str):
         "pulsar_detail.html", active_tab="pulsars", job_id=job_id, error="",
         v=view_row(row), beam=beam_view(row, result), plot_ok=plot_file(row) is not None,
         ppdot_ok=product_file(row, "ppdot.png") is not None,
+        wings_plot_ok=product_file(row, "wings/plot.png") is not None,
         snr_time_ok=product_file(row, "fold.npz") is not None,
         par_text=par_text, par_note=par_note,
         db_items=_kv_items(row), result_items=_kv_items(result or {}),
@@ -744,6 +768,15 @@ def _row_or_404(job_id: str) -> dict:
 @bp.route("/pulsars/ppdot/<job_id>.png")
 def pulsar_ppdot(job_id: str):
     q = product_file(_row_or_404(job_id), "ppdot.png")
+    if q is None:
+        abort(404)
+    return send_file(q, mimetype="image/png", max_age=60)
+
+
+@bp.route("/pulsars/wings/<job_id>.png")
+def pulsar_wings_img(job_id: str):
+    """The ring-wing fold's diagnostic plot (wings jobs only)."""
+    q = product_file(_row_or_404(job_id), "wings/plot.png")
     if q is None:
         abort(404)
     return send_file(q, mimetype="image/png", max_age=60)

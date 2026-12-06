@@ -576,3 +576,63 @@ def test_plan_beam_column_and_ring_planning(client, tmp_path, monkeypatch):
     plan["ring"] = {"enabled": False}
     p.write_text(json.dumps(plan))
     assert "ring (fan-beam) planning off" in client.get("/pulsars").get_data(as_text=True)
+    # a bright box transit with ring wings
+    plan["transits"][2].update(kind="mixed", main_window=[1.0, 2.0], snr_wings=98.4,
+                               snr_by_src={"box": 450.2}, segments=None)
+    p.write_text(json.dumps(plan))
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert '<span class="psr-beam wings">wings</span>' in html and "(box 450.2, wings 98.4)" in html
+
+
+def test_wings_job_kind_detail_and_plot(client, tmp_path, monkeypatch):
+    import json
+    import time as _t
+
+    import psrfold_synth
+
+    now = _t.time()
+    d = tmp_path / "20261206" / "J1136+1551_w"
+    d.mkdir(parents=True)
+    (d / "result.json").write_text(json.dumps({
+        "kind": "box", "main_window": [61380.6, 61380.61],
+        "response_map": "baselines:kb1.75x1.75b2.69,3.06",
+        "segments_s": [[0.0, 750.3, "box"]],
+        "wings": {"snr": 23.4, "snr_expected": 110.0, "snr_expected_eqw": 101.2, "efficiency": 0.21,
+                  "efficiency_eqw": 0.2312, "main_efficiency_eqw": 0.2257, "ring_over_box": 1.0244,
+                  "duration_s": 641.6}}))
+    con = sqlite3.connect(str(tmp_path / "psrfold.sqlite"))
+    con.execute(psrfold_synth.SCHEMA)
+    con.execute("CREATE TABLE jobs (job_id TEXT PRIMARY KEY, spec_json TEXT)")
+    con.execute("INSERT INTO transits (job_id, psr, mjd_transit, state, snr, notes, result_path, "
+                "updated_unix) VALUES (?,?,?,?,?,?,?,?)",
+                ("J1136+1551_w", "J1136+1551", _mjd(now - 600), "folded", 99.7,
+                 "WINGS job (box window + ring wings, folded apart): ...", str(d / "result.json"), now))
+    con.execute("INSERT INTO jobs VALUES (?, ?)", ("J1136+1551_w", json.dumps(
+        {"schema": 2, "kind": "mixed", "main_window": [61380.6, 61380.61],
+         "segments": [[1, 2, "ring"], [2, 3, "box"], [3, 4, "ring"]]})))
+    con.commit()
+    con.close()
+    monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
+    monkeypatch.delenv("DSA_PSRFOLD_DB", raising=False)
+    html = client.get("/pulsars/history/J1136+1551").get_data(as_text=True)
+    assert '<span class="psr-beam wings">wings</span>' in html
+    html = client.get("/pulsars/J1136%2B1551_w").get_data(as_text=True)
+    assert 'id="psr-beam-kind">wings beam<' in html and 'id="psr-wings"' in html
+    assert "main (box) window only" in html and "box only:" not in html
+    assert re.search(r'ring / box</div><div class="v">1.02<', html)
+    assert re.search(r'wing S/N</div><div class="v">23.4<', html)
+    assert re.search(r'expected</div><div class="v">101.2<', html)
+    assert "/pulsars/wings/" not in html                      # no wing plot yet
+    assert client.get("/pulsars/wings/J1136%2B1551_w.png").status_code == 404
+    (d / "wings").mkdir()
+    (d / "wings" / "plot.png").write_bytes(PNG + b"\0" * 64)
+    html = client.get("/pulsars/J1136%2B1551_w").get_data(as_text=True)
+    assert 'src="/pulsars/wings/J1136%2B1551_w.png"' in html
+    r = client.get("/pulsars/wings/J1136%2B1551_w.png")
+    assert r.status_code == 200 and r.data.startswith(PNG)
+    # a failed wing fold says so
+    rj = json.loads((d / "result.json").read_text())
+    rj["wings"] = {"error": "keep_mjd selects only 0 samples"}
+    (d / "result.json").write_text(json.dumps(rj))
+    html = client.get("/pulsars/J1136%2B1551_w").get_data(as_text=True)
+    assert "wing fold failed: keep_mjd selects only 0 samples" in html
