@@ -114,31 +114,89 @@ _ORDER = ("ORDER BY (mjd_transit IS NULL), mjd_transit DESC, "
           "updated_unix DESC")
 
 
+BEAM_KINDS = ("box", "ring", "mixed")
+
+
+def _kind_of_segments(segs: Any) -> Optional[str]:
+    """"box" / "ring" / "mixed" from ``[[from, to, src], ...]`` (None if unusable)."""
+    if not isinstance(segs, list):
+        return None
+    srcs = {str(s[2]) for s in segs if isinstance(s, (list, tuple)) and len(s) >= 3} - {"gap"}
+    if not srcs:
+        return None
+    return "mixed" if len(srcs) > 1 else ("ring" if srcs == {"ring"} else "box")
+
+
+def _spec_kind(spec_json: Any) -> Optional[str]:
+    """The beam kind of a posted job spec: ``kind`` (schema 2), else its ``segments``,
+    else "box" for any valid spec (schema 1 jobs are box-only)."""
+    try:
+        s = json.loads(spec_json) if isinstance(spec_json, (str, bytes)) else spec_json
+    except ValueError:
+        return None
+    if not isinstance(s, dict):
+        return None
+    k = str(s.get("kind") or "").lower()
+    if k in BEAM_KINDS:
+        return k
+    return _kind_of_segments(s.get("segments")) or "box"
+
+
+def _notes_kind(notes: Any) -> Optional[str]:
+    n = str(notes or "").lstrip().upper()
+    return "ring" if n.startswith("RING JOB") else ("mixed" if n.startswith("MIXED JOB") else None)
+
+
+def _attach_kind(rows: list[dict]) -> list[dict]:
+    """Adds ``kind`` (box / ring / mixed) to transit rows: from the ``jobs`` table's
+    posted spec, else the fold's notes ("RING job ..." / "MIXED job ..."), else box.
+    Never raises (an older DB without ``jobs`` just falls back)."""
+    ids = [str(r.get("job_id")) for r in rows if r.get("job_id")]
+    kinds: dict[str, str] = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        try:
+            got = _query("SELECT job_id, spec_json FROM jobs WHERE job_id IN "
+                         f"({', '.join('?' * len(chunk))})", tuple(chunk))
+        except DbUnavailable:
+            break
+        for g in got:
+            k = _spec_kind(g.get("spec_json"))
+            if k:
+                kinds[str(g["job_id"])] = k
+    for r in rows:
+        r["kind"] = kinds.get(str(r.get("job_id"))) or _notes_kind(r.get("notes")) or "box"
+    return rows
+
+
 def fetch_transits(psr: Optional[str] = None, limit: int = 500) -> list[dict]:
     if psr:
-        return _query(f"SELECT * FROM transits WHERE psr = ? {_ORDER} LIMIT ?",
-                      (psr, int(limit)))
-    return _query(f"SELECT * FROM transits {_ORDER} LIMIT ?", (int(limit),))
+        return _attach_kind(_query(f"SELECT * FROM transits WHERE psr = ? {_ORDER} LIMIT ?",
+                                   (psr, int(limit))))
+    return _attach_kind(_query(f"SELECT * FROM transits {_ORDER} LIMIT ?", (int(limit),)))
 
 
 def fetch_transit(job_id: str) -> Optional[dict]:
-    rows = _query("SELECT * FROM transits WHERE job_id = ?", (job_id,))
+    rows = _attach_kind(_query("SELECT * FROM transits WHERE job_id = ?", (job_id,)))
     return rows[0] if rows else None
 
 
 def fetch_active() -> list[dict]:
     """DB rows not finished yet (posted, recording, or pulled and awaiting the fold)."""
     q = ", ".join("?" * len(ACTIVE_STATES))
-    return _query(f"SELECT * FROM transits WHERE state IN ({q}) {_ORDER}", ACTIVE_STATES)
+    return _attach_kind(_query(f"SELECT * FROM transits WHERE state IN ({q}) {_ORDER}",
+                               ACTIVE_STATES))
 
 
 def fetch_observed(psr: Optional[str] = None) -> list[dict]:
     """Finished, non-cancelled DB rows (folded / failed / missing), newest first."""
     q = ", ".join("?" * len(OBSERVED_STATES))
     if psr:
-        return _query(f"SELECT * FROM transits WHERE state IN ({q}) AND psr = ? {_ORDER}",
-                      OBSERVED_STATES + (psr,))
-    return _query(f"SELECT * FROM transits WHERE state IN ({q}) {_ORDER}", OBSERVED_STATES)
+        return _attach_kind(_query(
+            f"SELECT * FROM transits WHERE state IN ({q}) AND psr = ? {_ORDER}",
+            OBSERVED_STATES + (psr,)))
+    return _attach_kind(_query(f"SELECT * FROM transits WHERE state IN ({q}) {_ORDER}",
+                               OBSERVED_STATES))
 
 
 def state_counts() -> dict:
@@ -267,9 +325,12 @@ def view_row(row: dict) -> dict:
     p0 = _num(row.get("p0_cat"))
     tobs = _num(row.get("tobs_s"))
     state = str(row.get("state") or "unknown")
+    kind = str(row.get("kind") or "box").lower()
     return {
         "job_id": str(row.get("job_id") or ""),
         "psr": str(row.get("psr") or ""),
+        "kind": kind,
+        "kind_cls": kind if kind in BEAM_KINDS else "unknown",
         "utc": utc_str(row),
         "dm": fmt(row.get("dm_cat"), ".2f"),
         "p0_ms": DASH if math.isnan(p0) else f"{p0 * 1e3:.3f}",
@@ -319,8 +380,10 @@ def pulsar_summary(rows: list[dict]) -> list[dict]:
         folded = [r for r in rs if str(r.get("state")) == "folded"]
         last_f = view_row(folded[0]) if folded else None
         snrs = [v for v in (_num(r.get("snr")) for r in folded) if not math.isnan(v)]
+        kinds = [str(r.get("kind") or "box").lower() for r in rs]
         out.append({
             "psr": psr,
+            "beams": [(k, kinds.count(k)) for k in BEAM_KINDS if k in kinds],
             "flags": latest["flags"],
             "dm": latest["dm"],
             "p0_ms": latest["p0_ms"],
@@ -336,6 +399,58 @@ def pulsar_summary(rows: list[dict]) -> list[dict]:
             "best_snr": fmt(max(snrs), ".1f") if snrs else DASH,
         })
     return out
+
+
+BOX_ONLY_NOTE = ("box only: the window ends at the box edge, where the fan-beam (ring) "
+                 "response falls below 0.375 of this transit's peak signal; with an "
+                 "equal-weight fold those samples would lower the S/N")
+
+
+def beam_view(row: dict, result: Optional[dict]) -> dict:
+    """Detail-page beam facts: the job's kind, seconds recorded through the box beam,
+    the ring (fan-beam) and tap-paused gaps (result.json ``segments_s``), and the
+    response map(s) the expected S/N used. Folds from before the ring have none of
+    these keys and read as box."""
+    r = result if isinstance(result, dict) else {}
+    kind = str(r.get("kind") or row.get("kind") or "box").lower()
+    secs: dict[str, float] = {}
+    for s in r.get("segments_s") or []:
+        try:
+            a, b, src = float(s[0]), float(s[1]), str(s[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(a) and math.isfinite(b) and b > a:
+            secs[src] = secs.get(src, 0.0) + (b - a)
+    maps = []
+    for key, lab in (("response_map", "map"), ("response_map_ring", "ring map")):
+        m = r.get(key)
+        if m and str(m) not in [x for _, x in maps]:
+            maps.append((lab, str(m)))
+    sec = (lambda k: f"{secs[k]:.0f}" if k in secs else ("0" if secs else DASH))
+    return {
+        "kind": kind,
+        "kind_cls": kind if kind in BEAM_KINDS else "unknown",
+        "box_s": sec("box"), "ring_s": sec("ring"), "gap_s": sec("gap"),
+        "has_segments": bool(secs),
+        "maps": ", ".join(f"{lab} {m}" for lab, m in maps),
+        "note": BOX_ONLY_NOTE if kind == "box" and secs else "",
+    }
+
+
+def ring_planning(plan: dict) -> Optional[dict]:
+    """plan.json ``ring`` header -> ``{"on": bool, "text": str}`` (None if the plan
+    predates the ring)."""
+    rg = plan.get("ring")
+    if not isinstance(rg, dict):
+        return None
+    n = rg.get("n_halves")
+    if not rg.get("enabled"):
+        return {"on": False, "text": "ring (fan-beam) planning off: box jobs only"}
+    if not rg.get("capable"):
+        why = str(rg.get("reason") or "not every search half reports the ring tap")
+        return {"on": False, "text": f"ring planning on but not usable ({why}): box jobs only"}
+    halves = f" ({n} search halves ring-capable)" if isinstance(n, int) else ""
+    return {"on": True, "text": f"ring (fan-beam) planning on{halves}"}
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +539,7 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
         "lookahead": fmt(plan.get("lookahead_h"), ".0f"),
         "lead": fmt(plan.get("post_lead_min"), ".0f"),
         "stable_min": fmt(_num(plan.get("stable_min_s")) / 60.0, ".0f"),
+        "ring": ring_planning(plan),
         "rows": [],
     }
     for t in plan.get("transits") or []:
@@ -462,9 +578,17 @@ def plan_view(plan: dict, db_rows: list[dict], now_unix: float,
             note = ACTIVE_NOTES.get(state, "")
         p0 = _num(t.get("p0_s"))
         flags = [n for k, n in (("low_dm", "low DM"), ("binary", "binary")) if t.get(k)]
+        kind = str(t.get("kind") or "").lower()
+        if kind not in BEAM_KINDS:
+            kind = _kind_of_segments(t.get("segments")) or "box"
+        sbs = t.get("snr_by_src") if isinstance(t.get("snr_by_src"), dict) else {}
+        by_src = ", ".join(f"{k} {fmt(sbs[k], '.1f')}" for k in ("box", "ring") if k in sbs)
         v["rows"].append({
             "psr": str(t.get("psr") or ""),
             "name": str(t.get("psr_name") or ""),
+            "kind": kind,
+            "kind_cls": kind,
+            "snr_by_src": by_src,
             "utc": (mjd_to_dt(t.get("mjd_transit")).strftime("%Y-%m-%d %H:%M:%S")
                     if mjd_to_dt(t.get("mjd_transit")) else DASH),
             "window": f"{_hms(t.get('mjd_start'))}–{_hms(t.get('mjd_stop'))}",
@@ -501,7 +625,8 @@ def active_view(row: dict, now_unix: float) -> dict:
     else:
         when = f"transit {fmt_span(now_unix - t)} ago"
     return {
-        "psr": v["psr"], "name": "", "utc": v["utc"], "window": DASH,
+        "psr": v["psr"], "name": "", "kind": v["kind"], "kind_cls": v["kind_cls"],
+        "snr_by_src": "", "utc": v["utc"], "window": DASH,
         "dur_min": fmt(_num(row.get("tobs_s")) / 60.0, ".1f"), "when": when,
         "in_progress": v["state"] == "recording", "dm": v["dm"], "p0_ms": v["p0_ms"],
         "s1400": v["s1400"], "gain": DASH, "snr_expected": v["snr_expected"],
@@ -580,7 +705,7 @@ def pulsar_detail(job_id: str):
     par_text, par_note = read_par(row)
     resp = make_response(render_template(
         "pulsar_detail.html", active_tab="pulsars", job_id=job_id, error="",
-        v=view_row(row), plot_ok=plot_file(row) is not None,
+        v=view_row(row), beam=beam_view(row, result), plot_ok=plot_file(row) is not None,
         ppdot_ok=product_file(row, "ppdot.png") is not None,
         snr_time_ok=product_file(row, "fold.npz") is not None,
         par_text=par_text, par_note=par_note,

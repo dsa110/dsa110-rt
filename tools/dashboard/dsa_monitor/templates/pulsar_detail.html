@@ -11,6 +11,7 @@
     <div class="psr-head">
         <h2 style="margin:0;">PSR {{ v.psr }}</h2>
         <span class="psr-state {{ v.state_cls }}">{{ v.state }}</span>
+        <span class="psr-beam {{ beam.kind_cls }}" id="psr-beam-kind">{{ beam.kind }} beam</span>
         <span class="psr-small">{{ v.job_id }} · transit {{ v.utc }} UTC</span>
         <a class="psr-small" href="/pulsars/history/{{ v.psr|urlencode }}">history</a>
         <a class="psr-small" href="/pulsars">← all pulsars</a>
@@ -23,7 +24,14 @@
         <div class="psr-stat"><div class="k">P0 (ms)</div><div class="v">{{ v.p0_ms }}</div></div>
         <div class="psr-stat"><div class="k">S1400 (mJy)</div><div class="v">{{ v.s1400 }}</div></div>
         <div class="psr-stat"><div class="k">t_obs (s)</div><div class="v">{{ v.tobs }}</div></div>
+        {% if beam.has_segments %}
+        <div class="psr-stat" title="seconds recorded through the imaging box"><div class="k">box (s)</div><div class="v">{{ beam.box_s }}</div></div>
+        <div class="psr-stat" title="seconds recorded through the fan-beam annulus outside the box (response 0.71 of the box)"><div class="k">ring (s)</div><div class="v">{{ beam.ring_s }}</div></div>
+        <div class="psr-stat" title="seconds the tap paused (search lag) — zero-filled, not folded"><div class="k">tap gaps (s)</div><div class="v">{{ beam.gap_s }}</div></div>
+        {% endif %}
     </div>
+    {% if beam.maps %}<p class="psr-small">expected S/N response: {{ beam.maps }}</p>{% endif %}
+    {% if beam.note %}<p class="psr-small">{{ beam.note }}</p>{% endif %}
     {% if v.flags %}<p class="psr-small">flags: {{ v.flags }}</p>{% endif %}
     {% if v.notes %}<p class="psr-small">notes: {{ v.notes }}</p>{% endif %}
 </div>

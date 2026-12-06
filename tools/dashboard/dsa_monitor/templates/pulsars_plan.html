@@ -6,6 +6,7 @@
             {%- if plan.n_catalog is not none %} · {{ plan.n_catalog }} catalogue pulsars ≥ {{ plan.s1400_min }} mJy within ±{{ plan.half_width }}°{% endif %}
             · jobs post {{ plan.lead }} min before the window</span>
         <span class="psr-small">plan updated {{ plan.generated }} UTC ({{ plan.age }} ago)</span>
+        {% if plan.ring %}<span class="psr-small" id="psr-ring-planning"><span class="psr-beam {{ 'ring' if plan.ring.on else 'box' }}">{{ 'ring on' if plan.ring.on else 'box only' }}</span> {{ plan.ring.text }}</span>{% endif %}
         {% endif %}
     </div>
     {% if not plan %}
@@ -24,7 +25,9 @@
     <table class="psr" id="psr-current">
         <thead>
         <tr>
-            <th>UTC (transit)</th><th>PSR</th><th>window (UTC)</th><th class="num">min</th><th>when</th>
+            <th>UTC (transit)</th><th>PSR</th>
+            <th title="box = the 250 x 250 px imaging box; ring = the fan-beam annulus outside it (response 0.71 of the box); mixed = both">beam</th>
+            <th>window (UTC)</th><th class="num">min</th><th>when</th>
             <th class="num">DM</th><th class="num">P0 (ms)</th><th class="num">S1400 (mJy)</th>
             <th class="num" title="peak primary-beam power gain along the track">peak gain</th>
             <th class="num" title="radiometer S/N incl. primary beam and gridding taper (SEFD estimate)">expected S/N</th>
@@ -38,6 +41,7 @@
             <td><a href="/pulsars/history/{{ r.psr|urlencode }}" title="history of {{ r.psr }}">{{ r.name or r.psr }}</a>
                 {% if r.name and r.name != r.psr %}<span class="psr-small">{{ r.psr }}</span>{% endif %}
                 {% if r.flags %}<span class="psr-small">({{ r.flags }})</span>{% endif %}</td>
+            <td><span class="psr-beam {{ r.kind_cls }}">{{ r.kind }}</span></td>
             <td class="mono">{{ r.window }}</td>
             <td class="num">{{ r.dur_min }}</td>
             <td>{{ r.when }}</td>
@@ -45,7 +49,7 @@
             <td class="num">{{ r.p0_ms }}</td>
             <td class="num">{{ r.s1400 }}</td>
             <td class="num">{{ r.gain }}</td>
-            <td class="num">{{ r.snr_expected }}</td>
+            <td class="num"{% if r.snr_by_src %} title="by beam: {{ r.snr_by_src }}"{% endif %}>{{ r.snr_expected }}{% if r.snr_by_src and r.kind == 'mixed' %} <span class="psr-small">({{ r.snr_by_src }})</span>{% endif %}</td>
             <td><span class="psr-state {{ r.state_cls }}">{{ r.state }}</span>{% if r.note %} <span class="psr-small">{{ r.note }}</span>{% endif %}</td>
             <td>{% if r.job_id %}<a href="/pulsars/{{ r.job_id|urlencode }}">details</a>{% endif %}</td>
         </tr>

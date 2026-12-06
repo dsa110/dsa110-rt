@@ -40,6 +40,7 @@
         <tr>
             <th>PSR</th><th class="num">DM</th><th class="num">P0 (ms)</th><th class="num">S1400 (mJy)</th>
             <th class="num" title="finished transits: folded, failed or missing (cancelled ones are not counted)">observations</th>
+            <th title="observations by beam: box = the imaging box, ring = the fan-beam annulus outside it, mixed = both">beams</th>
             <th>last observed (UTC)</th>
             <th class="num" title="S/N of the most recent folded transit">last S/N</th>
             <th class="num" title="expected S/N of the most recent folded transit">expected</th>
@@ -55,6 +56,7 @@
             <td class="num">{{ p.p0_ms }}</td>
             <td class="num">{{ p.s1400 }}</td>
             <td class="num">{{ p.n_obs }}{% if p.n_folded < p.n_obs %} <span class="psr-small">({{ p.n_obs - p.n_folded }} not folded)</span>{% endif %}</td>
+            <td>{% for k, n in p.beams %}<span class="psr-beam {{ k }}">{{ k }}{% if p.beams|length > 1 or n > 1 %} {{ n }}{% endif %}</span> {% endfor %}</td>
             <td class="mono">{{ p.last_utc }}{% if p.last_state != 'folded' %} <span class="psr-state {{ p.last_state_cls }}">{{ p.last_state }}</span>{% endif %}</td>
             <td class="num">{{ p.last_snr }}</td>
             <td class="num">{{ p.last_snr_expected }}</td>

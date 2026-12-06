@@ -448,3 +448,131 @@ def test_fmt_span():
     import psrfold_pages as P
     assert P.fmt_span(40.2) == "40s" and P.fmt_span(720) == "12m"
     assert P.fmt_span(3900) == "1h 05m" and P.fmt_span(-5) == "0s"
+
+
+# ---------------------------------------------------------------------------
+# Beam kind (box / ring fan-beam / mixed)
+# ---------------------------------------------------------------------------
+
+
+def _beam_tree(tmp_path, monkeypatch):
+    """A DB with a jobs table: ring (schema 2 kind), mixed (segments only), box
+    (schema 1 spec), a ring fold known only from its notes, and a box fold with
+    neither. The ring and box folds have a result.json with segments_s."""
+    import json
+    import time as _t
+
+    import psrfold_synth
+
+    now = _t.time()
+    day = 86164.0
+    res = tmp_path / "20261206" / "J0659+1414_r" / "result.json"
+    res.parent.mkdir(parents=True)
+    res.write_text(json.dumps({
+        "kind": "ring", "response_map": "baselines:ring", "response_map_ring": "baselines:ring",
+        "segments_s": [[0.0, 347.7, "ring"], [347.7, 361.0, "gap"], [361.0, 920.1, "ring"]]}))
+    box_res = tmp_path / "20261206" / "J1136+1551_b" / "result.json"
+    box_res.parent.mkdir(parents=True)
+    box_res.write_text(json.dumps({
+        "kind": "box", "response_map": "baselines:kb1.75x1.75b2.69,3.06",
+        "segments_s": [[0.0, 169.3, "box"], [169.3, 181.8, "gap"], [181.8, 750.3, "box"]]}))
+    rows = [  # job_id, psr, mjd_transit, state, notes, result_path
+        ("J0659+1414_r", "J0659+1414", _mjd(now - 3600), "folded",
+         "RING job (fan-beam tap): ring 920 s; S/N_exp ring 10.5", str(res)),
+        ("J0659+1414_n", "J0659+1414", _mjd(now - 3600 - day), "folded",
+         "RING job (fan-beam tap): ring 920 s", None),
+        ("J0659+1414_m", "J0659+1414", _mjd(now - 3600 - 2 * day), "folded", "", None),
+        ("J1136+1551_b", "J1136+1551", _mjd(now - 1800), "folded", "", str(box_res)),
+        ("J1136+1551_o", "J1136+1551", _mjd(now - 1800 - day), "folded", None, None),
+    ]
+    specs = {
+        "J0659+1414_r": {"schema": 2, "kind": "ring", "segments": [[1.0, 2.0, "ring"]]},
+        "J0659+1414_m": {"schema": 2, "segments": [[1.0, 1.5, "ring"], [1.5, 2.0, "box"]]},
+        "J1136+1551_b": {"schema": 1, "track": []},
+    }
+    con = sqlite3.connect(str(tmp_path / "psrfold.sqlite"))
+    con.execute(psrfold_synth.SCHEMA)
+    con.execute("CREATE TABLE jobs (job_id TEXT PRIMARY KEY, spec_json TEXT)")
+    for jid, psr, mt, st, notes, rp in rows:
+        con.execute("INSERT INTO transits (job_id, psr, mjd_transit, state, snr, notes, "
+                    "result_path, updated_unix) VALUES (?,?,?,?,?,?,?,?)",
+                    (jid, psr, mt, st, 12.0, notes, rp, now))
+    for jid, s in specs.items():
+        con.execute("INSERT INTO jobs VALUES (?, ?)", (jid, json.dumps(s)))
+    con.commit()
+    con.close()
+    monkeypatch.setenv("DSA_PSRFOLD_ROOT", str(tmp_path))
+    monkeypatch.delenv("DSA_PSRFOLD_DB", raising=False)
+    monkeypatch.delenv("DSA_PSRFOLD_PLAN", raising=False)
+    return now
+
+
+def test_beam_kind_from_spec_segments_notes(tmp_path, monkeypatch):
+    import psrfold_pages as P
+    _beam_tree(tmp_path, monkeypatch)
+    kinds = {r["job_id"]: r["kind"] for r in P.fetch_observed()}
+    assert kinds == {"J0659+1414_r": "ring", "J0659+1414_n": "ring", "J0659+1414_m": "mixed",
+                     "J1136+1551_b": "box", "J1136+1551_o": "box"}
+    assert P._spec_kind("{not json") is None and P._spec_kind('{"schema": 1}') == "box"
+    assert P._kind_of_segments([[0, 1, "gap"]]) is None
+    assert P._notes_kind("MIXED job (box + fan-beam taps)") == "mixed"
+
+
+def test_beam_kind_without_jobs_table_is_box(client, env_tree):
+    import psrfold_pages as P
+    assert {r["kind"] for r in P.fetch_observed()} == {"box"}
+    html = client.get("/pulsars/history/B1933+16").get_data(as_text=True)
+    assert '<span class="psr-beam box">box</span>' in html
+
+
+def test_beam_column_history_observed_and_detail(client, tmp_path, monkeypatch):
+    _beam_tree(tmp_path, monkeypatch)
+    html = client.get("/pulsars/history/J0659+1414").get_data(as_text=True)
+    assert html.count('<span class="psr-beam ring">ring</span>') == 2
+    assert html.count('<span class="psr-beam mixed">mixed</span>') == 1
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert '<span class="psr-beam ring">ring 2</span>' in html
+    assert '<span class="psr-beam mixed">mixed 1</span>' in html
+    assert '<span class="psr-beam box">box 2</span>' in html
+    # ring detail: seconds per beam from segments_s, the ring response map, no box note
+    html = client.get("/pulsars/J0659%2B1414_r").get_data(as_text=True)
+    assert 'id="psr-beam-kind">ring beam<' in html
+    assert re.search(r'ring \(s\)</div><div class="v">907<', html)
+    assert re.search(r'box \(s\)</div><div class="v">0<', html)
+    assert re.search(r'tap gaps \(s\)</div><div class="v">13<', html)
+    assert "map baselines:ring" in html and "box only:" not in html
+    # box detail explains why no ring was recorded
+    html = client.get("/pulsars/J1136%2B1551_b").get_data(as_text=True)
+    assert 'id="psr-beam-kind">box beam<' in html and "box only: the window ends" in html
+    assert re.search(r'box \(s\)</div><div class="v">738<', html)
+    # a pre-ring fold: kind only, no seconds, no note
+    html = client.get("/pulsars/J1136%2B1551_o").get_data(as_text=True)
+    assert 'id="psr-beam-kind">box beam<' in html
+    assert "ring (s)" not in html and "box only:" not in html
+
+
+def test_plan_beam_column_and_ring_planning(client, tmp_path, monkeypatch):
+    import json
+    _plan_tree(tmp_path, monkeypatch)
+    p = tmp_path / "plan.json"
+    plan = json.loads(p.read_text())
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "psr-ring-planning" not in html                      # a pre-ring plan: no header
+    assert html.count('<span class="psr-beam box">box</span>') == 3   # no kind -> box
+    plan["ring"] = {"enabled": True, "capable": True, "reason": "", "n_halves": 8}
+    plan["transits"][2].update(kind="ring", snr_by_src={"ring": 7.0})
+    plan["transits"][3].update(segments=[[0, 1, "ring"], [1, 2, "box"], [2, 3, "ring"]],
+                               snr_by_src={"box": 20.1, "ring": 3.2})
+    p.write_text(json.dumps(plan))
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "ring (fan-beam) planning on (8 search halves ring-capable)" in html
+    assert '<span class="psr-beam ring">ring</span>' in html
+    assert '<span class="psr-beam mixed">mixed</span>' in html and "(box 20.1, ring 3.2)" in html
+    assert 'title="by beam: ring 7.0"' in html
+    plan["ring"] = {"enabled": True, "capable": False, "reason": "s3g1 not ring-capable"}
+    p.write_text(json.dumps(plan))
+    html = client.get("/pulsars").get_data(as_text=True)
+    assert "ring planning on but not usable (s3g1 not ring-capable): box jobs only" in html
+    plan["ring"] = {"enabled": False}
+    p.write_text(json.dumps(plan))
+    assert "ring (fan-beam) planning off" in client.get("/pulsars").get_data(as_text=True)

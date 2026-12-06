@@ -2,7 +2,9 @@
 <table class="psr">
     <thead>
     <tr>
-        <th>UTC (transit)</th><th>PSR</th><th class="num">DM</th><th class="num">P0 (ms)</th>
+        <th>UTC (transit)</th><th>PSR</th>
+        <th title="box = the imaging box; ring = the fan-beam annulus outside it; mixed = both">beam</th>
+        <th class="num">DM</th><th class="num">P0 (ms)</th>
         <th class="num">S1400 (mJy)</th><th>state</th><th class="num">S/N</th>
         <th class="num">expected</th><th class="num">efficiency</th><th class="num">t_obs (s)</th><th></th>
     </tr>
@@ -12,6 +14,7 @@
     <tr>
         <td class="mono">{{ r.utc }}</td>
         <td><a href="/pulsars/history/{{ r.psr|urlencode }}" title="history of {{ r.psr }}">{{ r.psr }}</a>{% if r.flags %} <span class="psr-small">({{ r.flags }})</span>{% endif %}</td>
+        <td><span class="psr-beam {{ r.kind_cls }}">{{ r.kind }}</span></td>
         <td class="num">{{ r.dm }}</td>
         <td class="num">{{ r.p0_ms }}</td>
         <td class="num">{{ r.s1400 }}</td>
