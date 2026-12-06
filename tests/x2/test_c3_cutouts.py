@@ -32,14 +32,22 @@ def _plan():
 def _event(tmp: Path, name: str, fg: int, *, halves=range(8),
            burst_row: int = 64, burst_pix=(12, 17), amp: float = 40.0,
            empty: bool = False, lost_rows=None, mark_lost: bool = True,
-           legacy_partial: bool = False) -> Path:
-    """``lost_rows``: ext rows of the trigger's coarse DM whose inputs were
+           legacy_partial: bool = False, annulus_pix=None,
+           recentred: bool = True) -> Path:
+    """``annulus_pix``: an annulus (ring) trigger at this out-of-box C1 pixel; the
+    producer RE-CENTRES its cutout (gridkern R6), so the burst sits at (N/2, N/2), the
+    request pixel is N/2 and ``status_json`` carries ``centre_pix`` (unless not
+    ``recentred``: a cutout without the R6 marker, as before the fix). ``lost_rows``: ext rows of the trigger's coarse DM whose inputs were
     lost (imaged to zero; ``row_valid`` 0 there when ``mark_lost``, per-row
     marker). ``legacy_partial``: a pre-2026-12-05 cutout of a lossy node --
     ``row_valid`` 0 on every row of every DM, input fraction 0.999."""
     plan = _plan()
     ev = tmp / name
     d_trig = int(plan.fine_to_coarse[fg])
+    l_c1, m_c1 = (12, 17) if annulus_pix is None else annulus_pix
+    l_req, m_req = l_c1, m_c1
+    if annulus_pix is not None:
+        burst_pix = l_req, m_req = (N // 2, N // 2)
     for h in halves:
         ax = S.fine_axis_for_half(plan, h, t_ext_native=16)
         n_f = len(ax["fine_dm_pc_cc"])
@@ -72,10 +80,13 @@ def _event(tmp: Path, name: str, fg: int, *, halves=range(8),
         if legacy_partial:
             rv[:] = False
             ivf[:] = 0.999
+        if annulus_pix is not None and recentred:
+            status = dict(status or {}, centre_pix=[int(m_c1), int(l_c1)],
+                          req_l_pix=int(l_c1), req_m_pix=int(m_c1))
         req = CutoutRequest(
             event_name=name, request_id=1, t_peak_ext=T0 + 64, t0_ext=T0,
             n_t=NT, width_ext=1, dm_peak_pc_cc=float(plan.fine_dm[fg]),
-            l_pix=12, m_pix=17, fine_global_peak=fg, coarse_global_peak=d_trig,
+            l_pix=l_req, m_pix=m_req, fine_global_peak=fg, coarse_global_peak=d_trig,
             stamp_half_px=0, n_stamp_t=0, flags=CUTOUT_FLAG_CUTOUT)
         fields = S.assemble_cutout(
             axis=ax, images=imgs, n_t=NT,
@@ -91,8 +102,8 @@ def _event(tmp: Path, name: str, fg: int, *, halves=range(8),
     row = {k: "" for k in C1_WINDOW_CSV_FIELDS}
     row.update(dict(mjd=61335.0, event_specnum=T0 + 64, snr=30.0,
                     dm_pc_cc=float(plan.fine_dm[fg]), dm_idx_global=fg,
-                    fine_dm_idx=int(plan.fine_local_idx[fg]), l_pix=12,
-                    m_pix=17, width_samples=1, kernel_id="unit:d1:b1",
+                    fine_dm_idx=int(plan.fine_local_idx[fg]), l_pix=l_c1,
+                    m_pix=m_c1, width_samples=1, kernel_id="unit:d1:b1",
                     search_node_id=SIDS[owner // 2], gpu_half=owner % 2))
     with open(ev / "Level2" / f"C1_window_{name}.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(C1_WINDOW_CSV_FIELDS))
@@ -118,6 +129,29 @@ def test_real_burst_keeps_tier_a(tmp_path: Path) -> None:
     assert m.n_cubes == _plan().n_coarse
     d = CV.decide(m, is_injection=False)
     assert d.keep, d
+
+
+def test_recentred_annulus_trigger_measures_r1_from_the_cutout_centre(tmp_path: Path) -> None:
+    """2026-12-06: a 25-sigma ring injection (261206noys) read img_off 166 px -- the C1
+    row's out-of-box pixel vs the re-centred cutout's centre burst -- and would have been
+    R1-REJECTed as a sky event. R1 must compare against the cutout's requested pixel."""
+    ev = _event(tmp_path, "261206aaaa", _tier_fine(0), annulus_pix=(60, 75))
+    m = CV.compute_metrics(ev, "261206aaaa")
+    assert m.ok and m.source == "cutouts"
+    assert (m.l_pix_trig, m.m_pix_trig) == (N // 2, N // 2)
+    assert m.img_off_apex < 1.0
+    d = CV.decide(m, is_injection=False)
+    assert d.keep and "R1_image_offset" not in d.rules_fired, d
+
+
+def test_unmarked_cutout_still_judged_from_the_c1_pixel(tmp_path: Path) -> None:
+    """Control: without the R6 ``centre_pix`` marker the C1 pixel stands, so the same
+    geometry IS an R1 offset (the rule itself is unchanged)."""
+    ev = _event(tmp_path, "261206aaab", _tier_fine(0), annulus_pix=(60, 75), recentred=False)
+    m = CV.compute_metrics(ev, "261206aaab")
+    assert m.ok and (m.l_pix_trig, m.m_pix_trig) == (60, 75)
+    assert m.img_off_apex > CV.CubeVetoThresholds().r1_img_off_px
+    assert "R1_image_offset" in CV.decide(m, is_injection=False).rules_fired
 
 
 def test_tier_b_rows_in_text_units(tmp_path: Path) -> None:

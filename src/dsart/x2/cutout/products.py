@@ -213,6 +213,20 @@ def _status_detail(arrays: Dict[str, np.ndarray]) -> Dict[str, object]:
         return {}
 
 
+def recentred_pixel(arrays: Dict[str, np.ndarray]) -> Optional[Tuple[int, int]]:
+    """``(l_pix_req, m_pix_req)`` of a cutout the producer RE-CENTRED on an annulus
+    candidate (gridkern R6: ``status_json`` carries ``centre_pix``; the source then sits at
+    the requested pixel, normally N/2, not at the candidate's own out-of-box pixel), else
+    None. Consumers comparing an image position with the trigger pixel must use this."""
+    if _status_detail(arrays).get("centre_pix") is None:
+        return None
+    try:
+        return (int(np.asarray(arrays["l_pix_req"]).reshape(()).item()),
+                int(np.asarray(arrays["m_pix_req"]).reshape(()).item()))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
 def row_valid_is_per_row(arrays: Dict[str, np.ndarray]) -> bool:
     """The cutout's ``row_valid`` follows the per-row rule (see
     :data:`ROW_VALID_RULE_KEY`)."""

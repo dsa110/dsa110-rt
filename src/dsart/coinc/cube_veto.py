@@ -767,7 +767,7 @@ def _compute_metrics_cutouts(
     """
     import dataclasses
 
-    from ..x2.cutout.products import load_event_products
+    from ..x2.cutout.products import load_event_products, recentred_pixel
 
     try:
         fg = int(float(trig.get("dm_idx_global", -1)))
@@ -783,6 +783,13 @@ def _compute_metrics_cutouts(
     # it. No data is not evidence -- fail open (2026-11-09: 28 real events
     # REJECTed, voltages deleted, on empty cutouts).
     cut = prod.cutouts.get((plane.sid, plane.gpu_half))
+    # An annulus (ring) trigger's cutout is RE-CENTRED on the candidate (gridkern R6): the
+    # burst sits at the cutout's requested pixel (N/2), not at the C1 row's out-of-box
+    # pixel, so R1 must measure the apex offset from there (2026-12-06: a 25-sigma ring
+    # injection read img_off 166 px and would have been R1-REJECTed as a sky event).
+    rc = recentred_pixel(cut.arrays) if cut is not None else None
+    if rc is not None:
+        l_t, m_t = rc
     if cut is not None and "input_valid_frac" in cut.arrays:
         ivf = np.asarray(cut.arrays["input_valid_frac"], dtype=np.float64)
         mine = np.isin(np.asarray(cut.arrays["fine_global_idx"]).astype(np.int64),
