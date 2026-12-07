@@ -1,6 +1,6 @@
 [Unit]
 Description=DSA-110 slow-transient search feeder (h23: correlator chunks -> h20 worker, bundles -> SQLite)
-Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/docs/slowtrans/DESIGN.md
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/docs/slowtrans/DESIGN.md
 After=network-online.target
 Wants=network-online.target
 
@@ -16,8 +16,8 @@ Type=simple
 # Template builds (dsacalib, ~10 min) run as child processes; casa logs land in the WorkingDirectory.
 WorkingDirectory=/dataz/dsa110/operations/slowtrans/logs
 ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.slowtrans.feeder
-Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/src
-Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/configs/slowtrans.yaml
+Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/src
+Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/vikram/dev/dsa110-rt/configs/slowtrans.yaml
 Environment=PATH=/home/ubuntu/anaconda3/envs/casa38/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=MKL_INTERFACE_LAYER=GNU,LP64
 Environment=PYTHONUNBUFFERED=1

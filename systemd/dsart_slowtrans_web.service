@@ -1,6 +1,6 @@
 [Unit]
 Description=DSA-110 slow-transient search: candidate web page (Slow transients tab, standalone on :5779) (h23)
-Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/docs/slowtrans/DESIGN.md
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/docs/slowtrans/DESIGN.md
 After=network-online.target
 Wants=network-online.target
 
@@ -9,10 +9,10 @@ Type=simple
 # Flask blueprint slowtrans_pages.bp served by slowtrans_app.py until it is registered in dsa_monitor (:5778).
 # Reads/writes the slowtrans SQLite DB (labels, notes, saves, Start/Stop) and hard-links raw correlator files into
 # h23.saved on "Save raw data" (configs/slowtrans.yaml). Never writes into h23.corr_dir.
-WorkingDirectory=/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/tools/dashboard/dsa_monitor
+WorkingDirectory=/home/ubuntu/vikram/dev/dsa110-rt/tools/dashboard/dsa_monitor
 ExecStart=/home/ubuntu/anaconda3/envs/dsart_h23/bin/python -u slowtrans_app.py --host 0.0.0.0 --port 5779
-Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/src
-Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/configs/slowtrans.yaml
+Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/src
+Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/vikram/dev/dsa110-rt/configs/slowtrans.yaml
 Environment=PATH=/home/ubuntu/anaconda3/envs/dsart_h23/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=PYTHONUNBUFFERED=1
 Environment=MKL_INTERFACE_LAYER=GNU,LP64

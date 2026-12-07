@@ -1,6 +1,6 @@
 [Unit]
 Description=DSA-110 slow-transient search worker (h20: chunk MS -> CLEAN -> residual cube -> detect/products)
-Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/docs/slowtrans/DESIGN.md
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/docs/slowtrans/DESIGN.md
 After=network-online.target
 Wants=network-online.target
 

@@ -352,6 +352,14 @@ import psrfold_pages  # noqa: E402
 
 app.register_blueprint(psrfold_pages.bp)
 
+# Slow transients tab (image-plane search on slow-vis chunks; docs/slowtrans/DESIGN.md): routes in slowtrans_pages.py.
+# Guarded: a broken slowtrans install must not take the rest of the dashboard down.
+try:
+    import slowtrans_pages  # noqa: E402
+    app.register_blueprint(slowtrans_pages.bp)
+except Exception:  # noqa: BLE001
+    logging.getLogger(__name__).exception("slow-transient tab disabled: slowtrans_pages failed to import")
+
 
 @app.template_global()
 def static_v(filename: str) -> str:

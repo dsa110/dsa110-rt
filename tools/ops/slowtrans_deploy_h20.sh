@@ -1,5 +1,5 @@
 #!/bin/bash
-# Deploy / control the slow-transient worker on h20. Run FROM h23 inside the slowtrans worktree.
+# Deploy / control the slow-transient worker on h20. Run FROM h23 inside the dsa110-rt checkout (/home/ubuntu/vikram/dev/dsa110-rt).
 #
 #   tools/ops/slowtrans_deploy_h20.sh            # sync code+configs, dirs, NVSS, unit; enable; restart when IDLE
 #   tools/ops/slowtrans_deploy_h20.sh --force    # ... restart even if chunks are running (they are re-queued)
