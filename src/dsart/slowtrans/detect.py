@@ -16,6 +16,15 @@ the global MAD of D (pixels within the search radius). Detection: local maximum 
 D > nsig * sigma, beam- and flux-scale-corrected flux >= min_true_mjy and r <= search_radius_deg, where r is
 measured from the primary-beam centre AT THE BRIGHT WINDOW'S TIME (the dishes are fixed; the sky drifts through
 the beam: RA_beam(t) = RA_phase_centre + sidereal rate * (t - t_mid)).
+
+Detrend (search.detrend: linear): before detection, and before the cube is saved for the next chunk's carry, each
+chunk's residual planes have a robust per-pixel linear trend in time removed (detrend_cube). Each chunk has its own
+deep-CLEAN model, drift model, peel and flux scale, so the residual of every bright source (and of its cross-shaped
+PSF arms) JUMPS at the chunk boundary; the step statistic across the boundary fired on those jumps. Live 2026-12-07
+08:57-09:12: 35 of 36 events were boundary steps on 0.5-2 Jy NVSS sources and their PSF arms; with the detrend 0
+remained and the 09:02 test injection kept its 7.7 sigma. Windows are <= 4 integrations of a 24-integration chunk,
+and one 3-sigma clip pass drops the transient's own planes from the fit, so 13-52 s transients are unaffected;
+transients lasting > ~half a chunk lose part of their step amplitude.
 """
 from __future__ import annotations
 
@@ -111,6 +120,37 @@ def window_means(cube: np.ndarray, w: int) -> np.ndarray:
         else:
             np.add.reduce(cube[t:t + w], axis=0, out=out[t])
             out[t] *= 1.0 / w
+    return out
+
+
+# ----------------------------------------------------------------------------------------------- detrend
+def detrend_cube(cube: np.ndarray, nclip: int = 1, k: float = 3.0) -> np.ndarray:
+    """cube (T, ny, nx) minus a per-pixel least-squares line a + b t, refitted nclip times without the samples more
+    than k x (1.4826 per-pixel MAD of the residual) from the previous fit. NaN samples are ignored (and stay NaN);
+    pixels with < 2 finite samples get only their mean removed (or nothing). Returns a new float32 cube."""
+    T = cube.shape[0]
+    if T < 3:
+        return np.asarray(cube, np.float32).copy()
+    t = (np.arange(T, dtype=np.float32) - 0.5 * (T - 1))[:, None, None]
+    fin = np.isfinite(cube)
+    c = np.where(fin, cube, 0.0).astype(np.float32)
+    w = fin.astype(np.float32)
+    for it in range(nclip + 1):
+        sw = w.sum(0); st = (w * t).sum(0); stt = (w * t * t).sum(0)
+        sy = (w * c).sum(0); sty = (w * c * t).sum(0)
+        den = sw * stt - st * st
+        ok = den > 1e-6
+        b = np.where(ok, (sw * sty - st * sy) / np.where(ok, den, 1.0), 0.0).astype(np.float32)
+        a = np.where(sw > 0, (sy - b * st) / np.where(sw > 0, sw, 1.0), 0.0).astype(np.float32)
+        if it < nclip:
+            r = np.where(fin, c - (a[None] + b[None] * t), np.nan)
+            s = MAD_K * np.nanmedian(np.abs(r), axis=0) if fin.any() else np.zeros(cube.shape[1:], np.float32)
+            keep = fin & (np.abs(np.nan_to_num(r)) <= k * np.nan_to_num(s)[None])
+            # never clip a pixel below 3 samples: keep its previous weights
+            enough = keep.sum(0) >= 3
+            w = np.where(enough[None], keep, w > 0).astype(np.float32)
+            del r, keep
+    out = np.where(fin, c - (a[None] + b[None] * t), np.nan).astype(np.float32)
     return out
 
 

@@ -89,6 +89,11 @@ search:
   windows: [1, 2, 4]          # integrations
   statistics: [sym, step]     # sym: S(t) - (S(t-w)+S(t+w))/2 ; step: S(t) - S(t-w) (both signs, see DESIGN)
   carry_ints: 11              # residual images carried from the previous chunk (3*max(w)-1)
+  detrend: linear             # per-chunk robust per-pixel line out of the residual cube (detect.detrend_cube) BEFORE
+                              # detection and carry. 2026-12-07: without it 35/36 events were chunk-boundary jumps of
+                              # bright-source residuals (each chunk has its own CLEAN model); with it 0, injection same S/N
+  detrend_nclip: 1
+  detrend_clip_sigma: 3.0
   nsig: 7.0                   # local sigma (40-px block MAD)
   sigma_block_px: 40
   min_true_mjy: 30.0          # beam- and flux-scale-corrected floor

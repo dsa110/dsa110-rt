@@ -198,7 +198,7 @@ def _flag_frac(ms: str, minuv: float) -> float:
 
 def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
     import numpy as np
-    from . import carry, imaging, inject, msprep, peel, selfcal
+    from . import carry, detect, imaging, inject, msprep, peel, selfcal
     job = json.load(open(claim))
     key = job["key"]; stamp = stamp_iso(job["stamp"]); worker = f"{HOST}/{slot}"
     pre = f"[{worker} {key}]"
@@ -331,6 +331,11 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
             pm = noise.get("plane_mad_mjy")
             if pm is None or not np.isfinite(pm) or pm > MAX_PLANE_MAD_MJY:   # garbage cube: no carry, no products
                 raise RuntimeError(f"residual cube plane MAD {pm} mJy > {MAX_PLANE_MAD_MJY} (model/calibration failure)")
+            dtr = carry.detrend_mode(cfg)
+            if dtr:          # per-chunk per-pixel trend out BEFORE saving: the next chunk carries detrended planes
+                cube = detect.detrend_cube(cube, **carry.detrend_kw(cfg))
+                meta["detrended"] = dtr
+            chunk["detrended"] = dtr
             imaging.save_cube(cube, meta, os.path.join(h["cubes"], key + ".npy"), os.path.join(h["cubes"], key + ".json"))
         log(f"cube: plane MAD {noise['plane_mad_mjy']:.2f} mJy, adjacent-diff {noise['adjdiff_mjy']:.2f} mJy, "
             f"sym D {noise['sym_mad_mjy']}")

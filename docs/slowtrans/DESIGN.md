@@ -99,6 +99,14 @@ Statistics per window w ∈ {1,2,4}: `sym` D = S_w(t) − ½[S_w(t−w) + S_w(t+
 value > nsig·σ AND beam-corrected flux ≥ `min_true_mjy`, r ≤ `search_radius_deg`. Flux: s_true = s_app /
 fluxscale / pb(r); per-chunk fluxscale from the deep image vs NVSS (≥ 8 sources) else 0.46.
 
+Detrend (`search.detrend: linear`, added 2026-12-07 after the first live hour): every chunk's 24 residual planes
+have a robust per-pixel line a + b·t removed (`detect.detrend_cube`, one 3σ clip pass) BEFORE detection and BEFORE
+the cube is saved for the next chunk's carry (`meta.detrended`; carry detrends an older un-detrended previous cube
+itself). Reason: each chunk has its own deep-CLEAN / drift model / peel / flux scale, so bright-source residuals
+(and their cross-shaped PSF arms) JUMP at the chunk boundary, and the cross-boundary step statistic fired on them —
+35 of 36 events of 08:57–09:12 UTC. Offline on the same live cubes the detrend left 0 of them and the 09:02 test
+injection kept 7.7σ. Cost: transients lasting more than about half a chunk lose part of their step amplitude.
+
 Within a chunk: (1) simultaneous detections within `sidelobe_merge_arcmin` → keep brightest (PSF sidelobes); (2)
 same position (< `same_pos_arcmin`) at any time/width/statistic → one EVENT whose members list every detection.
 Event flux & duration from the light curve at the peak pixel over the contiguous span ≥ 50 % of the in-window peak

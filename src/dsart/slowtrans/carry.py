@@ -18,6 +18,17 @@ from .common import TINT_S, parse_utc, stamp_key
 
 
 # ----------------------------------------------------------------------------------------------- pure functions
+def detrend_mode(cfg: dict):
+    """search.detrend: 'linear' (per-chunk per-pixel robust line, detect.detrend_cube) or None/off."""
+    m = (cfg.get("search") or {}).get("detrend")
+    return "linear" if str(m).lower() == "linear" else None
+
+
+def detrend_kw(cfg: dict) -> dict:
+    cs = cfg.get("search") or {}
+    return dict(nclip=int(cs.get("detrend_nclip", 1)), k=float(cs.get("detrend_clip_sigma", 3.0)))
+
+
 def _celestial_wcs(header: dict):
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -135,6 +146,12 @@ def load_prev(cfg: dict, job: dict, this_header: dict, this_mjd, pointing_dec_de
     if pdec is not None and tdec is not None and abs(float(pdec) - float(tdec)) > 0.05:
         info["reason"] = f"pointing Dec changed ({pdec:.3f} -> {tdec:.3f})"
         return None, [], [], info
+    dtr = detrend_mode(cfg)
+    if dtr and meta.get("detrended") != dtr:      # previous chunk saved before the detrend was enabled
+        from .detect import detrend_cube
+        prev = detrend_cube(np.asarray(prev, np.float32), **detrend_kw(cfg))
+        info["detrended_here"] = True
+        log(f"carry: detrended {prevkey}'s cube here (saved without search.detrend={dtr})")
     tidx = carry_indices(prev.shape[0], n_carry)
     yp, xp = pixel_map(this_header, meta["header"])
     carried = reproject(np.asarray(prev[tidx[0]:tidx[-1] + 1], np.float32), yp, xp)

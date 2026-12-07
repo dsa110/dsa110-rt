@@ -319,3 +319,53 @@ def test_bright_arm_annotation():
     assert ew["name"] == "3C454.3" and ew["axis"] == "ew" and ew["along_deg"] < -5
     assert bright_arm(342.5, 15.5, br) is None                 # off both arms
     assert bright_arm(330.0, 16.15, br) is None                # beyond max_along_deg
+
+
+# ----------------------------------------------------------------------------------------------- detrend
+def _chunk(rng, off, slope, T=24, n=48, sig=1.0):
+    t = (np.arange(T) - 0.5 * (T - 1))[:, None, None]
+    return (off[None] + slope[None] * t + rng.normal(0, sig, (T, n, n))).astype(np.float32)
+
+
+def test_detrend_removes_chunk_boundary_jumps():
+    """Two chunks with different per-pixel offsets/slopes (independent CLEAN models): the step across the boundary
+    is ~0 after each chunk is detrended on its own (live 2026-12-07: 35/36 events were such jumps)."""
+    rng = np.random.default_rng(1)
+    n = 48
+    prev = _chunk(rng, rng.normal(0, 20, (n, n)), rng.normal(0, 0.5, (n, n)))
+    this = _chunk(rng, rng.normal(0, 20, (n, n)), rng.normal(0, 0.5, (n, n)))
+    raw_jump = this[:4].mean(0) - prev[-4:].mean(0)
+    dp, dt = DT.detrend_cube(prev), DT.detrend_cube(this)
+    jump = dt[:4].mean(0) - dp[-4:].mean(0)
+    assert np.std(raw_jump) > 10
+    # pure noise: 4-plane means of unit noise differ by sqrt(2/4) ~ 0.71; endpoint-fit noise adds a little
+    assert np.std(jump) < 1.0
+
+
+def test_detrend_keeps_short_transient():
+    """A 4-integration (52 s) box keeps >= 95 % of its step amplitude; a 1-integration spike all of its sym value."""
+    rng = np.random.default_rng(2)
+    n = 32
+    cube = _chunk(rng, rng.normal(0, 20, (n, n)), rng.normal(0, 0.5, (n, n)), n=n, sig=1.0)
+    clean = cube.copy()
+    cube[9:13, 10, 10] += 12.0                      # 4-plane box, 12 sigma per plane
+    cube[17, 20, 20] += 15.0                        # 1-plane spike
+    d = DT.detrend_cube(cube)
+    dc = DT.detrend_cube(clean)
+    step = (d[9:13, 10, 10].mean() - d[5:9, 10, 10].mean()) - (dc[9:13, 10, 10].mean() - dc[5:9, 10, 10].mean())
+    assert step > 0.95 * 12.0
+    sym = (d[17, 20, 20] - 0.5 * (d[16, 20, 20] + d[18, 20, 20])) - \
+        (dc[17, 20, 20] - 0.5 * (dc[16, 20, 20] + dc[18, 20, 20]))
+    assert sym > 0.95 * 15.0
+
+
+def test_detrend_nan_planes_and_pixels():
+    rng = np.random.default_rng(3)
+    cube = _chunk(rng, np.full((16, 16), 5.0), np.full((16, 16), 0.2), n=16)
+    cube[3] = np.nan                                 # a missing plane
+    cube[:, 0, 0] = np.nan                           # a pixel outside the footprint
+    cube[:22, 1, 1] = np.nan                         # a pixel with 2 finite samples
+    d = DT.detrend_cube(cube)
+    assert np.isnan(d[3]).all() and np.isnan(d[:, 0, 0]).all()
+    assert np.isfinite(d[22:, 1, 1]).all()
+    assert abs(np.nanmean(d[:, 5:, 5:])) < 0.1
