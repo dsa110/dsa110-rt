@@ -64,12 +64,16 @@ imaging:
   mask_smin_app_jy: 0.002     # NVSS clean-mask discs for sources with apparent (image-unit) flux >= this
   mask_radius_arcmin: [1.5, 3.0]   # < 1 Jy, >= 1 Jy
   aoflagger: true
+  drift_chan_groups: 1        # 1/f PB groups in the drift predict; 4 groups tested: -2 events for +29 s, not worth it
+  peel_cut_model_above_jy: 2.0    # NVSS x PB: zero the deep-model disc of peeled sources this bright, so peel fits them
+                                  # whole (the model's non-point rings x drift gain left grating-lobe artefacts); null = off
+  peel_antenna_above_jy: 2.0      # antenna-based peel terms for peeled sources this bright; null = off
   drift_model: true          # MODEL_DATA(t) = predict(deep model x pb(r_t)/mean_t pb(r_t)): the sky drifts 1.29 deg per
                              # chunk through the fixed beam; a static model leaves ramps that fire the step statistic
   peel_k: 8
   peel_min_app_jy: 0.3
   peel_pos_terms_above_jy: 2.0
-  selfcal_above_app_jy: 5.0   # phase-only selfcal per integration when a source this bright (apparent) is in the beam
+  selfcal_above_app_jy: null  # was 5.0: on 3C454.3 chunks selfcal cost +154 s and removed none of the artefacts (2026-12-07); null = off
   fluxscale_default: 0.46     # image units / NVSS when the per-chunk bootstrap has < 8 sources
   pb_fwhm_deg_at_1405: 3.4    # measured Gaussian beam; FWHM scales as 1/f
   search_radius_deg: 3.1      # 10 % power point

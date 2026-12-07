@@ -1,0 +1,42 @@
+[Unit]
+Description=DSA-110 slow-transient search worker (h20: chunk MS -> CLEAN -> residual cube -> detect/products)
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/docs/slowtrans/DESIGN.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# systemd --user unit on h20 (Linger=yes). Installed by tools/ops/slowtrans_deploy_h20.sh (run from h23), which
+# rsyncs src/ + configs/ to /home/ubuntu/proj/slowtrans-rt and rewrites CPUAffinity from configs/slowtrans.yaml
+# h20.cpu_affinity. One supervisor claims incoming/<key>/job.json (oldest first) and runs each chunk in a child
+# process; 2 children x 12 threads. h20 also runs etcd (etcdv3.service) + InfluxDB + Grafana: they keep CPUs 0-3,20-23,
+# this unit runs niced, idle-IO, on the CPUs below. Writes only /dataz/slowtrans.
+WorkingDirectory=/dataz/slowtrans/tmp
+ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.slowtrans.worker --workers 2
+Environment=PYTHONPATH=/home/ubuntu/proj/slowtrans-rt/src
+Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/proj/slowtrans-rt/configs/slowtrans.yaml
+Environment=DSART_SLOWTRANS_NVSS_DIR=/dataz/slowtrans/nvss
+Environment=PATH=/home/ubuntu/anaconda3/envs/casa38/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=MKL_INTERFACE_LAYER=GNU,LP64
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=12
+Environment=MKL_NUM_THREADS=12
+Environment=OPENBLAS_NUM_THREADS=12
+Environment=NUMEXPR_MAX_THREADS=12
+Environment=MPLBACKEND=Agg
+Nice=10
+CPUAffinity=10-19 30-39 4-9 24-29
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=30
+# SIGTERM to the supervisor only; it terminates the chunk process groups (their claims are re-queued at the next
+# start); anything left is SIGKILLed after the timeout.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=60
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsart_slowtrans_worker
+
+[Install]
+WantedBy=default.target

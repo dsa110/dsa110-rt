@@ -206,11 +206,17 @@ def status_view(con, c: dict, now: _dt.datetime) -> dict:
     if isinstance(fd, dict):
         age = _age_s(fd.get("utc"), now)
         workers = fd.get("workers") or []
-        if not isinstance(workers, list):
+        # the feeder forwards h20's state/workers.json: {"workers": {id: {key, step, since, ...}}, "queue": {...}, ...}
+        if isinstance(workers, dict) and isinstance(workers.get("workers"), dict):
+            workers = [dict(w, id=k) for k, w in sorted(workers["workers"].items())]
+        elif isinstance(workers, dict):
             workers = [workers]
         wtxt = []
         for w in workers:
-            if isinstance(w, dict):
+            if isinstance(w, dict) and "step" in w:
+                busy = w.get("key") and w.get("step") not in (None, "idle")
+                wtxt.append(f"w{w.get('id', '?')}: " + (f"{w.get('step')} {str(w.get('key'))[-6:]}" if busy else "idle"))
+            elif isinstance(w, dict):
                 wtxt.append(" ".join(f"{k}={w[k]}" for k in list(w)[:5]))
             else:
                 wtxt.append(str(w))

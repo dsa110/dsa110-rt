@@ -1,0 +1,254 @@
+"""Unit tests for the h20 processing worker's pure functions (no MS, no wsclean).
+
+Run on h23 with the casa38 python (numpy, astropy):
+    PYTHONPATH=src /home/ubuntu/anaconda3/envs/casa38/bin/python -m pytest tests/test_slowtrans_proc.py -q
+"""
+import json
+import os
+
+import numpy as np
+import pytest
+
+from dsart.slowtrans import carry, imaging, inject, msprep, peel, worker
+from dsart.slowtrans.common import TINT_S
+
+
+# ----------------------------------------------------------------------------------------------- writer
+def test_uvcut_mask_projected():
+    uvw = np.array([[[40.0, 40.0, 500.0], [30.0, 30.0, 0.0]], [[0.0, 49.9, 1e4], [0.0, 50.0, 0.0]]])
+    m = msprep.uvcut_mask(uvw, 50.0)
+    assert m.tolist() == [[False, True], [True, False]]      # 56.6 kept, 42.4 cut; w is ignored
+
+
+def test_channel_index_partial_chunk():
+    tf = 1.3e9 + np.arange(768) * 244140.625
+    sb = [tf[48 * k:48 * (k + 1)][::-1] for k in range(16)]            # descending within a sub-band, like uvh5
+    present = [k for k in range(16) if k not in (3, 7)]                 # two sub-band files dropped
+    covered = np.zeros(768, bool)
+    for k in present:
+        idx = msprep.channel_index(sb[k], tf)
+        assert np.array_equal(np.sort(idx), np.arange(48 * k, 48 * (k + 1)))
+        assert np.allclose(tf[idx], sb[k])
+        covered[idx] = True
+    assert covered.sum() == 14 * 48 and not covered[3 * 48:4 * 48].any() and not covered[7 * 48:8 * 48].any()
+
+
+def test_channel_index_off_grid_raises():
+    tf = 1.3e9 + np.arange(96) * 244140.625
+    with pytest.raises(ValueError):
+        msprep.channel_index(tf[:48] + 50e3, tf)
+
+
+def test_baseline_index_and_mismatch():
+    a1 = np.array([0, 0, 1, 2]); a2 = np.array([1, 2, 2, 3])
+    idx = msprep.baseline_index(a1, a2, np.array([1, 0]), np.array([2, 1]))
+    assert idx.tolist() == [2, 0]
+    with pytest.raises(ValueError, match="mismatch"):
+        msprep.baseline_index(a1, a2, np.array([0, 5]), np.array([1, 6]))
+
+
+def test_dead_antennas():
+    g = np.ones((6, 4, 2)); g[2] *= 0.1; g[4] *= 0.5
+    f = np.zeros(g.shape, bool); f[5] = True
+    d = msprep.dead_antennas(g, f, 0.2)
+    assert d.tolist() == [False, False, True, False, False, False]
+
+
+# ----------------------------------------------------------------------------------------------- carry
+def _hdr(ra, dec=16.25, n=200, scale=20.0):
+    h = imaging.image_header(ra, dec, n, scale)
+    return {k: v for k, v in h.items()}
+
+
+def test_pixel_map_identity():
+    h = _hdr(100.0)
+    yp, xp = carry.pixel_map(h, h)
+    yy, xx = np.mgrid[:200, :200]
+    assert np.allclose(yp, yy, atol=1e-6) and np.allclose(xp, xx, atol=1e-6)
+
+
+def test_pixel_map_ra_shift_direction():
+    # the previous chunk is centred 0.5 deg EARLIER in RA: a sky position appears at a LARGER x (RA decreases with x)
+    # in the previous grid... i.e. this chunk's centre pixel maps to x_prev = cx - 0.5 cos(dec) / pix
+    h1, h0 = _hdr(100.5), _hdr(100.0)
+    yp, xp = carry.pixel_map(h1, h0)
+    cx = cy = 100
+    expect = cx - 0.5 * np.cos(np.radians(16.25)) / (20 / 3600)
+    assert abs(xp[cy, cx] - expect) < 0.5 and abs(yp[cy, cx] - cy) < 1.0
+
+
+def test_reproject_shift_and_nan_outside():
+    rng = np.random.default_rng(1)
+    planes = rng.normal(size=(3, 50, 60)).astype(np.float32)
+    yy, xx = np.mgrid[:50, :60].astype(float)
+    out = carry.reproject(planes, yy, xx + 5)               # integer shift: exact copy, NaN in the last 5 columns
+    assert np.allclose(out[:, :, :55], planes[:, :, 5:])
+    assert np.isnan(out[:, :, 56:]).all()
+    half = carry.reproject(planes, yy, xx + 0.5)            # bilinear midpoint
+    assert np.allclose(half[1, 10, 10], 0.5 * (planes[1, 10, 10] + planes[1, 10, 11]), atol=1e-6)
+    p2 = planes.copy(); p2[0, 20, 20] = np.nan
+    o2 = carry.reproject(p2, yy, xx + 0.5)
+    assert np.isnan(o2[0, 20, 19]) and np.isnan(o2[0, 20, 20]) and np.isfinite(o2[0, 20, 18])
+
+
+def test_assemble_and_window_rule():
+    this = np.zeros((24, 4, 4), np.float32); mjd = 61381.0 + np.arange(24) * TINT_S / 86400
+    tidx = carry.carry_indices(24, 11)
+    assert tidx == list(range(13, 24))
+    car = np.ones((11, 4, 4), np.float32); cmjd = list(mjd[0] - (11 - np.arange(11)) * TINT_S / 86400)
+    cube, m, src, nc = carry.assemble(this, mjd, car, cmjd, tidx)
+    assert cube.shape == (35, 4, 4) and nc == 11 and cube[:11].all() and not cube[11:].any()
+    assert src[0] == ("prev", 13) and src[10] == ("prev", 23) and src[11] == ("this", 0) and src[-1] == ("this", 23)
+    assert np.all(np.diff(m) > 0)
+    # every [a, b) window of width L that touches new data is tested exactly once across two chunks
+    L = 12                                                   # 3 x w for w = 4
+    tested = [(a, a + L) for a in range(0, 35 - L + 1) if carry.window_tested(a, a + L, nc)]
+    assert tested[0] == (0, 12) and len(tested) == 35 - L + 1
+    assert not carry.window_tested(0, 11, 11) and carry.window_tested(0, 12, 11) and not carry.window_tested(-1, 12, 11)
+    c0, m0, s0, n0 = carry.assemble(this, mjd)
+    assert n0 == 0 and len(s0) == 24 and s0[0] == ("this", 0)
+
+
+# ----------------------------------------------------------------------------------------------- injection / peel
+CFG = dict(imaging=dict(pb_fwhm_deg_at_1405=3.4, fluxscale_default=0.46, peel_min_app_jy=0.3, peel_k=8,
+                        peel_pos_terms_above_jy=2.0, selfcal_above_app_jy=5.0, sidelobe_level=0.007,
+                        ateam=[dict(name="TauA", ra=83.63308, dec=22.0145, jy=700)]))
+
+
+def test_injection_apparent_flux_drifts():
+    mid = 61381.25
+    s0 = inject.apparent_flux(dict(ra=100.0, dec=16.25, s_true_mjy=60.0), 100.0, 16.25, mid, mid, 1.405e9, CFG)
+    assert abs(float(s0) - 0.060 * 0.46) < 1e-9
+    # 2.5 min later the beam centre has moved ~0.627 deg east: the source (fixed RA) is now off-centre
+    s1 = inject.apparent_flux(dict(ra=100.0, dec=16.25, s_true_mjy=60.0), 100.0, 16.25, mid + 150 / 86400, mid,
+                              np.array([1.31e9, 1.5e9]), CFG)
+    assert s1[0] > s1[1] and s1[0] < 0.060 * 0.46
+    assert abs(inject.beam_centre_ra(359.9, mid + 1 / 1440, mid) - (359.9 + 0.25068) % 360) < 1e-3
+
+
+def test_ateam_response_and_list_sidelobe():
+    r = peel.ateam_response(np.array([0.0, 4.0, 5.0, 6.9, 7.5]), CFG)
+    assert r[0] == 1.0 and 0 < r[1] < 0.05 and r[2] == 0.007 and r[3] == 0.007 and r[4] < 1e-4
+
+
+def test_phasors_recurrence_matches_exp():
+    rng = np.random.default_rng(2)
+    ph = rng.normal(scale=300.0, size=(50, 3))
+    f = 1.3114e9 + np.arange(768) * 244140.625
+    P = peel._phasors(ph, f)
+    D = np.exp(2j * np.pi * ph[:, None, :] * (f[None, :, None] / peel.C))
+    assert P.shape == (50, 768, 3) and np.abs(P - D).max() < 2e-4
+
+
+def test_image_header_grid_and_lm():
+    h = imaging.image_header(-17.0, 16.1, 1200, 20.0)
+    assert h["CRPIX1"] == 601 and h["CRVAL1"] == 343.0 and h["CDELT1"] < 0
+    l, m, r = imaging.lm_of([343.0, 343.0], [16.1, 17.1], 343.0, 16.1)
+    assert abs(l[0]) < 1e-12 and abs(np.degrees(m[1]) - 1.0) < 1e-3 and abs(r[1] - 1.0) < 1e-9
+
+
+# ----------------------------------------------------------------------------------------------- worker safety
+def test_safe_rm_guards(tmp_path, monkeypatch):
+    parent = tmp_path / "slowtrans"
+    for s in worker.SAFE_SUBDIRS:
+        (parent / s).mkdir(parents=True)
+    other = tmp_path / "elsewhere"; other.mkdir(); (other / "keep").write_text("x")
+    monkeypatch.setattr(worker, "SAFE_PARENT", str(parent))
+    cfg = {"h20": {s: str(parent / s) for s in worker.SAFE_SUBDIRS}}
+    roots = worker.safe_roots(cfg)
+    assert len(roots) == 4
+    d = parent / "work" / "2026-12-07T060152"; d.mkdir(); (d / "f").write_text("x")
+    assert worker.safe_rm(str(d), roots, log=lambda m: None) and not d.exists()
+    for bad in ("", None, str(parent / "work"), str(parent), str(other), str(parent / "work" / ".." / ".." / "elsewhere")):
+        assert not worker.safe_rm(bad, roots, log=lambda m: None)
+    assert (other / "keep").exists() and (parent / "work").exists()
+    link = parent / "work" / "2026-12-07T000000"; link.symlink_to(other)
+    assert worker.safe_rm(str(link), roots, log=lambda m: None)
+    assert not link.exists() and (other / "keep").exists()        # the link goes, its target stays
+    # roots that are not SAFE_PARENT/<sub> are never used
+    assert worker.safe_roots({"h20": {s: str(tmp_path / s) for s in worker.SAFE_SUBDIRS}}) == []
+
+
+def test_queued_jobs_oldest_first(tmp_path, monkeypatch):
+    inc = tmp_path / "incoming"
+    for k in ("2026-12-07T061211", "2026-12-07T060152", "junk"):
+        (inc / k).mkdir(parents=True)
+        (inc / k / "job.json").write_text(json.dumps(dict(key=k, queued_utc="2026-12-07T06:20:00")))
+    jobs = worker.queued_jobs({"h20": {"incoming": str(inc)}})
+    assert [j[0] for j in jobs] == ["2026-12-07T060152", "2026-12-07T061211"]
+    c = worker.claim(jobs[0][1])
+    assert c and os.path.exists(c) and not os.path.exists(jobs[0][1]) and worker.claim(jobs[0][1]) is None
+
+
+# ----------------------------------------------------------------------------------------------- drifting model
+def test_drift_gains_ramp_and_normalisation():
+    mid = 61381.25
+    mjd = mid + (np.arange(24) - 11.5) * TINT_S / 86400
+    ra0, dec0 = 42.0, 16.1
+    ra = np.array([42.0, 43.5, 40.5, 42.0, 47.5]); dec = np.array([16.1, 16.1, 16.1, 18.1, 16.1])
+    g = imaging.drift_gains(ra, dec, mjd, mid, ra0, dec0)
+    assert g.shape == (24, 5)
+    assert np.allclose(g.mean(axis=0), 1.0, atol=1e-5)                    # time-mean of g is 1 by construction
+    assert abs(g[0, 0] - g[-1, 0]) < 1e-3 and g[11, 0] > g[0, 0]           # centre: symmetric, peaks mid-chunk
+    assert g[-1, 1] > 1.3 * g[0, 1] and np.all(np.diff(g[:, 1]) > 0)      # east source brightens as the beam drifts east
+    assert g[-1, 2] < g[0, 2] / 1.3                                         # west source fades
+    assert np.all(g[:, 4] == 1.0)                                           # beyond 4.5 deg: no correction
+
+
+def test_plane_time_check_fails_loudly_on_shift():
+    from astropy.time import Time
+    mjd_i = 61381.2345
+    ok = {"DATE-OBS": Time(mjd_i + 0.05 / 86400, format="mjd").isot}
+    assert abs(imaging.check_plane_time(ok, mjd_i, 3)) < 0.1
+    shifted = {"DATE-OBS": Time(mjd_i - TINT_S / 86400, format="mjd").isot}      # plane k holding integration k-1
+    with pytest.raises(RuntimeError, match="mapping is off"):
+        imaging.check_plane_time(shifted, mjd_i, 3)
+    with pytest.raises(RuntimeError):
+        imaging.check_plane_time({}, mjd_i, 0)
+
+
+def test_antenna_solve_recovers_baseline_errors():
+    rng = np.random.default_rng(3)
+    nant = 20
+    a1, a2 = np.triu_indices(nant, 1)
+    nb, nch = a1.size, 48
+    P = np.exp(2j * np.pi * rng.uniform(size=(nb, 1)) + 1j * np.linspace(0, 3, nch)[None] * rng.normal(size=(nb, 1)))
+    x = 0.05 * (rng.normal(size=nant) + 1j * rng.normal(size=nant))
+    model = (x[a1] + np.conj(x[a2]))[:, None] * P
+    R = model + 0.01 * (rng.normal(size=P.shape) + 1j * rng.normal(size=P.shape))
+    W = np.ones(P.shape)
+    xs = peel.antenna_solve(R, W, P, a1, a2, nant, n_iter=60)
+    fit = (xs[a1] + np.conj(xs[a2]))[:, None] * P
+    assert np.linalg.norm(fit - model) / np.linalg.norm(model) < 0.05      # baseline model recovered (phase-ref free)
+
+
+def test_cut_model_zeroes_only_the_source_disc(tmp_path):
+    from astropy.io import fits
+    cfg = {"imaging": {"mask_radius_arcmin": [1.5, 3.0]}}
+    h = fits.Header(imaging.image_header(343.0, 16.0, 200, 20.0))
+    d = np.zeros((1, 1, 200, 200), np.float32)
+    d[0, 0, 100, 100] = 3.0                      # source at the phase centre (CRPIX 101 -> index 100)
+    d[0, 0, 104, 100] = 0.1                      # 4 px = 1.33' -> inside the 3' disc of a >= 1 Jy source
+    d[0, 0, 110, 100] = 0.2                      # 10 px = 3.3' -> outside
+    src, out = tmp_path / "m.fits", tmp_path / "c.fits"
+    fits.writeto(src, d, h)
+    info = imaging.cut_model(str(src), str(out), [dict(name="S", ra=343.0, dec=16.0, nvss_mjy=12000.0)], cfg)
+    c = fits.getdata(out)
+    assert c.shape == d.shape and info["sources"] == ["S"] and abs(info["removed_jy"] - 3.1) < 1e-5
+    assert c[0, 0, 100, 100] == 0 and c[0, 0, 104, 100] == 0 and c[0, 0, 110, 100] == np.float32(0.2)
+    info = imaging.cut_model(str(src), str(out), [dict(name="W", ra=343.0, dec=16.0, nvss_mjy=500.0)], cfg)
+    assert abs(info["removed_jy"] - 3.1) < 1e-5     # 1.33' is inside the 1.5' disc of a < 1 Jy source too
+
+
+def test_model_check_flags_divergence(tmp_path):
+    from astropy.io import fits
+    d = np.zeros((1, 1, 50, 50), np.float32); d[0, 0, 25, 25] = 8.0; d[0, 0, 10, 10] = -0.1
+    fits.writeto(tmp_path / "ok.fits", d)
+    assert imaging.model_check(str(tmp_path / "ok.fits"))["ok"]
+    d[0, 0, 30, 30] = -4e13
+    fits.writeto(tmp_path / "bad.fits", d)
+    c = imaging.model_check(str(tmp_path / "bad.fits"))
+    assert not c["ok"] and c["max_abs_jy"] > 1e13
+    d[0, 0, 30, 30] = np.nan
+    fits.writeto(tmp_path / "nan.fits", d)
+    assert not imaging.model_check(str(tmp_path / "nan.fits"))["ok"]
