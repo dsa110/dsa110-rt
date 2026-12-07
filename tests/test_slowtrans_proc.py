@@ -252,3 +252,17 @@ def test_model_check_flags_divergence(tmp_path):
     d[0, 0, 30, 30] = np.nan
     fits.writeto(tmp_path / "nan.fits", d)
     assert not imaging.model_check(str(tmp_path / "nan.fits"))["ok"]
+
+
+def test_freq_mask_gps_band():
+    """imaging.flag_freq_mhz: every channel overlapping [1379, 1389] MHz is masked (2026-12-07 GPS decision)."""
+    import numpy as np
+    from dsart.slowtrans.msprep import freq_mask
+    df = 0.244140625e6
+    f = 1498.75e6 - df * np.arange(768)           # DSA-110 descending channel order
+    m = freq_mask(f, [[1379.0, 1389.0]])
+    fm = f[m] / 1e6
+    assert fm.min() - df / 2e6 < 1379.0 + 1e-9 and fm.max() + df / 2e6 > 1389.0 - 1e-9
+    assert np.all((fm + df / 2e6 > 1379.0) & (fm - df / 2e6 < 1389.0))
+    assert 40 <= m.sum() <= 43
+    assert not freq_mask(f, None).any() and not freq_mask(f, []).any()

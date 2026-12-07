@@ -55,6 +55,9 @@ calibration:
 
 imaging:
   minuv_m: 50.0               # |uv| < 50 m flagged per integration by the writer
+  flag_freq_mhz:              # permanent channel masks (msprep.freq_mask: any channel overlapping a range)
+    - [1379.0, 1389.0]        # GPS (user decision 2026-12-07): satellite line 1383.4-1387.0 MHz seen 09:28 UTC + the
+                              # L3 carrier 1381.05 MHz, each side widened by 2 MHz -> 41 of 768 channels (5.3 %)
   size: 1200
   scale_asec: 20
   weight: "briggs 0"

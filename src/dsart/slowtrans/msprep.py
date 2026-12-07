@@ -107,6 +107,20 @@ def uvcut_mask(uvw: np.ndarray, minuv_m: float) -> np.ndarray:
     return np.hypot(uvw[..., 0], uvw[..., 1]) < float(minuv_m)
 
 
+def freq_mask(freq_hz, ranges_mhz) -> np.ndarray:
+    """Boolean per channel: True where the channel's extent [f - df/2, f + df/2] overlaps any [lo, hi] (MHz) of
+    ranges_mhz (imaging.flag_freq_mhz; 2026-12-07: the GPS band, see configs/slowtrans.yaml)."""
+    f = np.asarray(freq_hz, float) / 1e6
+    m = np.zeros(f.size, bool)
+    if not ranges_mhz or f.size == 0:
+        return m
+    df = float(np.median(np.abs(np.diff(np.sort(f))))) if f.size > 1 else 0.0
+    for lo, hi in ranges_mhz:
+        lo, hi = sorted((float(lo), float(hi)))
+        m |= (f + 0.5 * df > lo) & (f - 0.5 * df < hi)
+    return m
+
+
 def dead_antennas(gain_abs: np.ndarray, gain_flag: np.ndarray, frac: float = 0.2) -> np.ndarray:
     """Boolean per antenna: median |g| (unflagged, over chan & pol) < frac x the median over antennas."""
     a = np.where(gain_flag, np.nan, gain_abs)
@@ -229,8 +243,9 @@ def read_uvh5(files, tl: dict, log=print) -> dict:
 
 # ----------------------------------------------------------------------------------------------- write
 def write_ms(files, template_ms: str, out_ms: str, bcal: str | None, antpos: np.ndarray, minuv_m: float = 50.0,
-             copy_template: bool = True, log=print) -> dict:
+             copy_template: bool = True, log=print, flag_freq_mhz=None) -> dict:
     """Write one chunk into out_ms (a fresh copy of template_ms). bcal=None writes uncalibrated data (tests).
+    flag_freq_mhz: [[lo, hi], ...] MHz ranges flagged in every row (permanent RFI masks).
     Returns an info dict (phase centre, times, flag statistics, timings)."""
     from casacore.tables import table
     T0 = time.time()
@@ -275,6 +290,8 @@ def write_ms(files, template_ms: str, out_ms: str, bcal: str | None, antpos: np.
     uvw = -uvw                                                        # MS convention
     uvcut = uvcut_mask(uvw, minuv_m)                                  # (nt, bl)
     flag |= uvcut[:, :, None, None]
+    fmask = freq_mask(freq, flag_freq_mhz)
+    flag |= fmask[None, None, :, None]
     vis[flag] = 0                                                     # zeros under every flag (incl. absent sub-bands)
     T4 = time.time()
     nrow = nt * nbl
@@ -306,13 +323,15 @@ def write_ms(files, template_ms: str, out_ms: str, bcal: str | None, antpos: np.
         ntimes=int(nt), nbl=int(nbl), nchan=int(nch), n_files=len(files),
         missing_chan_frac=float(1.0 - d["covered"].mean()), dead_ants=dead,
         uvcut_row_frac=float(uvcut.mean()),
+        freq_masked_chans=int(fmask.sum()), freq_mask_mhz=[list(map(float, r)) for r in (flag_freq_mhz or [])],
         flag_frac_writer=float(flag[good].mean()) if good.any() else 1.0,
         timings=dict(copy=round(T1 - T0, 1), read=round(T2 - T1, 1), rephase=round(T3 - T2, 1),
                      calibrate=round(T4 - T3, 1), write=round(T5 - T4, 1), total=round(T5 - T0, 1)))
     log(f"msprep {os.path.basename(out_ms)}: {len(files)} files, copy {info['timings']['copy']} s, read "
         f"{info['timings']['read']} s, rephase {info['timings']['rephase']} s, cal {info['timings']['calibrate']} s, "
         f"write {info['timings']['write']} s; centre RA {info['ra0_deg']:.4f} Dec {info['dec0_deg']:.4f}; dead {dead}; "
-        f"uv-cut rows {uvcut.mean():.3f}; flagged (uv>min) {info['flag_frac_writer']:.3f}")
+        f"uv-cut rows {uvcut.mean():.3f}; freq-masked channels {int(fmask.sum())}; "
+        f"flagged (uv>min) {info['flag_frac_writer']:.3f}")
     return info
 
 
@@ -366,10 +385,11 @@ def prepare_chunk(cfg: dict, job: dict, which: str = "core", log=print) -> tuple
     antpos = np.load(os.path.join(tdir, "antpos_itrf.npy"))
     out = os.path.join(p["work"], f"{which}.ms")
     info = write_ms(files, os.path.join(tdir, f"{which}.ms"), out, bcal, antpos,
-                    float(cfg["imaging"]["minuv_m"]), log=log)
+                    float(cfg["imaging"]["minuv_m"]), log=log, flag_freq_mhz=cfg["imaging"].get("flag_freq_mhz"))
     if int(sig.get("ntimes", info["ntimes"])) != info["ntimes"]:
         raise ValueError(f"Ntimes {info['ntimes']} != template signature {sig.get('ntimes')}")
     meta = dict(key=key, stamp=job["stamp"], files=files, bcal=bcal, template=tdir, injection=job.get("injection"),
+                flag_freq_mhz=cfg["imaging"].get("flag_freq_mhz"),
                 fluxscale_default=float(cfg["imaging"]["fluxscale_default"]))
     mi = msinfo_path(cfg, key)
     allinfo = json.load(open(mi)) if os.path.exists(mi) else {}
@@ -398,7 +418,8 @@ def make_all_ms(cfg: dict, key: str, log=print) -> str:
             return out
         antpos = np.load(os.path.join(meta["template"], "antpos_itrf.npy"))
         info = write_ms(meta["files"], os.path.join(meta["template"], "all.ms"), out, meta["bcal"], antpos,
-                        float(cfg["imaging"]["minuv_m"]), log=log)
+                        float(cfg["imaging"]["minuv_m"]), log=log,
+                        flag_freq_mhz=meta.get("flag_freq_mhz", cfg["imaging"].get("flag_freq_mhz")))
         if meta.get("injection"):
             from . import inject
             inject.inject_ms(out, meta["injection"], cfg, column="DATA", log=log)
