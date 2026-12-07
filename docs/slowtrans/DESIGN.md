@@ -99,13 +99,28 @@ Statistics per window w ∈ {1,2,4}: `sym` D = S_w(t) − ½[S_w(t−w) + S_w(t+
 value > nsig·σ AND beam-corrected flux ≥ `min_true_mjy`, r ≤ `search_radius_deg`. Flux: s_true = s_app /
 fluxscale / pb(r); per-chunk fluxscale from the deep image vs NVSS (≥ 8 sources) else 0.46.
 
-Detrend (`search.detrend: linear`, added 2026-12-07 after the first live hour): every chunk's 24 residual planes
-have a robust per-pixel line a + b·t removed (`detect.detrend_cube`, one 3σ clip pass) BEFORE detection and BEFORE
-the cube is saved for the next chunk's carry (`meta.detrended`; carry detrends an older un-detrended previous cube
-itself). Reason: each chunk has its own deep-CLEAN / drift model / peel / flux scale, so bright-source residuals
-(and their cross-shaped PSF arms) JUMP at the chunk boundary, and the cross-boundary step statistic fired on them —
-35 of 36 events of 08:57–09:12 UTC. Offline on the same live cubes the detrend left 0 of them and the 09:02 test
-injection kept 7.7σ. Cost: transients lasting more than about half a chunk lose part of their step amplitude.
+Detrend. Each chunk has its own deep-CLEAN / drift model / peel / flux scale, so bright-source residuals (and
+their cross-shaped PSF arms) JUMP at the chunk boundary, and the cross-boundary step statistic fired on them — 35 of
+36 events of 08:57–09:12 UTC on 2026-12-07. First fix (`search.detrend: linear`, `detect.detrend_cube`): a robust
+per-pixel line a + b·t removed from each chunk's 24 planes alone before the cube was saved. It removed the jumps,
+but the free per-chunk slope tilts against a transient near either chunk edge. Current (`search.detrend: joint`,
+`detect.detrend_joint`, `carry.detrend_for_search`, 2026-12-07 evening): cubes are saved RAW; the next chunk loads
+all 24 previous raw planes (reprojected) and fits, per pixel, a + b·t + J·[t in this chunk] over all 48 planes (one
+3σ clip pass). J absorbs the jump; the slope is pinned by both chunks. Pixels outside the previous footprint, a
+missing previous chunk, or a previous cube saved detrended (by `linear`) fall back to the per-chunk line
+(`chunk.detrended`, `carry_info.detrend_fallback`). Measured offline on the live raw cubes of 08:47–09:23 with the
+real detector (7 passes; ~700 injections at ideal S/N 10, scored in both passes that see them):
+
+| scheme | detections | injections ≥ 7σ | onsets t0 ≤ 2 | 6/9/12-int ending at chunk end (median S/N) |
+|---|---|---|---|---|
+| none | 846 | 0.99 | 0.97 | 10.5 / 9.4 / 9.8 |
+| linear (per chunk) | 5 | 0.96 | 0.79 | 8.5 / 8.0 / 7.3 |
+| joint (line + J, 48 planes) | 5 | 0.98 | 0.91 | 9.4 / 8.7 / 8.5 |
+| joint without J | 859 | 1.00 | — | — |
+
+(The 5 detections are the 09:02 test injection, kept at 7.6σ by both, plus for joint one 7.2σ boundary step.)
+A quadratic term or fitting only the 11 carried planes was no better; harder clipping (3 passes at 2.5σ) gave 25
+detections.
 
 Within a chunk: (1) simultaneous detections within `sidelobe_merge_arcmin` → keep brightest (PSF sidelobes); (2)
 same position (< `same_pos_arcmin`) at any time/width/statistic → one EVENT whose members list every detection.
@@ -131,7 +146,9 @@ image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `rej
   detrended. Measured 2026-12-07: both injections 0.97-0.98 (vis S/N 11-16), a GPS pass 0.83-0.97; the image-only
   artefacts were <= 0.43 with vis S/N <= 1.8. Mechanism: a smooth sidelobe / grating-lobe wave of a source drifting
   through the pattern is continuous in the visibilities, but the per-chunk linear detrend leaves a different residual
-  at the end of one chunk and the start of the next, so the image steps at the chunk boundary.
+  at the end of one chunk and the start of the next, so the image steps at the chunk boundary. (Measured with
+  `search.detrend: linear`; `joint` shares the slope across the boundary, so a wave that is close to linear over
+  the two chunks no longer steps there, but a curved one can still leave a fitted J.)
 * `narrowband`: inverse-variance S/N of the best window of <= 3 adjacent sub-bands (<= 35 MHz) / whole band >= 2.0,
   AND >= 10 sigma in the window. A flat spectrum gives 0.45-0.7 (injections 0.65); a ratio of 2 needs the signal
   confined to ~3 of the 16 sub-bands. Satellite and band-edge RFI gave 2.0-4.8 (24/27 and 11/11 at these

@@ -441,6 +441,58 @@ def test_detrend_nan_planes_and_pixels():
     assert abs(np.nanmean(d[:, 5:, 5:])) < 0.1
 
 
+def _two_chunks(rng, n=40, sig=1.0):
+    """Previous + this chunk: independent per-pixel offsets (each chunk's own CLEAN model) and a shared drift."""
+    t = (np.arange(24) - 11.5)[:, None, None]
+    slope = rng.normal(0, 0.5, (n, n))
+    prev = rng.normal(0, 20, (n, n)) + slope * (t - 24) + rng.normal(0, sig, (24, n, n))
+    this = rng.normal(0, 20, (n, n)) + slope * t + rng.normal(0, sig, (24, n, n))
+    return prev.astype(np.float32), this.astype(np.float32)
+
+
+def test_detrend_joint_removes_boundary_jump():
+    rng = np.random.default_rng(5)
+    prev, this = _two_chunks(rng)
+    jp, jt = DT.detrend_joint(prev, this)
+    assert jp.shape == prev.shape and jt.shape == this.shape
+    raw_jump = this[:4].mean(0) - prev[-4:].mean(0)
+    jump = jt[:4].mean(0) - jp[-4:].mean(0)
+    assert np.std(raw_jump) > 10 and np.std(jump) < 0.8      # 4-plane means of unit noise differ by ~0.71
+    assert abs(float(np.mean(jt))) < 0.05
+
+
+def test_detrend_joint_keeps_edge_transients_better_than_linear():
+    """A 6-sigma box over the last 9 integrations (the live 13:09 injection: t0 15, nint 9) or the first 4/6/9: the
+    4-integration step at its inner edge keeps >= 0.85 of its amplitude with the joint fit and clearly more than with
+    the per-chunk line (~0.77-0.86), whose free slope tilts against an edge transient."""
+    rng = np.random.default_rng(4)
+    prev, this = _two_chunks(rng)
+    A = 6.0
+    jt0 = DT.detrend_joint(prev, this)[1]
+    lt0 = DT.detrend_cube(this)
+    cases = [(slice(15, 24), lambda r: r[15:19].mean(0) - r[11:15].mean(0))]
+    cases += [(slice(0, L), (lambda L: lambda r: r[L - 4:L].mean(0) - r[L:L + 4].mean(0))(L)) for L in (4, 6, 9)]
+    for sl, step in cases:
+        inj = this.copy()
+        inj[sl] += A
+        kj = float((step(DT.detrend_joint(prev, inj)[1]) - step(jt0)).mean()) / A
+        kl = float((step(DT.detrend_cube(inj)) - step(lt0)).mean()) / A
+        assert kj >= 0.85 and kj > kl + 0.05, (sl, kj, kl)
+
+
+def test_detrend_joint_outside_previous_footprint_is_per_chunk_line():
+    rng = np.random.default_rng(6)
+    prev, this = _two_chunks(rng, n=16)
+    prev[:, :, :5] = np.nan                  # outside the previous footprint
+    prev[:-1, 0, 8] = np.nan                 # a single finite previous sample: no step term either
+    this[3, 2, 2] = np.nan
+    jp, jt = DT.detrend_joint(prev, this)
+    dc = DT.detrend_cube(this)
+    assert np.allclose(jt[:, :, :5], dc[:, :, :5], atol=1e-4, equal_nan=True)
+    assert np.allclose(jt[:, 0, 8], dc[:, 0, 8], atol=1e-4)
+    assert np.isnan(jp[:, :, :5]).all() and np.isnan(jt[3, 2, 2]) and np.isfinite(jt[:, 5:, 5:]).all()
+
+
 def test_find_tracks_satellite_and_ghost():
     """A 0.55 deg/min satellite + a parallel ghost 1.3 deg south (live 2026-12-07T092802) are two tracks; stationary
     and scattered events are not on any track."""

@@ -17,19 +17,24 @@ D > nsig * sigma, beam- and flux-scale-corrected flux >= min_true_mjy and r <= s
 measured from the primary-beam centre AT THE BRIGHT WINDOW'S TIME (the dishes are fixed; the sky drifts through
 the beam: RA_beam(t) = RA_phase_centre + sidereal rate * (t - t_mid)).
 
-Detrend (search.detrend: linear): before detection, and before the cube is saved for the next chunk's carry, each
-chunk's residual planes have a robust per-pixel linear trend in time removed (detrend_cube). Each chunk has its own
-deep-CLEAN model, drift model, peel and flux scale, so the residual of every bright source (and of its cross-shaped
-PSF arms) JUMPS at the chunk boundary; the step statistic across the boundary fired on those jumps. Live 2026-12-07
-08:57-09:12: 35 of 36 events were boundary steps on 0.5-2 Jy NVSS sources and their PSF arms; with the detrend 0
-remained and the 09:02 test injection kept its 7.7 sigma. Windows are <= 4 integrations of a 24-integration chunk,
-and one 3-sigma clip pass drops the transient's own planes from the fit, so 13-52 s transients are unaffected;
-transients lasting > ~half a chunk lose part of their step amplitude.
+Detrend: each chunk has its own deep-CLEAN model, drift model, peel and flux scale, so the residual of every bright
+source (and of its cross-shaped PSF arms) JUMPS at the chunk boundary; the step statistic across the boundary fired
+on those jumps (live 2026-12-07 08:57-09:12: 35 of 36 events, boundary steps on 0.5-2 Jy NVSS sources and arms).
+search.detrend: joint (detrend_joint) fits, per pixel, one robust line + a step at the boundary over the previous
+chunk's raw planes and this chunk's, before detection. The step absorbs the jump; the shared slope is pinned by 48
+planes, so a transient at either edge of this chunk is no longer at an edge of the fit. search.detrend: linear
+(detrend_cube, the first fix) fits a line to each chunk alone; it also removes the jumps, but its free slope tilts
+against a transient near a chunk edge. Offline on the raw cubes of 08:47-09:23 (7 passes, the real detector,
+~700 injections at ideal S/N 10): joint 5 detections (the 09:02 injection + one 7.2 sigma boundary step) vs 5 for
+linear and 846 with no detrend; 98 % of injections recovered vs 96 %, onsets in the first 3 integrations 91 % vs 79 %,
+6-12-integration transients ending at the chunk end S/N 8.5-9.4 vs 7.3-8.5. Without the step term (a single line
+across the boundary) the boundary flood returns (859 detections).
 """
 from __future__ import annotations
 
 import math
 import os
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -152,6 +157,62 @@ def detrend_cube(cube: np.ndarray, nclip: int = 1, k: float = 3.0) -> np.ndarray
             del r, keep
     out = np.where(fin, c - (a[None] + b[None] * t), np.nan).astype(np.float32)
     return out
+
+
+def detrend_joint(prev: np.ndarray, this: np.ndarray, nclip: int = 1, k: float = 3.0) -> tuple[np.ndarray, np.ndarray]:
+    """Cross-boundary detrend (search.detrend: joint). prev (n_prev, ny, nx): the previous chunk's RAW residual planes
+    reprojected onto this chunk's grid (NaN outside its footprint); this (n_this, ny, nx): this chunk's raw planes.
+
+    One robust least-squares fit per pixel over BOTH chunks of a + b t + J [t in this chunk]: the slope is shared, so
+    the trend is pinned by 48 planes and an edge of this chunk is no longer an edge of the fit; the step J absorbs the
+    jump at the boundary (each chunk has its own deep-CLEAN / drift / peel model, so bright-source residuals jump
+    there - without J the 2026-12-07 boundary flood returns). Refitted nclip times without the samples more than
+    k x 1.4826 median|r| from the previous fit, as detrend_cube. A pixel with < 2 finite previous samples (outside the
+    previous footprint) has no J: its previous samples are ignored and it gets a line through this chunk alone,
+    i.e. exactly detrend_cube. Returns (prev residual, this residual) float32, NaN where the input is NaN."""
+    n_p, n_t = int(prev.shape[0]), int(this.shape[0])
+    shp = this.shape[1:]
+    X = np.concatenate([np.asarray(prev, np.float32), np.asarray(this, np.float32)], 0).reshape(n_p + n_t, -1)
+    T, N = X.shape
+    t = np.arange(-n_p, n_t, dtype=np.float64)
+    B = np.stack([np.ones(T), (t - t.mean()) / max(n_t, 1), (t >= 0).astype(np.float64)], 1).astype(np.float32)
+    fin = np.isfinite(X)
+    y = np.where(fin, X, np.float32(0.0))
+    prev_ok = fin[:n_p].sum(0) >= 2
+    base = fin.astype(np.float32)
+    base[:n_p, ~prev_ok] = 0.0
+    w = base
+    eye = np.eye(3)[None]
+    for it in range(nclip + 1):
+        wy = w * y
+        A = np.empty((N, 3, 3))
+        r = np.empty((N, 3))
+        for i in range(3):
+            r[:, i] = B[:, i] @ wy
+            for j in range(i, 3):
+                A[:, i, j] = A[:, j, i] = (B[:, i] * B[:, j]) @ w
+        del wy
+        # no J where the previous chunk does not constrain it; a tiny ridge keeps < 2-sample pixels solvable
+        A[~prev_ok, 2, :] = 0.0
+        A[~prev_ok, :, 2] = 0.0
+        A[~prev_ok, 2, 2] = 1.0
+        r[~prev_ok, 2] = 0.0
+        A += (1e-9 * np.maximum(np.trace(A, axis1=1, axis2=2), 1e-30))[:, None, None] * eye
+        coef = np.linalg.solve(A, r[..., None])[..., 0].astype(np.float32)
+        del A, r
+        res = y - B @ coef.T
+        if it < nclip:
+            absr = np.where(w > 0, np.abs(res), np.nan)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                s = MAD_K * np.nanmedian(absr, axis=0)
+            del absr
+            keep = (w > 0) & (np.abs(res) <= k * np.nan_to_num(s)[None])
+            enough = keep.sum(0) >= 4           # never clip a pixel below 4 samples (3 parameters)
+            w = np.where(enough[None], keep, w > 0).astype(np.float32)
+            del keep
+    out = np.where(fin, res, np.nan).astype(np.float32).reshape((T,) + tuple(shp))
+    return out[:n_p], out[n_p:]
 
 
 # ----------------------------------------------------------------------------------------------- noise

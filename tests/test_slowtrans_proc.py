@@ -110,6 +110,85 @@ def test_assemble_and_window_rule():
     assert n0 == 0 and len(s0) == 24 and s0[0] == ("this", 0)
 
 
+def _hdr32(n=32, ra0=40.0):
+    return {"NAXIS": 2, "NAXIS1": n, "NAXIS2": n, "CTYPE1": "RA---SIN", "CTYPE2": "DEC--SIN", "CRPIX1": n / 2 + 1,
+            "CRPIX2": n / 2 + 1, "CRVAL1": ra0, "CRVAL2": 16.0, "CDELT1": -20 / 3600, "CDELT2": 20 / 3600,
+            "CUNIT1": "deg", "CUNIT2": "deg"}
+
+
+def test_load_prev_raw_all_planes_and_saved_detrended(tmp_path):
+    """search.detrend joint: a raw previous cube comes back whole (all_planes) for the cross-boundary fit; one saved
+    detrended (by 'linear') gives only the carry; legacy 'linear' detrends a raw previous cube itself."""
+    from dsart.slowtrans import detect
+    cfg = dict(h20=dict(cubes=str(tmp_path / "cubes"), out=str(tmp_path / "out"), incoming=str(tmp_path / "inc")),
+               search=dict(carry_ints=11, detrend="joint"))
+    os.makedirs(cfg["h20"]["cubes"])
+    rng = np.random.default_rng(3)
+    prev = (rng.normal(size=(24, 32, 32)) + np.linspace(0, 5, 24)[:, None, None]).astype(np.float32)
+    pmjd = 61381.0 + np.arange(24) * TINT_S / 86400
+    key = "2026-12-07T120000"
+
+    def save(detrended):
+        meta = dict(key=key, header=_hdr32(), mjd=list(pmjd), pointing_dec_deg=16.25)
+        if detrended:
+            meta["detrended"] = detrended
+        np.save(os.path.join(cfg["h20"]["cubes"], key + ".npy"), prev)
+        json.dump(meta, open(os.path.join(cfg["h20"]["cubes"], key + ".json"), "w"))
+
+    job = dict(prev_stamp="2026-12-07T12:00:00")
+    this_mjd = pmjd[-1] + (1 + np.arange(24)) * TINT_S / 86400
+    q = lambda *a, **k: None
+    save(None)
+    car, cm, ct, info = carry.load_prev(cfg, job, _hdr32(), this_mjd, 16.25, log=q, all_planes=True)
+    assert car.shape[0] == 24 and info["raw"] and ct == list(range(24))
+    inn = (slice(None), slice(1, -1), slice(1, -1))            # the identity WCS round trip can land a hair off-grid at the border
+    assert np.allclose(car[inn], prev[inn], atol=1e-5)
+    assert np.allclose(cm, pmjd)
+    car, cm, ct, info = carry.load_prev(cfg, job, _hdr32(), this_mjd, 16.25, log=q)       # not asked: the carry only
+    assert car.shape[0] == 11 and info["raw"] and ct == list(range(13, 24))
+    save("linear")                                                                     # written by 'linear'
+    car, cm, ct, info = carry.load_prev(cfg, job, _hdr32(), this_mjd, 16.25, log=q, all_planes=True)
+    assert car.shape[0] == 11 and not info["raw"] and "detrended_here" not in info
+    cfg["search"]["detrend"] = "linear"
+    save(None)                                                                         # legacy mode, raw cube
+    car, cm, ct, info = carry.load_prev(cfg, job, _hdr32(), this_mjd, 16.25, log=q, all_planes=True)
+    assert car.shape[0] == 11 and not info["raw"] and info["detrended_here"]
+    assert np.allclose(car[inn], detect.detrend_cube(prev)[-11:][inn], atol=1e-5)
+
+
+def test_detrend_for_search_joint_and_fallbacks():
+    from dsart.slowtrans import detect
+    rng = np.random.default_rng(2)
+    t = (np.arange(24) - 11.5)[:, None, None]
+    prev = (rng.normal(0, 5, (8, 8)) + 0.3 * (t - 24) + rng.normal(0, 1, (24, 8, 8))).astype(np.float32)
+    this = (rng.normal(0, 5, (8, 8)) + 0.3 * t + rng.normal(0, 1, (24, 8, 8))).astype(np.float32)
+    pm = list(61381.0 + (np.arange(24) - 24) * TINT_S / 86400)
+    pt = list(range(24))
+    kw = dict(nclip=1, k=3.0)
+    q = lambda *a, **k: None
+    info = dict(raw=True, n_ints=24)
+    tr, cr, cm, ct, how = carry.detrend_for_search(this, prev, pm, pt, info, 11, kw, log=q)
+    jp, jt = detect.detrend_joint(prev, this, **kw)
+    assert how == "joint" and info["detrend"] == "joint" and info["n_fit_prev"] == 24 and info["n_ints"] == 11
+    assert np.array_equal(tr, jt) and np.array_equal(cr, jp[-11:]) and cm == pm[-11:] and ct == list(range(13, 24))
+    # previous cube saved detrended (by 'linear'): this chunk alone, carry untouched
+    info = dict(raw=False)
+    tr, cr, cm, ct, how = carry.detrend_for_search(this, prev[-11:], pm[-11:], pt[-11:], info, 11, kw, log=q)
+    assert how == "linear" and info["detrend_fallback"] == "previous cube saved detrended"
+    assert np.array_equal(tr, detect.detrend_cube(this, **kw)) and np.array_equal(cr, prev[-11:])
+    # no previous chunk
+    info = dict(reason="previous chunk not on h20")
+    tr, cr, cm, ct, how = carry.detrend_for_search(this, None, [], [], info, 11, kw, log=q)
+    assert how == "linear" and cr is None and info["detrend_fallback"] == "no carry"
+
+
+def test_detrend_mode():
+    assert carry.detrend_mode(dict(search=dict(detrend="joint"))) == "joint"
+    assert carry.detrend_mode(dict(search=dict(detrend="Linear"))) == "linear"
+    assert carry.detrend_mode(dict(search=dict(detrend=None))) is None
+    assert carry.detrend_mode(dict(search={})) is None
+
+
 # ----------------------------------------------------------------------------------------------- injection / peel
 CFG = dict(imaging=dict(pb_fwhm_deg_at_1405=3.4, fluxscale_default=0.46, peel_min_app_jy=0.3, peel_k=8,
                         peel_pos_terms_above_jy=2.0, selfcal_above_app_jy=5.0, sidelobe_level=0.007,

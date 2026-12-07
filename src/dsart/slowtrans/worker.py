@@ -332,9 +332,10 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
             if pm is None or not np.isfinite(pm) or pm > MAX_PLANE_MAD_MJY:   # garbage cube: no carry, no products
                 raise RuntimeError(f"residual cube plane MAD {pm} mJy > {MAX_PLANE_MAD_MJY} (model/calibration failure)")
             dtr = carry.detrend_mode(cfg)
-            if dtr:          # per-chunk per-pixel trend out BEFORE saving: the next chunk carries detrended planes
+            if dtr == "linear":   # per-chunk line BEFORE saving: the next chunk carries detrended planes
                 cube = detect.detrend_cube(cube, **carry.detrend_kw(cfg))
                 meta["detrended"] = dtr
+            # 'joint': the cube is saved RAW; the next chunk fits one line + boundary step across both chunks
             chunk["detrended"] = dtr
             imaging.save_cube(cube, meta, os.path.join(h["cubes"], key + ".npy"), os.path.join(h["cubes"], key + ".json"))
         log(f"cube: plane MAD {noise['plane_mad_mjy']:.2f} mJy, adjacent-diff {noise['adjdiff_mjy']:.2f} mJy, "
@@ -342,9 +343,13 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
         with T("carry"):
             carried, cmjd, ctidx, cinfo = carry.load_prev(
                 cfg, job, hdr, mjd, info["pt_dec_deg"], wait_s=CARRY_WAIT_S, log=log,
-                on_wait=lambda: update_state(cfg, slot, step="carry-wait", key=key))
-            big, bmjd, psrc, ncarry = carry.assemble(cube, mjd, carried, cmjd, ctidx)
-            del carried
+                on_wait=lambda: update_state(cfg, slot, step="carry-wait", key=key), all_planes=(dtr == "joint"))
+        if dtr == "joint":
+            with T("detrend"):
+                cube, carried, cmjd, ctidx, chunk["detrended"] = carry.detrend_for_search(
+                    cube, carried, cmjd, ctidx, cinfo, int(cfg["search"]["carry_ints"]), carry.detrend_kw(cfg), log=log)
+        big, bmjd, psrc, ncarry = carry.assemble(cube, mjd, carried, cmjd, ctidx)
+        del carried
         chunk["carry"] = dict(from_stamp=cinfo["from_stamp"], n_ints=ncarry) if ncarry else None
         chunk["carry_info"] = cinfo
         prevkey = stamp_key(job["prev_stamp"]) if job.get("prev_stamp") else None
