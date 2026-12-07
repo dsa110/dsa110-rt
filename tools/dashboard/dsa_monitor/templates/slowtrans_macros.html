@@ -1,0 +1,111 @@
+{# Slow transients: shared card / members / save macros. Every value is autoescaped (notes are user text). #}
+
+{% macro label_badge(c) -%}
+<span class="st-lab {{ c.label }}" data-st-labbadge>{{ c.label_text }}</span>
+{%- if c.injection %} <span class="st-lab inj">test injection</span>{% endif %}
+{%- endmacro %}
+
+{% macro wins_chips(wins) -%}
+{% for w in wins %}<span class="st-chip win">{{ w }} s</span> {% endfor %}{% if not wins %}–{% endif %}
+{%- endmacro %}
+
+{% macro members_table(events, max_h=True) -%}
+<div class="st-members" {% if not max_h %}style="max-height:none"{% endif %}>
+<table class="st-mem">
+  <thead><tr><th>UTC (window centre)</th><th>width</th><th>stat</th><th class="num">S/N</th><th class="num">mJy</th></tr></thead>
+  <tbody>
+  {% for e in events %}
+    <tr class="grp"><td colspan="5">
+      event {{ e.utc }} &middot; S/N {{ e.snr }} ({{ e.window }} s {{ e.stat }}) &middot; {{ e.members|length }} detection{{ '' if e.members|length == 1 else 's' }}
+      {% if e.nvss %}&middot; <span class="st-ann">{{ e.nvss }}</span>{% endif %}
+      {% if e.near_bright %}&middot; <span class="st-ann bright">{{ e.near_bright }}</span>{% endif %}
+      {% if e.injection %}&middot; <span class="st-lab inj">injection</span>{% endif %}
+    </td></tr>
+    {% for m in e.members %}
+    <tr class="{{ 'best' if m.best }}" {% if m.best %}title="max-S/N detection of this event"{% endif %}>
+      <td>{{ m.utc }}</td><td>{{ m.width }}</td><td>{{ m.stat }}</td><td class="num">{{ m.snr }}</td><td class="num">{{ m.mjy }}</td>
+    </tr>
+    {% endfor %}
+    {% if not e.members %}<tr><td colspan="5" class="st-muted">no member list in events.json</td></tr>{% endif %}
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{%- endmacro %}
+
+{% macro save_block(c) -%}
+<div class="st-saveblk">
+{% if c.saved %}
+  <span class="st-saved">&#10003; saved ({{ c.saved.n_files }} files, {{ c.saved.gb }})</span>
+  <button class="st-unsave" data-st-action="unsave" title="remove the hard links / copies in saved/{{ c.name }}/ (the correlator files are not touched)">unsave</button>
+  <div class="st-ok">hard links in {{ c.saved.dir }} &middot; saved {{ c.saved.utc }} UTC
+    {% if c.saved.manifest %}&middot; <a href="{{ c.saved.manifest }}" target="_blank">manifest</a>{% endif %}</div>
+  {% if c.saved.grown %}
+  <div class="st-dl">the candidate has grown since it was saved ({{ c.saved.grown|length }} new chunk{{ '' if c.saved.grown|length == 1 else 's' }}):
+    {% if c.dl.can_save %}<button class="st-save" data-st-action="save" data-files="{{ c.plan.n_files }}" style="font-size:11px;padding:1px 6px">re-save</button>{% else %}raw data deleted{% endif %}</div>
+  {% endif %}
+  {% if c.saved.error %}<div class="st-err">{{ c.saved.error }}</div>{% endif %}
+{% elif c.dl.can_save %}
+  <button class="st-save" data-st-action="save" data-files="{{ c.plan.n_files }}">Save raw data ({{ c.plan.n_chunks }} chunk{{ '' if c.plan.n_chunks == 1 else 's' }}, &asymp;{{ c.plan.gb }})</button>
+  <div class="st-dl {{ 'urgent' if c.dl.urgent }}">raw correlator data deleted by the 04:00 UTC cleanup at {{ c.dl.deadline }} &middot; <b>{{ c.dl.left }} left</b>
+    {% if c.plan.missing %}&middot; {{ c.plan.missing|length }} chunk(s) already gone{% endif %}</div>
+{% else %}
+  <button class="st-save" disabled>raw data deleted</button>
+  <div class="st-dl">{% if c.dl.deadline %}deleted by the 04:00 UTC cleanup at {{ c.dl.deadline }}{% else %}no correlator files left for this candidate{% endif %}</div>
+{% endif %}
+{% if c.save_fail %}<div class="st-err">last save attempt {{ c.save_fail.utc }} UTC failed: {{ c.save_fail.error }}</div>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro meta_table(c) -%}
+<table class="st-m">
+  <tr><td>UTC (peak window centre)</td><td>{{ c.utc }}</td></tr>
+  <tr><td>RA, Dec (J2000)</td><td>{{ c.ra }} {{ c.dec }} &nbsp;<span class="st-muted">({{ c.ra_deg }}, {{ c.dec_deg }})</span></td></tr>
+  <tr><td>S/N (local &sigma;)</td><td><b>{{ c.snr }}</b></td></tr>
+  <tr><td>flux image / true</td><td>{{ c.s_app }} / <b>{{ c.s_true }} mJy</b></td></tr>
+  <tr><td>duration / timescales fired</td><td>{{ c.duration }} s &nbsp;{{ wins_chips(c.wins) }}</td></tr>
+  {% if c.best %}
+  <tr><td>beam weight, radius</td><td>{{ c.best.pb }} at {{ c.best.r_deg }}&deg;</td></tr>
+  <tr><td>nearest NVSS</td><td>{{ c.best.nvss or '–' }}</td></tr>
+  {% if c.best.near_bright %}<tr><td>bright source (&gt; 3 Jy app.)</td><td><span class="st-ann bright">{{ c.best.near_bright }}</span></td></tr>{% endif %}
+  {% endif %}
+  <tr><td>events / detections / chunks</td><td>{{ c.n_events }} / {{ c.n_det }} / {{ c.stamps|length }}
+      {% if c.n_events > 1 %}<span class="st-muted">&middot; {{ c.utc_first[11:] }} – {{ c.utc_last[11:] }}</span>{% endif %}</td></tr>
+</table>
+{%- endmacro %}
+
+{% macro img_or_gap(ev, kind, title, cap='') -%}
+{% set im = (ev.imgs|selectattr('kind', 'equalto', kind)|list) if ev else [] %}
+{% if im %}<a href="{{ im[0].url }}" target="_blank"><img src="{{ im[0].url }}" alt="{{ title }}"></a>
+{% if cap %}<div class="cap">{{ cap }}</div>{% endif %}
+{% else %}<div class="noimg">no {{ title }}</div>{% endif %}
+{%- endmacro %}
+
+{% macro card(c, labels, show_detail_link=True) -%}
+<div class="st-card" data-cand="{{ c.id }}" data-name="{{ c.name }}" data-url="{{ c.url }}" id="cand-{{ c.id }}">
+  <div class="col">
+    {{ img_or_gap(c.best, 'panels', 'cutouts', 'core before / during / after (+ outriggers) at the peak of the max-S/N event') }}
+    {{ img_or_gap(c.best, 'spec', 'on / off spectrum', 'time-integrated spectrum at the event position: on = event span, off = before + after') }}
+  </div>
+  <div class="col">
+    {{ img_or_gap(c.best, 'lc', 'light curve', 'beam-corrected flux at the peak pixel, every 12.9-s integration; shaded = event span') }}
+    {{ img_or_gap(c.best, 'sblc', '16 sub-band light curves', '16 sub-band light curves (residual visibilities phased to the event)') }}
+  </div>
+  <div class="meta">
+    <div class="st-id">{% if show_detail_link %}<a href="{{ c.url }}">{{ c.name }}</a>{% else %}{{ c.name }}{% endif %} {{ label_badge(c) }}</div>
+    {{ meta_table(c) }}
+    {{ members_table(c.events) }}
+    <div class="st-btns">
+      {% for k, t in labels %}<button data-st-action="label" data-label="{{ k }}" class="{{ 'on' if c.label == k }}">{{ t }}</button>{% endfor %}
+      {% if c.label != 'unreviewed' %}<button data-st-action="label" data-label="unreviewed" title="back to unreviewed">clear</button>{% endif %}
+      {% if show_detail_link %}<button onclick="location.href='{{ c.url }}'">Detail &rarr;</button>{% endif %}
+    </div>
+    <div class="st-note">
+      <textarea data-st-note placeholder="note (saved with the button)">{{ c.note }}</textarea>
+      <div class="row"><button class="st-btn" data-st-action="note">Save note</button>
+        <span data-st-notestatus>{% if c.note_saved %}saved {{ c.note_saved }}{% endif %}</span></div>
+    </div>
+    {{ save_block(c) }}
+  </div>
+</div>
+{%- endmacro %}

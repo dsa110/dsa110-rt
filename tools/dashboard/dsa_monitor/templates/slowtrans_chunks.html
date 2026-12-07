@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Slow-transient chunks – DSA Monitor{% endblock %}
+{% block head_extra %}{% include "slowtrans_style.html" %}{% endblock %}
+
+{% block content %}
+<div class="st-bar">
+  <a href="{{ url_for('slowtrans.index') }}">&larr; latest candidates</a>
+  <b>Chunks</b>
+  <a class="st-toggle {{ 'on' if not status }}" href="{{ url_for('slowtrans.chunks') }}">all</a>
+  {% for s in statuses %}<a class="st-toggle {{ 'on' if status == s }}" href="{{ url_for('slowtrans.chunks', status=s) }}">{{ s }}</a>{% endfor %}
+  <span class="right">last {{ rows|length }} (?n= for more) &middot; newest first</span>
+</div>
+<div class="card">
+  {% if rows %}
+  <div class="st-wrap">
+  <table class="st-t">
+    <thead><tr><th>stamp (UTC)</th><th>status</th><th>detail</th><th class="num">sb</th><th class="num">Dec</th><th class="num">sun &deg;</th>
+      <th>bcal</th><th class="num" title="median local sigma of the difference images, image-unit mJy">&sigma; 13 / 26 / 52</th><th class="num">flag %</th>
+      <th class="num" title="detections / events">det / ev</th><th class="num">t_proc s</th><th>inj</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+    <tr>
+      <td class="mono"><a href="{{ url_for('slowtrans.chunk_page', key=r.key) }}">{{ r.stamp|replace('T', ' ') }}</a></td>
+      <td><span class="st-chip {{ r.status }}">{{ r.status }}</span></td>
+      <td class="wrap" title="{{ r.detail }}">{{ r.detail|truncate(90) }}</td>
+      <td class="num">{{ r.n_subbands }}</td><td class="num">{{ r.dec }}</td><td class="num">{{ r.sun }}</td>
+      <td class="mono">{{ r.bcal }}</td><td class="num">{{ r.sig }}</td><td class="num">{{ r.flag }}</td>
+      <td class="num">{{ r.det }}</td><td class="num">{{ r.t_proc }}</td>
+      <td>{% if r.inj is none %}{% elif r.inj %}<span class="st-chip done">recovered</span>{% else %}<span class="st-chip failed">missed</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}<div class="st-muted">no chunks{% if status %} with status {{ status }}{% endif %} yet</div>{% endif %}
+</div>
+{% endblock %}

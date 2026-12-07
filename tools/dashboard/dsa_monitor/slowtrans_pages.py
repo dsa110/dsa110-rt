@@ -1,0 +1,721 @@
+"""Slow transients tab: candidates of the slow-transient imaging search (docs/slowtrans/DESIGN.md §Web).
+
+Blueprint ``slowtrans``; served standalone on port 5779 by ``slowtrans_app.py`` until it is registered in
+dsa_monitor (``app.register_blueprint(slowtrans_pages.bp)``). Needs ``dsart.slowtrans`` importable
+(PYTHONPATH=<checkout>/src) and the config (DSART_SLOWTRANS_CONFIG, else configs/slowtrans.yaml of the checkout).
+
+Routes
+  GET  /slowtrans                        status bar + Start/Stop + the latest 10 candidates as cards
+                                         (?inj=1 includes the hourly synthetic injections)
+  GET  /slowtrans/search                 filter: from/to (UTC), snr_min/snr_max, w=13|26|52 (repeat), ra/dec
+                                         (sexagesimal or deg) + radius (arcmin), label (repeat), inj, sort
+  GET  /slowtrans/cand/<id or name>      full card, every event with its products, label/note history,
+                                         also seen at this position, chunk links
+  GET  /slowtrans/chunks                 last ~200 chunks (?n=, ?status=)
+  GET  /slowtrans/chunk/<stamp|key>      one chunk: DB row, chunk.json, its events
+  GET  /slowtrans/ev/<event_id>/<kind>   a product of an event (panels | lc | sblc | spec | npz ...), from the
+                                         event's bundle dir (or its saved copy); only under h23.products/saved
+  GET  /slowtrans/file/<products|saved>/<path>  any product file under those roots (path-traversal safe)
+  POST /slowtrans/control                {"state": "running"|"stopped"}  (db.set_pipeline_state)
+  POST /slowtrans/cand/<id>/label        {"label": ...}                    (db.set_label)
+  POST /slowtrans/cand/<id>/note         {"note": ...}                     (db.set_note)
+  POST /slowtrans/cand/<id>/save         hard-link the raw data (saving.save_candidate)
+  POST /slowtrans/cand/<id>/unsave       remove saved/<name>/ (saving.unsave_candidate)
+
+No auto-vetoes (user decision 2026-12-07): every event is a normal candidate; the per-event annotations "nvss"
+(nearest NVSS source) and "near_bright" (a > 3 Jy apparent source within 15') are shown so the user can judge
+variable known sources. Only test injections (candidate.injection=1) are hidden by default.
+
+POSTs require a JSON body (a cross-site HTML form cannot send one without a CORS preflight). The DB is opened per
+request (WAL; every write is one short transaction).
+"""
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import json
+import logging
+import math
+import os
+import statistics
+from typing import Any, Optional
+
+from flask import Blueprint, abort, jsonify, render_template, request, send_file, url_for
+
+from dsart.slowtrans import common, db, saving
+
+LOG = logging.getLogger(__name__)
+bp = Blueprint("slowtrans", __name__)
+
+DASH = "–"
+LABEL_TEXT = {"unreviewed": "unreviewed", "real": "real?", "rfi": "RFI", "sidelobe": "sidelobe",
+              "artefact": "artefact", "known_variable": "known variable"}
+LABEL_BUTTONS = [("real", "Real?"), ("rfi", "RFI"), ("sidelobe", "Sidelobe"), ("artefact", "Artefact"),
+                 ("known_variable", "Known variable")]
+STATUS_ORDER = ("done", "failed", "skipped_sun", "skipped_slew", "skipped_lag", "incomplete", "stopped", "sent",
+                "queued", "seen")
+IMG_KINDS = (("panels", "cutouts"), ("lc", "light curve"), ("sblc", "16 sub-band light curves"),
+             ("spec", "on / off spectrum"))
+SERVE_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".json": "application/json",
+             ".npz": "application/octet-stream", ".txt": "text/plain", ".log": "text/plain", ".csv": "text/csv",
+             ".pdf": "application/pdf"}
+WINDOWS = (13, 26, 52)
+_CFG: dict = {}
+
+
+# ----------------------------------------------------------------------------------------------- config / db
+def cfg() -> dict:
+    """configs/slowtrans.yaml, reloaded when the file changes."""
+    p = common.config_path()
+    m = os.stat(p).st_mtime
+    if _CFG.get("key") != (p, m):
+        _CFG.clear()
+        _CFG.update(key=(p, m), cfg=common.load_config(p))
+    return _CFG["cfg"]
+
+
+@contextlib.contextmanager
+def _db():
+    """One connection per request, always closed (sqlite3's own context manager only commits)."""
+    con = db.connect(cfg()["h23"]["db"])
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+def _now() -> _dt.datetime:
+    return _dt.datetime.now(common.UTC)
+
+
+def _remote() -> str:
+    return (request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:100]
+
+
+# ----------------------------------------------------------------------------------------------- formatting
+def _num(x: Any) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return float("nan")
+    return v
+
+
+def fmt(x: Any, spec: str = ".1f") -> str:
+    v = _num(x)
+    return DASH if math.isnan(v) else format(v, spec)
+
+
+def fmt_ra(deg: Any) -> str:
+    v = _num(deg)
+    if math.isnan(v):
+        return DASH
+    s = round((v % 360.0) / 15.0 * 3600.0, 1)
+    if s >= 86400.0:
+        s -= 86400.0
+    h, rem = divmod(s, 3600.0)
+    m, sec = divmod(rem, 60.0)
+    return f"{int(h):02d}:{int(m):02d}:{sec:04.1f}"
+
+
+def fmt_dec(deg: Any) -> str:
+    v = _num(deg)
+    if math.isnan(v):
+        return DASH
+    sign = "-" if v < 0 else "+"
+    s = round(abs(v) * 3600.0)
+    d, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{sign}{int(d):02d}:{int(m):02d}:{int(sec):02d}"
+
+
+def fmt_utc(s: Optional[str], seconds: bool = True) -> str:
+    if not s:
+        return DASH
+    try:
+        t = common.parse_utc(s)
+    except ValueError:
+        return str(s)
+    return t.strftime("%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M")
+
+
+def fmt_age(sec: Optional[float]) -> str:
+    if sec is None or math.isnan(sec):
+        return DASH
+    sec = max(0.0, sec)
+    if sec < 90:
+        return f"{sec:.0f} s"
+    if sec < 5400:
+        return f"{sec / 60:.0f} min"
+    if sec < 2 * 86400:
+        return f"{sec / 3600:.1f} h"
+    return f"{int(sec // 86400)} d {int(sec % 86400 // 3600)} h"
+
+
+def fmt_gb(b: Any) -> str:
+    v = _num(b)
+    return DASH if math.isnan(v) else f"{v / 1e9:.1f} GB"
+
+
+def _age_s(utc: Optional[str], now: _dt.datetime) -> Optional[float]:
+    if not utc:
+        return None
+    try:
+        return (now - common.parse_utc(utc)).total_seconds()
+    except ValueError:
+        return None
+
+
+def _jl(s: Any) -> list:
+    if isinstance(s, list):
+        return s
+    try:
+        v = json.loads(s or "[]")
+        return v if isinstance(v, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def _jd(s: Any) -> dict:
+    if isinstance(s, dict):
+        return s
+    try:
+        v = json.loads(s or "{}")
+        return v if isinstance(v, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def hhmm(utc: Optional[str]) -> str:
+    try:
+        return common.parse_utc(utc).strftime("%H:%M UTC") if utc else ""
+    except ValueError:
+        return ""
+
+
+# ----------------------------------------------------------------------------------------------- status bar
+def status_view(con, c: dict, now: _dt.datetime) -> dict:
+    ps = db.pipeline_state(con)
+    if not isinstance(ps, dict):
+        ps = {"state": str(ps)}
+    v: dict = dict(pipeline=ps, running=ps.get("state") == "running")
+
+    # feeder heartbeat (written by the feeder every poll; optional)
+    fd = db.get_control(con, "feeder")
+    poll = float((c.get("feeder") or {}).get("poll_s", 30))
+    if isinstance(fd, dict):
+        age = _age_s(fd.get("utc"), now)
+        workers = fd.get("workers") or []
+        if not isinstance(workers, list):
+            workers = [workers]
+        wtxt = []
+        for w in workers:
+            if isinstance(w, dict):
+                wtxt.append(" ".join(f"{k}={w[k]}" for k in list(w)[:5]))
+            else:
+                wtxt.append(str(w))
+        v["feeder"] = dict(present=True, age=fmt_age(age), stale=(age is None or age > max(180.0, 6 * poll)),
+                           queue=fd.get("h20_queue"), workers=wtxt, last_error=fd.get("last_error"),
+                           utc=fd.get("utc"))
+    else:
+        fd = {}
+        v["feeder"] = dict(present=False)
+
+    # last processed chunk + lag; calibration falls back to it when the feeder heartbeat has none
+    last = db.rows(con, "SELECT * FROM chunk WHERE status IN ('done','failed') ORDER BY stamp DESC LIMIT 1")
+    last = last[0] if last else None
+    newest = db.rows(con, "SELECT stamp, status FROM chunk ORDER BY stamp DESC LIMIT 1")
+    if last:
+        end = common.parse_utc(last["stamp"]) + _dt.timedelta(seconds=common.CHUNK_S)
+        v["last"] = dict(stamp=last["stamp"], key=common.stamp_key(last["stamp"]),
+                         time=common.parse_utc(last["stamp"]).strftime("%H:%M:%S UTC"),
+                         date=last["stamp"][:10], status=last["status"],
+                         lag=fmt_age((now - end).total_seconds()), t_proc=fmt(last["t_proc_s"], ".0f"),
+                         lag_s=(now - end).total_seconds())
+    else:
+        v["last"] = None
+    v["newest"] = newest[0] if newest else None
+
+    bcal = fd.get("bcal") or (last or {}).get("bcal")
+    bcal_dec = fd.get("bcal_dec", (last or {}).get("bcal_dec"))
+    pt_dec = fd.get("pointing_dec", (last or {}).get("dec_pointing"))
+    warn_deg = float((c.get("calibration") or {}).get("warn_dec_offset_deg", 2.0))
+    off = abs(_num(bcal_dec) - _num(pt_dec))
+    v["cal"] = dict(bcal=bcal, age=(fmt(fd.get("bcal_age_h"), ".1f") + " h") if fd.get("bcal_age_h") is not None else None,
+                    bcal_dec=fmt(bcal_dec, "+.2f"), pt_dec=fmt(pt_dec, "+.2f"),
+                    offset=fmt(off, ".2f"), warn=(not math.isnan(off) and off > warn_deg), warn_deg=warn_deg,
+                    source="feeder" if fd.get("bcal") else ("last chunk" if bcal else None))
+
+    # today's chunks by status
+    day0 = now.strftime("%Y-%m-%dT00:00:00")
+    cnt = {r["status"]: r["n"] for r in db.rows(con, "SELECT status, COUNT(*) AS n FROM chunk WHERE stamp >= ? "
+                                                     "GROUP BY status", (day0,))}
+    v["today"] = [(s, cnt[s]) for s in STATUS_ORDER if s in cnt] + sorted((s, n) for s, n in cnt.items()
+                                                                          if s not in STATUS_ORDER)
+    v["today_total"] = sum(cnt.values())
+
+    # noise: median over the last hour's processed chunks (else the last chunk)
+    h1 = (now - _dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    rs = db.rows(con, "SELECT sigma13, sigma26, sigma52, chunk_json FROM chunk WHERE status='done' AND stamp >= ?",
+                 (h1,))
+    v["noise_scope"] = f"median of {len(rs)} chunk{'s' if len(rs) != 1 else ''}, last hour"
+    if not rs and last and last["status"] == "done":
+        rs = [last]
+        v["noise_scope"] = f"last chunk ({v['last']['time']})"
+
+    def _med(vals):
+        vals = [x for x in (_num(a) for a in vals) if not math.isnan(x)]
+        return statistics.median(vals) if vals else float("nan")
+    v["noise"] = [fmt(_med([r[k] for r in rs]), ".2f") for k in ("sigma13", "sigma26", "sigma52")]
+    tc = [(_jd(r.get("chunk_json")).get("sigma_true_centre_mjy") or {}) for r in rs]
+    true = [_med([t.get(k) for t in tc]) for k in ("1", "2", "4")]
+    v["noise_true"] = None if all(math.isnan(x) for x in true) else [fmt(x, ".1f") for x in true]
+
+    # injections, last 24 h
+    d1 = (now - _dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
+    r = con.execute("SELECT COUNT(*), COALESCE(SUM(inj_recovered), 0) FROM chunk WHERE injection IS NOT NULL "
+                    "AND injection != 'null' AND inj_recovered IS NOT NULL AND stamp >= ?", (d1,)).fetchone()
+    n_inj, n_rec = int(r[0]), int(r[1])
+    v["inj"] = dict(n=n_inj, rec=n_rec, pct=(f"{100.0 * n_rec / n_inj:.0f}%" if n_inj else DASH))
+
+    # saved raw data
+    st = saving.saved_total(con)
+    warn_gb = float((c.get("retention") or {}).get("save_warn_gb", 200))
+    v["saved"] = dict(n=st["n"], gb=fmt_gb(st["bytes"]), warn=st["bytes"] / 1e9 > warn_gb, warn_gb=warn_gb,
+                      root=c["h23"]["saved"])
+    v["backfill_min"] = (c.get("feeder") or {}).get("backfill_minutes")
+    return v
+
+
+# ----------------------------------------------------------------------------------------------- cards
+def _member_rows(ev: dict) -> list[dict]:
+    ms = ev.get("members") or []
+    out = []
+    for m in ms:
+        if not isinstance(m, dict):
+            continue
+        w = _num(m.get("w"))
+        out.append(dict(utc=fmt_utc(m.get("utc")) if m.get("utc") else (f"int {m.get('t')}" if m.get("t") is not None else DASH),
+                        width=(f"{w * common.TINT_S:.1f} s" if not math.isnan(w) else DASH),
+                        stat=str(m.get("stat", DASH)), snr=fmt(m.get("snr")), mjy=fmt(m.get("mjy")),
+                        snr_v=_num(m.get("snr")), sort=(m.get("utc") or "", _num(m.get("t")))))
+    if out:
+        best = max(range(len(out)), key=lambda i: (out[i]["snr_v"] if not math.isnan(out[i]["snr_v"]) else -1e9))
+        out[best]["best"] = True
+    out.sort(key=lambda r: (r["sort"][0], r["sort"][1] if not math.isnan(r["sort"][1]) else 0))
+    return out
+
+
+def nvss_text(nv: Any) -> Optional[str]:
+    """'near NVSS J1234+1612 (0.4′, 85 mJy)' from events.json "nvss" (dict name / sep_arcmin / flux_mjy)."""
+    if not isinstance(nv, dict) or not nv:
+        return None
+    name = str(nv.get("name") or "?")
+    if not name.upper().startswith("NVSS"):
+        name = "NVSS " + name
+    return f"near {name} ({fmt(nv.get('sep_arcmin'))}′, {fmt(nv.get('flux_mjy'), '.0f')} mJy)"
+
+
+def bright_text(nb: Any) -> Optional[str]:
+    """events.json "near_bright" (a > 3 Jy apparent source within 15', or null) as one line."""
+    if not nb:
+        return None
+    if not isinstance(nb, dict):
+        return f"near bright source: {nb}"
+    jy = next((nb[k] for k in ("app_jy", "apparent_jy", "flux_jy", "jy") if nb.get(k) is not None), None)
+    parts = [f"{fmt(nb.get('sep_arcmin'))}′" if nb.get("sep_arcmin") is not None else None,
+             f"{fmt(jy)} Jy apparent" if jy is not None else None]
+    extra = ", ".join(x for x in parts if x)
+    return f"near bright {nb.get('name') or 'source'}" + (f" ({extra})" if extra else "")
+
+
+def event_view(e: dict) -> dict:
+    ev = e.get("ev") or {}
+    files = ev.get("files") or {}
+    imgs = []
+    for k, title in IMG_KINDS:
+        if isinstance(files.get(k), str):
+            imgs.append(dict(kind=k, title=title,
+                             url=url_for("slowtrans.ev_file", event_id=e["event_id"], kind=k)))
+    extra = [dict(kind=k, name=f, url=url_for("slowtrans.ev_file", event_id=e["event_id"], kind=k))
+             for k, f in files.items() if isinstance(f, str) and k not in dict(IMG_KINDS)]
+    wins = [round(_num(w)) for w in _jl(e.get("windows")) if not math.isnan(_num(w))]
+    return dict(event_id=e["event_id"], stamp=e["stamp"], stamp_key=common.stamp_key(e["stamp"]) if e["stamp"] else "",
+                utc=fmt_utc(e["utc_peak"]), utc_start=fmt_utc(e["utc_start"]), utc_end=fmt_utc(e["utc_end"]),
+                snr=fmt(e["snr"]), s_true=fmt(e["s_true_mjy"]), s_app=fmt(e["s_app_mjy"]),
+                window=fmt(e["window_s"]), duration=fmt(e["duration_s"]), stat=e["stat"] or DASH,
+                windows=", ".join(f"{w} s" for w in wins) or DASH, r_deg=fmt(e["r_deg"], ".2f"),
+                pb=fmt(e["pb"], ".2f"), ra=fmt_ra(e["ra"]), dec=fmt_dec(e["dec"]),
+                ra_deg=fmt(e["ra"], ".4f"), dec_deg=fmt(e["dec"], "+.4f"),
+                injection=bool(e["injection"]), n_det=ev.get("n_det", len(ev.get("members") or [])),
+                nvss=nvss_text(ev.get("nvss")), near_bright=bright_text(ev.get("near_bright")),
+                members=_member_rows(ev), imgs=imgs, extra=extra, snr_v=_num(e["snr"]))
+
+
+def card_view(con, c: dict, cand: dict, idx: Optional[saving.CorrIndex], now: _dt.datetime,
+              events: Optional[list] = None) -> dict:
+    events = events if events is not None else db.events_of(con, cand["id"])
+    evs = [event_view(e) for e in events]
+    best = next((e for e in evs if e["event_id"] == cand.get("best_event")), None) or \
+        (max(evs, key=lambda e: -1e9 if math.isnan(e["snr_v"]) else e["snr_v"]) if evs else None)
+    wins = [w for w, k in zip(WINDOWS, ("w13", "w26", "w52")) if cand.get(k)]
+    stamps = saving.cand_stamps(cand)
+    sv = saving.save_row(con, cand["id"])
+    plan = saving.plan(cand, idx)
+    dv = saving.deadline_view(plan, now)
+    saved = None
+    if sv:
+        grown = sorted(set(stamps) - set(_jl(sv.get("stamps"))))
+        saved = dict(n_files=sv.get("n_files"), gb=fmt_gb(sv.get("bytes")), utc=fmt_utc(sv.get("requested_utc"), False),
+                     grown=grown, dir=sv.get("target_dir"), error=sv.get("error"),
+                     manifest=(url_for("slowtrans.any_file", area="saved",
+                                       relpath=os.path.basename(sv["target_dir"].rstrip("/")) + "/manifest.json")
+                               if sv.get("target_dir") else None))
+    n_det = sum(int(e["n_det"] or 0) for e in evs)
+    last_fail = None
+    if not sv:
+        r = con.execute("SELECT requested_utc, error FROM save WHERE cand_id=? AND status='failed' ORDER BY id DESC "
+                        "LIMIT 1", (cand["id"],)).fetchone()
+        if r is not None:
+            last_fail = dict(utc=fmt_utc(r[0], False), error=r[1])
+    return dict(
+        id=cand["id"], name=cand["name"], label=cand.get("label") or "unreviewed",
+        label_text=LABEL_TEXT.get(cand.get("label") or "unreviewed", cand.get("label")),
+        note=cand.get("note") or "", note_saved=hhmm(cand.get("note_utc")) if cand.get("note_utc") else "",
+        label_utc=fmt_utc(cand.get("label_utc"), False) if cand.get("label_utc") else "",
+        utc=fmt_utc(cand.get("utc_peak")), utc_first=fmt_utc(cand.get("utc_first")),
+        utc_last=fmt_utc(cand.get("utc_last")),
+        ra=fmt_ra(cand.get("ra")), dec=fmt_dec(cand.get("dec")), ra_deg=fmt(cand.get("ra"), ".4f"),
+        dec_deg=fmt(cand.get("dec"), "+.4f"), snr=fmt(cand.get("snr")), s_true=fmt(cand.get("s_true_mjy")),
+        s_app=fmt(cand.get("s_app_mjy")), duration=fmt(cand.get("duration_s")), window=fmt(cand.get("window_s")),
+        wins=wins, n_events=cand.get("n_events") or len(evs), n_det=n_det, stamps=stamps,
+        stamp_keys=[(s, common.stamp_key(s)) for s in stamps],
+        injection=bool(cand.get("injection")),
+        best=best, events=evs, saved=saved, save_fail=last_fail,
+        plan=dict(n_chunks=plan["n_chunks"], gb=fmt_gb(plan["bytes"]), n_files=len(plan["files"]),
+                  missing=plan["missing_stamps"], before=plan["before"], after=plan["after"]),
+        dl=dv, url=url_for("slowtrans.cand_page", ref=str(cand["id"])),
+    )
+
+
+def _cards(con, c: dict, cands: list, now: _dt.datetime) -> list:
+    idx = saving.CorrIndex.for_candidates(c["h23"]["corr_dir"], cands)
+    return [card_view(con, c, cd, idx, now) for cd in cands]
+
+
+# ----------------------------------------------------------------------------------------------- pages
+@bp.route("/slowtrans")
+def index():
+    c = cfg()
+    now = _now()
+    inc_i = request.args.get("inj") == "1"
+    with _db() as con:
+        st = status_view(con, c, now)
+        cands = db.latest_candidates(con, 10, include_vetoed=True, include_injections=inc_i)
+        cards = _cards(con, c, cands, now)
+        n_inj = con.execute("SELECT COUNT(*) FROM candidate WHERE injection=1").fetchone()[0]
+    return render_template("slowtrans.html", active_tab="slowtrans", st=st, cards=cards, inc_i=inc_i,
+                           now=now.strftime("%Y-%m-%d %H:%M:%S UTC"), labels=LABEL_BUTTONS, n_inj=n_inj)
+
+
+def _search_args(a) -> tuple[dict, list]:
+    """Parse /slowtrans/search GET parameters -> (kwargs for db.search_candidates, errors)."""
+    kw: dict = {}
+    errs: list = []
+    for k, dst in (("from", "t0"), ("to", "t1")):
+        s = (a.get(k) or "").strip()
+        if s:
+            try:
+                t = common.parse_utc(s)
+                if dst == "t1" and len(s) <= 10:          # a bare date means the whole day
+                    t += _dt.timedelta(days=1) - _dt.timedelta(seconds=1)
+                kw[dst] = t.strftime("%Y-%m-%dT%H:%M:%S")
+            except ValueError:
+                errs.append(f"cannot parse {k} time {s!r} (use YYYY-MM-DD[ HH:MM[:SS]])")
+    for k in ("snr_min", "snr_max"):
+        s = (a.get(k) or "").strip()
+        if s:
+            try:
+                kw[k] = float(s)
+            except ValueError:
+                errs.append(f"{k} must be a number")
+    ws = [int(w) for w in a.getlist("w") if w.strip().isdigit() and int(w) in WINDOWS]
+    if ws:
+        kw["windows"] = ws
+    ra_s, dec_s = (a.get("ra") or "").strip(), (a.get("dec") or "").strip()
+    if ra_s or dec_s:
+        try:
+            ra, dec = common.parse_ra(ra_s), common.parse_dec(dec_s)
+            if not (0.0 <= ra < 360.0 and -90.0 <= dec <= 90.0):
+                raise ValueError
+            rad = float((a.get("radius") or "").strip() or 5.0)
+            if rad <= 0:
+                raise ValueError
+            kw.update(ra=ra, dec=dec, radius_deg=rad / 60.0)
+        except ValueError:
+            errs.append("cone search needs RA (HH:MM:SS or deg), Dec (±DD:MM:SS or deg) and a radius > 0 (arcmin)")
+    ls = [x for x in a.getlist("label") if x in db.LABELS]
+    if ls:
+        kw["labels"] = ls
+    kw["include_vetoed"] = True                       # no auto-vetoes: never hide anything but injections
+    kw["include_injections"] = a.get("inj") == "1"
+    return kw, errs
+
+
+@bp.route("/slowtrans/search")
+def search():
+    kw, errs = _search_args(request.args)
+    sort = request.args.get("sort", "time")
+    res = []
+    with _db() as con:
+        if not errs:
+            res = db.search_candidates(con, limit=500, **kw)
+        saved_ids = {r[0] for r in con.execute("SELECT DISTINCT cand_id FROM save WHERE status='done'")}
+    if sort == "snr":
+        res.sort(key=lambda r: -(r["snr"] or 0.0))
+    rows = []
+    for r in res:
+        rows.append(dict(id=r["id"], name=r["name"], utc=fmt_utc(r["utc_peak"]), ra=fmt_ra(r["ra"]),
+                         dec=fmt_dec(r["dec"]), ra_deg=fmt(r["ra"], ".3f"), dec_deg=fmt(r["dec"], "+.3f"),
+                         snr=fmt(r["snr"]), s_true=fmt(r["s_true_mjy"]), duration=fmt(r["duration_s"], ".0f"),
+                         wins=[w for w, k in zip(WINDOWS, ("w13", "w26", "w52")) if r.get(k)],
+                         label=r["label"], label_text=LABEL_TEXT.get(r["label"], r["label"]),
+                         injection=bool(r["injection"]), saved=r["id"] in saved_ids,
+                         sep=(fmt(r["sep_deg"] * 60.0, ".2f") if "sep_deg" in r else None),
+                         thumb=(url_for("slowtrans.ev_file", event_id=r["best_event"], kind="panels")
+                                if r.get("best_event") else None),
+                         url=url_for("slowtrans.cand_page", ref=str(r["id"]))))
+    a = request.args
+    form = dict(frm=a.get("from", ""), to=a.get("to", ""), snr_min=a.get("snr_min", ""), snr_max=a.get("snr_max", ""),
+                w=[int(w) for w in a.getlist("w") if w.isdigit()], ra=a.get("ra", ""), dec=a.get("dec", ""),
+                radius=a.get("radius", ""), labels=a.getlist("label"),
+                inj=a.get("inj") == "1", sort=sort)
+    return render_template("slowtrans_search.html", active_tab="slowtrans", rows=rows, errs=errs, form=form,
+                           all_labels=[(k, LABEL_TEXT[k]) for k in db.LABELS], windows=WINDOWS,
+                           searched=bool(request.args), n=len(rows), cone=("ra" in kw))
+
+
+def _cand_or_404(con, ref: str) -> dict:
+    cand = db.get_candidate(con, int(ref)) if ref.isdigit() else db.candidate_by_name(con, ref)
+    if cand is None:
+        abort(404)
+    return cand
+
+
+@bp.route("/slowtrans/cand/<ref>")
+def cand_page(ref: str):
+    c = cfg()
+    now = _now()
+    with _db() as con:
+        cand = _cand_or_404(con, ref)
+        card = _cards(con, c, [cand], now)[0]
+        hist = db.rows(con, "SELECT * FROM label_log WHERE cand_id=? ORDER BY id DESC", (cand["id"],))
+        also = db.also_seen(con, cand, float((c.get("search") or {}).get("same_pos_arcmin", 3)))
+        saves = db.rows(con, "SELECT * FROM save WHERE cand_id=? ORDER BY id DESC", (cand["id"],))
+        chunks = {r["stamp"]: r for r in db.rows(
+            con, f"SELECT stamp, status, bcal, sigma13, sigma26, sigma52, n_events FROM chunk WHERE stamp IN "
+                 f"({','.join('?' * len(card['stamps']))})", card["stamps"])} if card["stamps"] else {}
+    for h in hist:
+        h["utc"] = fmt_utc(h["utc"])
+    also_v = [dict(id=a["id"], name=a["name"], utc=fmt_utc(a["utc_peak"]), snr=fmt(a["snr"]),
+                   s_true=fmt(a["s_true_mjy"]),
+                   sep=fmt(common.ang_sep_deg(cand["ra"], cand["dec"], a["ra"], a["dec"]) * 60, ".2f"),
+                   label=LABEL_TEXT.get(a["label"], a["label"]), injection=bool(a["injection"]),
+                   url=url_for("slowtrans.cand_page", ref=str(a["id"]))) for a in also]
+    for s in saves:
+        s["requested_utc"] = fmt_utc(s["requested_utc"])
+        s["unsaved_utc"] = fmt_utc(s["unsaved_utc"]) if s["unsaved_utc"] else ""
+        s["gb"] = fmt_gb(s["bytes"])
+    chunk_rows = [dict(stamp=s, key=k, row=chunks.get(s)) for s, k in card["stamp_keys"]]
+    return render_template("slowtrans_cand.html", active_tab="slowtrans", c=card, hist=hist, also=also_v, saves=saves,
+                           chunk_rows=chunk_rows, labels=LABEL_BUTTONS, fmt=fmt, label_text=LABEL_TEXT,
+                           now=now.strftime("%Y-%m-%d %H:%M:%S UTC"))
+
+
+@bp.route("/slowtrans/chunks")
+def chunks():
+    try:
+        n = max(1, min(int(request.args.get("n", 200)), 5000))
+    except ValueError:
+        n = 200
+    status = request.args.get("status") or None
+    with _db() as con:
+        if status:
+            rs = db.rows(con, "SELECT * FROM chunk WHERE status=? ORDER BY stamp DESC LIMIT ?", (status, n))
+        else:
+            rs = db.rows(con, "SELECT * FROM chunk ORDER BY stamp DESC LIMIT ?", (n,))
+        statuses = [r[0] for r in con.execute("SELECT DISTINCT status FROM chunk ORDER BY status")]
+    out = []
+    for r in rs:
+        out.append(dict(stamp=r["stamp"], key=common.stamp_key(r["stamp"]), status=r["status"], detail=r["detail"] or "",
+                        n_subbands=r["n_subbands"] if r["n_subbands"] is not None else DASH,
+                        dec=fmt(r["dec_pointing"], "+.2f"), sun=fmt(r["sun_sep_deg"], ".0f"), bcal=r["bcal"] or DASH,
+                        sig=" / ".join(fmt(r[k], ".2f") for k in ("sigma13", "sigma26", "sigma52")),
+                        flag=fmt(100.0 * _num(r["flag_frac"]), ".1f") if r["flag_frac"] is not None else DASH,
+                        det=" / ".join(str(r[k]) if r[k] is not None else DASH for k in ("n_det", "n_events")),
+                        t_proc=fmt(r["t_proc_s"], ".0f"), inj=(None if r["inj_recovered"] is None else bool(r["inj_recovered"])),
+                        updated=fmt_utc(r["updated_utc"])))
+    return render_template("slowtrans_chunks.html", active_tab="slowtrans", rows=out, n=n, status=status,
+                           statuses=statuses)
+
+
+@bp.route("/slowtrans/chunk/<key>")
+def chunk_page(key: str):
+    try:
+        stamp = common.stamp_iso(key)
+    except ValueError:
+        abort(404)
+    with _db() as con:
+        row = db.get_chunk(con, stamp)
+        if row is None:
+            abort(404)
+        evs = db.rows(con, "SELECT e.event_id, e.utc_peak, e.snr, e.s_true_mjy, e.window_s, e.event_json, e.injection, "
+                           "e.cand_id, c.name AS cand_name FROM event e LEFT JOIN candidate c ON c.id=e.cand_id "
+                           "WHERE e.stamp=? ORDER BY e.snr DESC", (stamp,))
+    cj = row.pop("chunk_json", None)
+    try:
+        cj_pretty = json.dumps(json.loads(cj), indent=1) if cj else ""
+    except ValueError:
+        cj_pretty = str(cj)
+    for e in evs:
+        e["utc"] = fmt_utc(e["utc_peak"])
+        ej = _jd(e.pop("event_json", None))
+        e["notes"] = "; ".join(x for x in (nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright"))) if x)
+        e["url"] = url_for("slowtrans.cand_page", ref=str(e["cand_id"])) if e["cand_id"] else None
+    files = []
+    bd = row.get("bundle_dir")
+    root = cfg()["h23"].get("products")
+    if bd and root and os.path.isdir(bd) and saving.under(bd, root):
+        rel = os.path.relpath(os.path.realpath(bd), os.path.realpath(root))
+        for f in sorted(os.listdir(bd)):
+            if os.path.splitext(f)[1].lower() in SERVE_EXT:
+                files.append(dict(name=f, url=url_for("slowtrans.any_file", area="products", relpath=f"{rel}/{f}")))
+    return render_template("slowtrans_chunk.html", active_tab="slowtrans", row=row, cj=cj_pretty, evs=evs,
+                           files=files, key=common.stamp_key(stamp))
+
+
+# ----------------------------------------------------------------------------------------------- files
+def _roots() -> dict:
+    h = cfg()["h23"]
+    return {k: h[k] for k in ("products", "saved") if h.get(k)}
+
+
+def _serve(path: str):
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in SERVE_EXT or not os.path.isfile(path):
+        abort(404)
+    if not any(saving.under(path, r) for r in _roots().values()):
+        abort(404)
+    return send_file(os.path.realpath(path), mimetype=SERVE_EXT[ext], max_age=300, conditional=True)
+
+
+@bp.route("/slowtrans/file/<area>/<path:relpath>")
+def any_file(area: str, relpath: str):
+    root = _roots().get(area)
+    if root is None or "\x00" in relpath:
+        abort(404)
+    p = os.path.realpath(os.path.join(root, relpath))
+    if not saving.under(p, root) or p == os.path.realpath(root):
+        abort(404)
+    return _serve(p)
+
+
+@bp.route("/slowtrans/ev/<event_id>/<kind>")
+def ev_file(event_id: str, kind: str):
+    with _db() as con:
+        r = con.execute("SELECT bundle_dir, event_json, cand_id FROM event WHERE event_id=?", (event_id,)).fetchone()
+        if r is None:
+            abort(404)
+        bd, ev, cid = r[0], _jd(r[1]), r[2]
+        dirs = [t for (t,) in con.execute("SELECT target_dir FROM save WHERE cand_id=? AND status='done'", (cid,))]
+    f = (ev.get("files") or {}).get(kind)
+    if not isinstance(f, str) or not f or os.path.basename(f) != f or f.startswith("."):
+        abort(404)
+    cands = []
+    if bd:
+        cands.append(os.path.join(bd, f))
+        cands += [os.path.join(t, "bundles", os.path.basename(bd.rstrip("/")), f) for t in dirs if t]
+    for p in cands:
+        if os.path.isfile(p) and any(saving.under(p, root) for root in _roots().values()):
+            return _serve(p)
+    abort(404)
+
+
+# ----------------------------------------------------------------------------------------------- POST actions
+def _json_body() -> dict:
+    if not request.is_json:
+        abort(415)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        abort(400)
+    return body
+
+
+def _err(msg: str, code: int = 400):
+    return jsonify(ok=False, error=msg), code
+
+
+@bp.route("/slowtrans/control", methods=["POST"])
+def control():
+    body = _json_body()
+    state = body.get("state")
+    if state not in ("running", "stopped"):
+        return _err("state must be 'running' or 'stopped'")
+    with _db() as con:
+        v = db.set_pipeline_state(con, state, by=f"web {_remote()}".strip())
+    LOG.info("slowtrans pipeline -> %s by %s", state, _remote())
+    return jsonify(ok=True, **v)
+
+
+def _cand_post(con, cid: int) -> dict:
+    cand = db.get_candidate(con, cid)
+    if cand is None:
+        abort(404)
+    return cand
+
+
+@bp.route("/slowtrans/cand/<int:cid>/label", methods=["POST"])
+def post_label(cid: int):
+    body = _json_body()
+    label = body.get("label")
+    if label not in db.LABELS:
+        return _err(f"label must be one of {', '.join(db.LABELS)}")
+    with _db() as con:
+        _cand_post(con, cid)
+        db.set_label(con, cid, label, remote=_remote())
+        cand = db.get_candidate(con, cid)
+    return jsonify(ok=True, label=cand["label"], label_text=LABEL_TEXT.get(cand["label"], cand["label"]),
+                   label_utc=cand["label_utc"])
+
+
+@bp.route("/slowtrans/cand/<int:cid>/note", methods=["POST"])
+def post_note(cid: int):
+    body = _json_body()
+    note = body.get("note", "")
+    if not isinstance(note, str):
+        return _err("note must be text")
+    with _db() as con:
+        _cand_post(con, cid)
+        db.set_note(con, cid, note, remote=_remote())
+        cand = db.get_candidate(con, cid)
+    return jsonify(ok=True, note=cand["note"], note_utc=cand["note_utc"], saved=hhmm(cand["note_utc"]))
+
+
+@bp.route("/slowtrans/cand/<int:cid>/save", methods=["POST"])
+def post_save(cid: int):
+    _json_body()
+    with _db() as con:
+        cand = _cand_post(con, cid)
+        r = saving.save_candidate(cfg(), con, cand, remote=_remote())
+    LOG.info("slowtrans save %s -> %s", cand["name"], r)
+    return (jsonify(**r), 200) if r.get("ok") else _err(r.get("error") or "save failed", 409)
+
+
+@bp.route("/slowtrans/cand/<int:cid>/unsave", methods=["POST"])
+def post_unsave(cid: int):
+    _json_body()
+    with _db() as con:
+        cand = _cand_post(con, cid)
+        r = saving.unsave_candidate(cfg(), con, cid, remote=_remote())
+    LOG.info("slowtrans unsave %s -> %s", cand["name"], r)
+    return (jsonify(**r), 200) if r.get("ok") else _err(r.get("error") or "unsave failed", 409)

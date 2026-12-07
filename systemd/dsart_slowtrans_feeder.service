@@ -1,0 +1,38 @@
+[Unit]
+Description=DSA-110 slow-transient search feeder (h23: correlator chunks -> h20 worker, bundles -> SQLite)
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/docs/slowtrans/DESIGN.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# systemd --user unit on h23. Install:
+#   ln -sf <worktree>/systemd/dsart_slowtrans_feeder.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now dsart_slowtrans_feeder
+# The feeder only SENDS while the pipeline state (web page Start/Stop, db control 'pipeline') is 'running';
+# installing / starting the unit does not start the search.
+# Reads /dataz/dsa110/operations/correlator + calibration READ-ONLY and etcd read-only; writes the slowtrans DB,
+# /dataz/dsa110/operations/slowtrans/{templates,products,logs} and h20:/dataz/slowtrans (ssh key of this user).
+# Template builds (dsacalib, ~10 min) run as child processes; casa logs land in the WorkingDirectory.
+WorkingDirectory=/dataz/dsa110/operations/slowtrans/logs
+ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.slowtrans.feeder
+Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/src
+Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/vikram/dev/dsa110-rt/.claude/worktrees/slowtrans/configs/slowtrans.yaml
+Environment=PATH=/home/ubuntu/anaconda3/envs/casa38/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=MKL_INTERFACE_LAYER=GNU,LP64
+Environment=PYTHONUNBUFFERED=1
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=OMP_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Environment=NUMEXPR_MAX_THREADS=2
+Nice=10
+Restart=always
+RestartSec=30
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsart_slowtrans_feeder
+
+[Install]
+WantedBy=default.target

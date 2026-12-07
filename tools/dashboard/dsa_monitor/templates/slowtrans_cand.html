@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% from "slowtrans_macros.html" import card, members_table %}
+{% block title %}{{ c.name }} – Slow transients{% endblock %}
+{% block head_extra %}{% include "slowtrans_style.html" %}{% endblock %}
+
+{% block content %}
+<div class="st-bar">
+  <a href="{{ url_for('slowtrans.index') }}">&larr; latest candidates</a>
+  <a href="{{ url_for('slowtrans.search') }}">search</a>
+  <span>candidate #{{ c.id }} &middot; {{ c.n_events }} event{{ '' if c.n_events == 1 else 's' }} in {{ c.stamps|length }} chunk{{ '' if c.stamps|length == 1 else 's' }}</span>
+  <a href="{{ url_for('slowtrans.search', ra=c.ra_deg, dec=c.dec_deg, radius=3, inj=1) }}">cone search here</a>
+  <span class="right">{{ now }}</span>
+</div>
+
+{{ card(c, labels, show_detail_link=False) }}
+
+{% for e in c.events %}
+<div class="card" id="ev-{{ e.event_id }}">
+  <div style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;margin-bottom:6px">
+    <h2 style="margin:0;font-size:15px">Event {{ e.event_id }}</h2>
+    <span>{{ e.utc }} &middot; S/N <b>{{ e.snr }}</b> &middot; {{ e.s_true }} mJy true ({{ e.s_app }} image) &middot; {{ e.window }} s {{ e.stat }} &middot; duration {{ e.duration }} s</span>
+    {% if e.nvss %}<span class="st-ann">{{ e.nvss }}</span>{% endif %}
+    {% if e.near_bright %}<span class="st-ann bright">{{ e.near_bright }}</span>{% endif %}
+    {% if e.injection %}<span class="st-lab inj">injection</span>{% endif %}
+    {% if e.event_id == (c.best.event_id if c.best else '') %}<span class="st-lab">max S/N</span>{% endif %}
+  </div>
+  <div class="st-evgrid">
+    <div class="st-evimgs">
+      {% for im in e.imgs %}
+      <div class="{{ 'wide' if im.kind in ('panels', 'spec') }}"><a href="{{ im.url }}" target="_blank"><img src="{{ im.url }}" alt="{{ im.title }}" loading="lazy"></a>
+        <div class="st-muted" style="font-size:11px">{{ im.title }}</div></div>
+      {% else %}<div class="st-muted">no product images for this event</div>{% endfor %}
+    </div>
+    <div>
+      <table class="st-m">
+        <tr><td>span (UTC)</td><td>{{ e.utc_start }} – {{ e.utc_end[11:] }}</td></tr>
+        <tr><td>RA, Dec</td><td>{{ e.ra }} {{ e.dec }} <span class="st-muted">({{ e.ra_deg }}, {{ e.dec_deg }})</span></td></tr>
+        <tr><td>beam weight, radius</td><td>{{ e.pb }} at {{ e.r_deg }}&deg;</td></tr>
+        <tr><td>windows fired</td><td>{{ e.windows }}</td></tr>
+        <tr><td>nearest NVSS</td><td>{{ e.nvss or '–' }}</td></tr>
+        <tr><td>bright source (&gt; 3 Jy app.)</td><td>{{ e.near_bright or 'none within 15′' }}</td></tr>
+        <tr><td>chunk</td><td><a href="{{ url_for('slowtrans.chunk_page', key=e.stamp_key) }}">{{ e.stamp }}</a></td></tr>
+        {% if e.extra %}<tr><td>other products</td><td>{% for x in e.extra %}<a href="{{ x.url }}">{{ x.name }}</a> {% endfor %}</td></tr>{% endif %}
+      </table>
+      {{ members_table([e], max_h=False) }}
+    </div>
+  </div>
+</div>
+{% endfor %}
+
+<div class="card">
+  <h3 style="margin-top:0">Chunks of this candidate</h3>
+  <table class="st-t">
+    <thead><tr><th>stamp</th><th>status</th><th>bcal</th><th class="num">&sigma; 13 / 26 / 52 (mJy)</th><th class="num">events</th></tr></thead>
+    <tbody>
+    {% for ch in chunk_rows %}
+    <tr><td class="mono"><a href="{{ url_for('slowtrans.chunk_page', key=ch.key) }}">{{ ch.stamp }}</a></td>
+      {% if ch.row %}<td><span class="st-chip {{ ch.row.status }}">{{ ch.row.status }}</span></td><td class="mono">{{ ch.row.bcal or '–' }}</td>
+      <td class="num">{{ fmt(ch.row.sigma13, '.2f') }} / {{ fmt(ch.row.sigma26, '.2f') }} / {{ fmt(ch.row.sigma52, '.2f') }}</td><td class="num">{{ ch.row.n_events if ch.row.n_events is not none else '–' }}</td>
+      {% else %}<td colspan="4" class="st-muted">not in the chunk table</td>{% endif %}</tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if c.plan.before or c.plan.after %}<div class="st-muted" style="margin-top:4px">a save also links the neighbouring chunks {{ c.plan.before or '–' }} (before) and {{ c.plan.after or '–' }} (after)</div>{% endif %}
+</div>
+
+<div class="card">
+  <h3 style="margin-top:0">Also seen at this position (within 3&prime;, any time)</h3>
+  {% if also %}
+  <table class="st-t">
+    <thead><tr><th>name</th><th>UTC (peak)</th><th class="num">sep &prime;</th><th class="num">S/N</th><th class="num">s_true mJy</th><th>label</th><th>flags</th></tr></thead>
+    <tbody>
+    {% for a in also %}
+    <tr><td class="mono"><a href="{{ a.url }}">{{ a.name }}</a></td><td class="mono">{{ a.utc }}</td><td class="num">{{ a.sep }}</td>
+      <td class="num">{{ a.snr }}</td><td class="num">{{ a.s_true }}</td><td>{{ a.label }}</td>
+      <td>{% if a.injection %}<span class="st-lab inj">injection</span>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="st-muted">no other candidate within 3&prime;</div>{% endif %}
+</div>
+
+<div class="card">
+  <h3 style="margin-top:0">Label / note history</h3>
+  {% if hist %}
+  <table class="st-t">
+    <thead><tr><th>UTC</th><th>field</th><th>value</th><th>from</th></tr></thead>
+    <tbody>
+    {% for h in hist %}
+    <tr><td class="mono">{{ h.utc }}</td><td>{{ h.field }}</td>
+      <td class="wrap">{% if h.field == 'label' %}<span class="st-lab {{ h.value }}">{{ label_text.get(h.value, h.value) }}</span>{% else %}<span style="white-space:pre-wrap">{{ h.value }}</span>{% endif %}</td>
+      <td class="mono">{{ h.remote }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="st-muted">not labelled or annotated yet</div>{% endif %}
+  {% if saves %}
+  <h3>Raw-data saves</h3>
+  <table class="st-t">
+    <thead><tr><th>requested (UTC)</th><th>status</th><th class="num">files</th><th class="num">size</th><th>directory</th><th>unsaved</th><th>error</th></tr></thead>
+    <tbody>
+    {% for s in saves %}
+    <tr><td class="mono">{{ s.requested_utc }}</td><td>{{ s.status }}</td><td class="num">{{ s.n_files or 0 }}</td><td class="num">{{ s.gb }}</td>
+      <td class="mono">{{ s.target_dir or '–' }}</td><td class="mono">{{ s.unsaved_utc }}</td><td class="wrap">{{ s.error or '' }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+
+{% include "slowtrans_js.html" %}
+{% endblock %}

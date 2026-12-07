@@ -39,13 +39,18 @@ feeder:
   backfill_minutes: 15        # on Start, only chunks newer than this are queued
   max_queue: 6                # chunks sent to h20 but not done; above this the oldest queued are dropped ('lag')
   pointing_settle_tol_deg: 0.05   # pointing Dec must agree with the previous chunk to count as settled
+  max_wait_minutes: 30        # a chunk not sent this long after its end (template/cal wait, feeder behind) -> skipped_lag
 
 calibration:
   # bcal = full complex gain (delay+bandpass+amp); apply it ALONE (kcal+bcal double-applies the delay).
-  sefd_calibrators: []        # filled from the SEFD-monitoring set (see DESIGN.md §cal); empty = any calibrator
+  sefd_calibrators: []        # empty = the SEFD-monitoring set for the chunk's Dec (dsa_monitor sefd_sources.resolve_sources_for_dec); a list overrides it
   max_flag_frac: 0.35         # reject a bcal with more flagged solutions than this
   min_good_ants: 60
   min_age_s: 300              # ignore solutions younger than this (may still be being written)
+  min_ant_gain_frac: 0.2      # good antenna: median |g| >= this x the array median (and >= 50 % unflagged)
+  min_gp_snr: 50.0            # matching _gpcal: median unflagged SNR (0020+156 ~16-28 = bad; 2253+161 ~540)
+  max_gp_flag_frac: 0.35      # matching _gpcal: flagged fraction
+  lookback_days: 14           # bcal tables considered; none GOOD in the SEFD set -> newest GOOD of ANY calibrator (flagged)
   warn_dec_offset_deg: 2.0    # UI warning when the calibrator Dec differs from the pointing Dec by more
 
 imaging:
@@ -59,6 +64,8 @@ imaging:
   mask_smin_app_jy: 0.002     # NVSS clean-mask discs for sources with apparent (image-unit) flux >= this
   mask_radius_arcmin: [1.5, 3.0]   # < 1 Jy, >= 1 Jy
   aoflagger: true
+  drift_model: true          # MODEL_DATA(t) = predict(deep model x pb(r_t)/mean_t pb(r_t)): the sky drifts 1.29 deg per
+                             # chunk through the fixed beam; a static model leaves ramps that fire the step statistic
   peel_k: 8
   peel_min_app_jy: 0.3
   peel_pos_terms_above_jy: 2.0
@@ -79,19 +86,22 @@ search:
   statistics: [sym, step]     # sym: S(t) - (S(t-w)+S(t+w))/2 ; step: S(t) - S(t-w) (both signs, see DESIGN)
   carry_ints: 11              # residual images carried from the previous chunk (3*max(w)-1)
   nsig: 7.0                   # local sigma (40-px block MAD)
+  sigma_block_px: 40
   min_true_mjy: 30.0          # beam- and flux-scale-corrected floor
   sun_avoid_deg: 15.0         # chunks with the Sun closer than this to the pointing centre are not searched
-  nvss_veto_arcmin: [3, 6, 15]      # NVSS > 40 mJy / > 1 Jy / > 5 Jy: detections within are auto-vetoed ('nvss')
-  stripe_veto_app_jy: 3.0     # +/-3' EW/NS cross through sources brighter than this (apparent): veto 'stripe'
+  # NO auto-vetoes (user decision 2026-12-07: keep variable known sources). Informational annotations only:
+  nvss_annotate_arcmin: 3     # nearest NVSS source within this is reported on the event
+  bright_annotate_arcmin: 15  # a > 3 Jy (apparent) source within this is reported as near_bright
   sidelobe_merge_arcmin: 20   # simultaneous detections within this -> one event (brightest)
   same_pos_arcmin: 3          # same position within a chunk -> one event; across chunks -> one candidate
   group_gap_s: 120            # cross-chunk grouping: time gap allowed between events of one candidate
-  max_events_per_window: 5    # more -> veto 'multiplicity' for that window (RFI)
-  elongation_max: 2.5         # peak axis ratio vs the PSF; above -> veto 'elongated'
 
 products:
   outriggers: true            # core+outrigger before/during/after cutouts (tclean) for non-vetoed events
   spectra_bin_ch: 8           # on/off spectra channel binning (768 -> 96)
+  max_full_events: 10         # per chunk, by S/N: full products (spectra, sub-band light curves)
+  max_outrigger_events: 2     # per chunk: core+outrigger tclean cutouts (~70 s each)
+  max_plot_events: 60         # per chunk: panels + light curve; beyond this JSON only
   n_subbands: 16
 
 retention:

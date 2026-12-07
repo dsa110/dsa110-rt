@@ -1,0 +1,74 @@
+<script>
+(function () {
+  "use strict";
+  function post(url, body) {
+    return fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})})
+      .then(function (r) {
+        return r.json().catch(function () { return {ok: false, error: "HTTP " + r.status}; }).then(function (j) {
+          if (!r.ok || j.ok === false) { throw new Error(j.error || ("HTTP " + r.status)); }
+          return j;
+        });
+      });
+  }
+  function busy(b, txt) { b.disabled = true; b.dataset.txt = b.textContent; b.textContent = txt; }
+  function unbusy(b) { b.disabled = false; if (b.dataset.txt) { b.textContent = b.dataset.txt; } }
+
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (!t.matches || !t.matches("[data-st-note]")) { return; }
+    var s = t.closest(".st-note").querySelector("[data-st-notestatus]");
+    s.textContent = "unsaved changes"; s.className = "dirty";
+  });
+
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest ? ev.target.closest("[data-st-action]") : null;
+    if (!b) { return; }
+    var act = b.dataset.stAction;
+    if (act === "control") {
+      var st = b.dataset.state;
+      var msg = st === "running"
+        ? "START the slow-transient pipeline?\n\nThe feeder queues chunks from the last " + (b.dataset.backfill || "15") +
+          " min and keeps sending every new chunk to h20."
+        : "STOP the slow-transient pipeline?\n\nNo new chunks are sent to h20. Chunks already on h20 finish and are ingested.";
+      if (!confirm(msg)) { return; }
+      busy(b, "…");
+      post(b.dataset.url, {state: st}).then(function () { location.reload(); })
+        .catch(function (e) { unbusy(b); alert("Failed: " + e.message); });
+      return;
+    }
+    var card = b.closest("[data-cand]");
+    if (!card) { return; }
+    var base = card.dataset.url, name = card.dataset.name;
+    if (act === "label") {
+      busy(b, b.textContent);
+      post(base + "/label", {label: b.dataset.label}).then(function (j) {
+        unbusy(b);
+        card.querySelectorAll("[data-st-action=label]").forEach(function (x) {
+          x.classList.toggle("on", x.dataset.label === j.label);
+        });
+        var badge = card.querySelector("[data-st-labbadge]");
+        if (badge) { badge.textContent = j.label_text; badge.className = "st-lab " + j.label; }
+      }).catch(function (e) { unbusy(b); alert("Label not saved: " + e.message); });
+    } else if (act === "note") {
+      var ta = card.querySelector("[data-st-note]"), s = card.querySelector("[data-st-notestatus]");
+      busy(b, "saving…");
+      post(base + "/note", {note: ta.value}).then(function (j) {
+        unbusy(b); s.className = ""; s.textContent = "saved " + j.saved;
+      }).catch(function (e) { unbusy(b); s.className = "dirty"; s.textContent = "NOT saved: " + e.message; });
+    } else if (act === "save") {
+      if (!confirm("Save the raw data of " + name + "?\n\nHard-links " + (b.dataset.files || "the") +
+                   " correlator sub-band files (the candidate's chunks + one either side) into saved/" + name +
+                   "/raw/ and copies the bundles + calibration table. The correlator directory is not modified.")) { return; }
+      busy(b, "saving…");
+      post(base + "/save", {}).then(function () { location.reload(); })
+        .catch(function (e) { unbusy(b); alert("Save failed: " + e.message); });
+    } else if (act === "unsave") {
+      if (!confirm("Unsave " + name + "?\n\nRemoves the hard links and copies in saved/" + name + "/ only. " +
+                   "After the 04:00 UTC cleanup deadline the raw data is then gone for good.")) { return; }
+      busy(b, "…");
+      post(base + "/unsave", {}).then(function () { location.reload(); })
+        .catch(function (e) { unbusy(b); alert("Unsave failed: " + e.message); });
+    }
+  });
+})();
+</script>

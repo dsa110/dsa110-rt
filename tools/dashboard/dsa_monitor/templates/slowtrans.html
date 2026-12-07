@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% from "slowtrans_macros.html" import card %}
+{% block title %}Slow transients – DSA Monitor{% endblock %}
+{% block head_extra %}{% include "slowtrans_style.html" %}{% endblock %}
+
+{% block content %}
+<div class="st-tiles">
+  <div class="st-tile">
+    <div class="k">Pipeline (manual start / stop)</div>
+    <div class="v"><span class="st-state {{ 'running' if st.running else 'stopped' }}">{{ 'RUNNING' if st.running else 'STOPPED' }}</span>
+      {% if st.running %}
+      <button class="st-stop" data-st-action="control" data-state="stopped" data-url="{{ url_for('slowtrans.control') }}">Stop</button>
+      {% else %}
+      <button class="st-start" data-st-action="control" data-state="running" data-url="{{ url_for('slowtrans.control') }}" data-backfill="{{ st.backfill_min or '' }}">Start</button>
+      {% endif %}
+    </div>
+    <div class="s">{% if st.pipeline.since %}since {{ st.pipeline.since|replace('T', ' ') }} UTC{% if st.pipeline.by %} &middot; by {{ st.pipeline.by }}{% endif %}{% else %}never started{% endif %}</div>
+  </div>
+
+  <div class="st-tile {{ 'warn' if st.feeder.present and (st.feeder.stale or st.feeder.last_error) }}">
+    <div class="k">Feeder heartbeat (h23 &rarr; h20)</div>
+    {% if st.feeder.present %}
+    <div class="v">{{ st.feeder.age }} ago</div>
+    <div class="s">h20 queue {{ st.feeder.queue if st.feeder.queue is not none else '–' }}
+      {% if st.feeder.workers %}&middot; workers: {{ st.feeder.workers|join('; ') }}{% endif %}</div>
+    {% if st.feeder.stale %}<div class="w">heartbeat is stale: is dsart_slowtrans_feeder running?</div>{% endif %}
+    {% if st.feeder.last_error %}<div class="w" title="{{ st.feeder.last_error }}">last error: {{ st.feeder.last_error|truncate(140) }}</div>{% endif %}
+    {% else %}
+    <div class="v sm">no heartbeat yet</div>
+    <div class="s">the feeder writes one every poll once it runs</div>
+    {% endif %}
+  </div>
+
+  <div class="st-tile {{ 'warn' if st.cal.warn }}">
+    <div class="k">Calibration table (bcal){% if st.cal.source == 'last chunk' %} &middot; from the last chunk{% endif %}</div>
+    <div class="v sm">{{ st.cal.bcal or '–' }}</div>
+    <div class="s">{% if st.cal.age %}age {{ st.cal.age }} &middot; {% endif %}cal Dec {{ st.cal.bcal_dec }}&deg; &middot; pointing Dec {{ st.cal.pt_dec }}&deg;</div>
+    {% if st.cal.warn %}<div class="w">calibrator Dec is {{ st.cal.offset }}&deg; from the pointing (&gt; {{ st.cal.warn_deg }}&deg;)</div>{% endif %}
+  </div>
+
+  <div class="st-tile {{ 'warn' if st.last and st.last.status == 'failed' }}">
+    <div class="k">Last chunk processed</div>
+    {% if st.last %}
+    <div class="v"><a href="{{ url_for('slowtrans.chunk_page', key=st.last.key) }}" style="color:inherit;text-decoration:none">{{ st.last.time }}</a></div>
+    <div class="s">{{ st.last.date }} &middot; {{ st.last.status }} &middot; lag {{ st.last.lag }} &middot; {{ st.last.t_proc }} s to process</div>
+    {% else %}<div class="v sm">none yet</div>{% endif %}
+    {% if st.newest and (not st.last or st.newest.stamp != st.last.stamp) %}<div class="s">newest chunk {{ st.newest.stamp[11:] }} ({{ st.newest.status }})</div>{% endif %}
+  </div>
+
+  <div class="st-tile">
+    <div class="k">Chunks today (UTC) &middot; <a href="{{ url_for('slowtrans.chunks') }}">all chunks</a></div>
+    <div class="v">{{ st.today_total }}</div>
+    <div class="st-chips">{% for s, n in st.today %}<a class="st-chip {{ s }}" style="text-decoration:none" href="{{ url_for('slowtrans.chunks', status=s) }}">{{ s }} {{ n }}</a>{% endfor %}</div>
+  </div>
+
+  <div class="st-tile">
+    <div class="k">&sigma; in difference images, 13 / 26 / 52 s</div>
+    <div class="v">{{ st.noise|join(' / ') }} <span style="font-size:12px;font-weight:400">mJy</span></div>
+    <div class="s">image units &middot; {{ st.noise_scope }}{% if st.noise_true %}<br>true at beam centre {{ st.noise_true|join(' / ') }} mJy{% endif %}</div>
+  </div>
+
+  <div class="st-tile">
+    <div class="k">Injection recovery, last 24 h</div>
+    <div class="v">{{ st.inj.pct }}</div>
+    <div class="s">{{ st.inj.rec }} of {{ st.inj.n }} injected chunks recovered &middot; <a href="{{ url_for('slowtrans.search', inj='1') }}">injection candidates</a></div>
+  </div>
+
+  <div class="st-tile {{ 'warn' if st.saved.warn }}">
+    <div class="k">Saved raw data</div>
+    <div class="v">{{ st.saved.gb }}</div>
+    <div class="s">{{ st.saved.n }} candidate{{ '' if st.saved.n == 1 else 's' }} &middot; hard links in {{ st.saved.root }}</div>
+    {% if st.saved.warn %}<div class="w">above the {{ st.saved.warn_gb|int }} GB warning level: unsave what is no longer needed</div>{% endif %}
+  </div>
+</div>
+
+<div class="st-bar">
+  <b>Latest 10 candidates</b>
+  <a class="st-toggle {{ 'on' if inc_i }}" href="{{ url_for('slowtrans.index', inj=(None if inc_i else '1')) }}">include test injections</a>
+  <a href="{{ url_for('slowtrans.search') }}">search all candidates &rarr;</a>
+  <a href="{{ url_for('slowtrans.chunks') }}">chunks &rarr;</a>
+  <span class="right">newest first &middot; {{ n_inj }} test-injection candidate{{ '' if n_inj == 1 else 's' }} in the DB{% if not inc_i %} (hidden){% endif %} &middot; page rendered {{ now }}</span>
+</div>
+
+{% for c in cards %}
+{{ card(c, labels) }}
+{% else %}
+<div class="banner info">No candidates yet{% if not inc_i and n_inj %} (test injections are hidden: use the toggle above){% endif %}.</div>
+{% endfor %}
+
+{% include "slowtrans_js.html" %}
+{% endblock %}

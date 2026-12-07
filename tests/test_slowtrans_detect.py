@@ -1,0 +1,321 @@
+"""Unit tests for the slow-transient detection / grouping / products modules (pure functions + a synthetic-cube
+run of products.run with a carried region). No MS, no NVSS files needed."""
+import json
+import math
+import os
+
+import numpy as np
+import pytest
+
+from dsart.slowtrans import detect as DT
+from dsart.slowtrans import group as G
+from dsart.slowtrans import products as P
+from dsart.slowtrans import spectra as SP
+from dsart.slowtrans.common import pb_gauss
+
+PIX = 20.0 / 3600.0
+TINT = 12.885
+
+
+def header(n=256, ra0=43.0, dec0=16.0):
+    return {"NAXIS": 2, "NAXIS1": n, "NAXIS2": n, "CTYPE1": "RA---SIN", "CTYPE2": "DEC--SIN", "CRPIX1": n / 2 + 1,
+            "CRPIX2": n / 2 + 1, "CRVAL1": ra0, "CRVAL2": dec0, "CDELT1": -PIX, "CDELT2": PIX, "CUNIT1": "deg",
+            "CUNIT2": "deg"}
+
+
+def mjds(T, n_carry, mjd0=61381.25):
+    """Plane mid-times: carried planes are the previous chunk's last n_carry integrations."""
+    return mjd0 + (np.arange(T) - n_carry) * TINT / 86400.0
+
+
+def blob(n, x, y, amp, s=2.0):
+    yy, xx = np.mgrid[:n, :n]
+    return (amp * np.exp(-0.5 * ((xx - x) ** 2 + (yy - y) ** 2) / s ** 2)).astype(np.float32)
+
+
+# ----------------------------------------------------------------------------------------------- detect
+def test_test_list_exactly_once_across_chunks():
+    """Every window position of a continuous stream is tested exactly once when chunks carry 11 planes."""
+    nch, carry, windows = 4, 11, (1, 2, 4)
+    seen = {}
+    for c in range(nch):
+        n_carry = 0 if c == 0 else carry
+        g0 = c * 24 - n_carry                           # global index of plane 0 of this cube
+        for w, st, t, a, b in DT.test_list(24 + n_carry, n_carry, windows):
+            k = (w, st, g0 + t)
+            seen[k] = seen.get(k, 0) + 1
+    full = {(w, st, t) for w, st, t, a, b in DT.test_list(24 * nch, 0, windows)}
+    assert set(seen) == full
+    assert all(v == 1 for v in seen.values())
+
+
+def test_test_list_requires_new_data():
+    for w, st, t, a, b in DT.test_list(35, 11):
+        assert a >= 0 and b <= 35 and b - 1 >= 11
+        assert (b - a) == (3 * w if st == "sym" else 2 * w)
+
+
+def test_window_means_nan_propagates():
+    c = np.ones((5, 4, 4), np.float32)
+    c[2, 1, 1] = np.nan
+    S = DT.window_means(c, 2)
+    assert S.shape == (4, 4, 4)
+    assert np.isnan(S[1, 1, 1]) and np.isnan(S[2, 1, 1]) and np.isfinite(S[0, 1, 1]) and S[0, 0, 0] == 1
+
+
+def test_upsample_and_block_sigma():
+    s = np.full((5, 5), 2.0)
+    up = DT.upsample_blocks(s, 40, (200, 200))
+    assert up.shape == (200, 200) and np.allclose(up, 2.0)
+    ramp = np.arange(5.0)[None, :].repeat(3, 0)
+    up = DT.upsample_blocks(ramp, 40, (120, 200))
+    assert up[0, 19] == pytest.approx(0.0) and up[0, 59] == pytest.approx(1.0, abs=0.02) and up[0, 39] == pytest.approx(0.5, abs=0.02)
+    rng = np.random.default_rng(1)
+    D = rng.normal(0, 3.0, (400, 400)).astype(np.float32)
+    bs = DT.block_sigma(D, 40)
+    assert bs.shape == (10, 10) and abs(np.median(bs) - 3.0) < 0.15
+    D[:40, :40] = np.nan
+    bs = DT.block_sigma(D, 40)
+    assert np.isnan(bs[0, 0]) and np.isfinite(bs[1, 1])
+    sig, blk, floor = DT.local_sigma(D)
+    assert np.isfinite(sig).all() and abs(floor - 3.0) < 0.2
+
+
+def test_local_peaks():
+    D = np.zeros((50, 50), np.float32)
+    D[10, 10] = 5
+    D[12, 12] = 4            # within 9x9 of a brighter pixel -> not a peak
+    D[30, 30] = 6
+    D[30, 31] = np.nan
+    ys, xs = DT.local_peaks(D, np.full(D.shape, 1.0))
+    assert sorted(zip(ys.tolist(), xs.tolist())) == [(10, 10), (30, 30)]
+
+
+# ----------------------------------------------------------------------------------------------- group
+def test_event_span_fixes_step_halving():
+    lc = np.zeros(30)
+    lc[8:20] = 10.0                       # 12-int box: a w=4 step at t=8 sees S/2 in sym, full in step
+    a0, b0, pk, base = G.event_span(lc, 8, 4)
+    assert (a0, b0) == (8, 20) and pk == 10.0 and base == 0.0
+    lc2 = lc + 3.0                        # constant residual offset: baseline removed (enough off planes)
+    a0, b0, pk, base = G.event_span(lc2, 10, 2)
+    assert (a0, b0) == (8, 20) and base == pytest.approx(3.0)
+    lc3 = lc.copy()
+    lc3[14] = np.nan                      # NaN breaks contiguity
+    a0, b0, _, _ = G.event_span(lc3, 8, 4)
+    assert (a0, b0) == (8, 14)
+
+
+def test_sidelobe_merge_and_same_position():
+    base = dict(w=1, stat="sym", t_test=5, t=5, a=4, b=7, mjd=0.0)
+    dets = [dict(base, x=100, y=100, val=10.0, snr=20, ra=10.0, dec=0.0),
+            dict(base, x=110, y=100, val=3.0, snr=6, ra=10.06, dec=0.0),          # 10 px = 3.3' -> merged
+            dict(base, x=200, y=100, val=8.0, snr=16, ra=10.6, dec=0.0),          # 100 px = 33' -> kept
+            dict(base, stat="step_off", x=105, y=100, val=4.0, snr=8, ra=10.03, dec=0.0)]   # other test image
+    kept = G.sidelobe_merge(dets, 1 / 3.0, 20.0)
+    assert sorted((d["x"], d["stat"]) for d in kept) == [(100, "sym"), (105, "step_off"), (200, "sym")]
+    # both signs of a step test share one image: a switch-on's negative sidelobe is merged into it
+    st = [dict(base, stat="step", x=100, y=100, val=10.0, snr=20, ra=10.0, dec=0.0),
+          dict(base, stat="step_off", x=104, y=100, val=3.0, snr=6, ra=10.02, dec=0.0)]
+    assert [d["stat"] for d in G.sidelobe_merge(st, 1 / 3.0, 20.0)] == ["step"]
+    # same position at another time / width -> one group
+    other = dict(base, w=4, t=9, t_test=9, x=101, y=100, val=5.0, snr=12, ra=10.005, dec=0.0)
+    groups = G.same_position_groups(kept + [other], 3.0)      # x=105 step_off (1.8') and x=101 join x=100
+    assert len(groups) == 2
+    g100 = [g for g in groups if g[0]["x"] == 100][0]
+    assert g100[0]["snr"] == 20 and sorted(d["x"] for d in g100) == [100, 101, 105]
+
+
+def test_psf_sidelobe_annotation_is_not_a_filter():
+    base = dict(w=1, stat="sym", t_test=5, t=5, a=4, b=7, mjd=0.0)
+    bright = dict(base, x=100, y=100, val=10.0, snr=20)
+    far = dict(base, x=200, y=100, val=5.0, snr=10)
+    psf_img = np.zeros((401, 401))
+    psf_img[200, 200] = 1.0
+    psf_img[200, 300] = 0.6               # sidelobe 100 px east
+    evs = [dict(event_id="e0", _members=[bright]), dict(event_id="e1", _members=[far])]
+    G.psf_sidelobe_of(evs, G.PSF(psf_img))
+    assert evs[0]["psf_sidelobe_of"] is None
+    assert evs[1]["psf_sidelobe_of"] == dict(event_id="e0", psf_frac=0.6)
+    far["val"] = 9.5                      # brighter than 1.5 x 0.6 x 10: not a sidelobe
+    G.psf_sidelobe_of(evs, G.PSF(psf_img))
+    assert evs[1]["psf_sidelobe_of"] is None
+
+
+def test_axis_ratio():
+    n = 41
+    yy, xx = np.mgrid[:n, :n]
+    round_ = np.exp(-0.5 * ((xx - 20) ** 2 + (yy - 20) ** 2) / 3.0 ** 2)
+    assert G.axis_ratio(round_, 20, 20) == pytest.approx(1.0, abs=0.05)
+    ell = np.exp(-0.5 * ((xx - 20) ** 2 / 2.0 ** 2 + (yy - 20) ** 2 / 6.0 ** 2))
+    assert G.axis_ratio(ell, 20, 20, half=12) > 2.3
+
+
+def test_nvss_and_bright_annotations():
+    nv = dict(name=np.array(["A", "B", "C"]), ra_deg=np.array([10.0, 11.0, 12.0]), dec_deg=np.array([0.0, 0.0, 0.0]),
+              flux_mjy=np.array([50.0, 2000.0, 30.0]))
+    near = G.nearest_nvss(nv, 10.0 + 2.5 / 60, 0.0)
+    assert near["name"] == "A" and near["sep_arcmin"] == pytest.approx(2.5, abs=0.01) and near["flux_mjy"] == 50.0
+    assert G.nearest_nvss(nv, 50.0, 0.0) is None
+    bright = [dict(name="X", ra=20.0, dec=0.0, app_jy=4.0), dict(name="Y", ra=20.1, dec=0.0, app_jy=9.0)]
+    nb = G.near_bright(20.0 + 10 / 60, 0.0, bright)
+    assert nb["name"] == "Y" and nb["app_jy"] == 9.0         # brightest within 15'
+    assert G.near_bright(20.0 + 30 / 60, 0.0, bright) is None
+
+
+def test_match_injection():
+    evs = [dict(ra=10.0, dec=0.0, snr=9.0, _a0=14, _b0=16, _members=[dict(t=14, w=2)]),
+           dict(ra=10.0, dec=0.0, snr=8.0, _a0=2, _b0=3, _members=[dict(t=2, w=1)]),
+           dict(ra=11.0, dec=0.0, snr=30.0, _a0=14, _b0=16, _members=[dict(t=14, w=2)])]
+    ok, k = G.match_injection(evs, dict(ra=10.01, dec=0.0, t0=3, nint=2), n_carry=11)
+    assert ok and k == 0 and evs[0]["injection"] and not evs[1]["injection"] and not evs[2]["injection"]
+    ok, k = G.match_injection(evs, None, 11)
+    assert ok is None and k is None
+
+
+# ----------------------------------------------------------------------------------------------- spectra
+def test_rotate_sum_recovers_injected_flux():
+    """A source added with the inject_corr.py convention exp(+2 pi i (ul+vm+w(n-1))/lambda) is recovered at its
+    position with PHASE_SIGN and NOT with the opposite sign."""
+    rng = np.random.default_rng(3)
+    nbl, nch = 500, 64
+    freq = np.linspace(1.31e9, 1.5e9, nch)
+    uvw = rng.normal(0, 300, (nbl, 3))
+    uvw[:, 2] *= 0.1
+    l, m = np.radians(0.8), np.radians(-0.5)
+    n = math.sqrt(1 - l * l - m * m)
+    S = 0.02 * (freq / 1.4e9) ** -0.7
+    lam = 299792458.0 / freq
+    V = S[None] * np.exp(2j * np.pi * (uvw[:, 0] * l + uvw[:, 1] * m + uvw[:, 2] * (n - 1))[:, None] / lam[None])
+    W = np.ones((nbl, nch))
+    s = SP.rotate_sum(V.astype(np.complex64), uvw, freq, [l], [m], [n])[0] / W.sum(0)
+    assert np.allclose(s, S, rtol=1e-4)
+    bad = SP.rotate_sum(V.astype(np.complex64), uvw, freq, [l], [m], [n], sign=-SP.PHASE_SIGN)[0] / W.sum(0)
+    assert np.abs(bad).mean() < 0.2 * S.mean()
+
+
+def test_lmn_matches_sin_projection():
+    l, m, n = SP.lmn(np.array([43.0, 44.0]), np.array([16.0, 16.5]), math.radians(43.0), math.radians(16.0))
+    assert abs(l[0]) < 1e-12 and abs(m[0]) < 1e-12 and n[0] == pytest.approx(1.0)
+    assert l[1] > 0 and m[1] > 0                           # east of centre -> l > 0, north -> m > 0
+
+
+def test_summarise_flat_spectrum():
+    T, nch = 20, 768
+    freq = np.linspace(1.311e9, 1.4986e9, nch)
+    rng = np.random.default_rng(5)
+    f = rng.normal(0, 5.0, (T, nch))
+    f[8:12] += 30.0
+    w = np.ones((T, nch))
+    sm = SP.summarise(f, w, freq, (8, 12), list(range(4, 8)) + list(range(12, 16)))
+    assert sm["sb"].shape == (16, T) and sm["on"].shape == (96,)
+    assert sm["on_mjy"] == pytest.approx(30.0, abs=1.0) and abs(sm["off_mjy"]) < 1.0
+    assert abs(sm["alpha"]) < 0.3
+    assert np.nanmedian(sm["on_err"]) == pytest.approx(5.0 / math.sqrt(8) / 2, rel=0.35)
+
+
+def test_spectral_index_robust():
+    f = np.linspace(1.31e9, 1.5e9, 96)
+    rng = np.random.default_rng(2)
+    for a in (-0.7, 0.0, 2.0):
+        y = 40 * (f / 1.405e9) ** a + rng.normal(0, 4, f.size)
+        y[60] = -300.0                                       # one RFI bin
+        assert SP.spectral_index(f, y, np.full(f.size, 4.0)) == pytest.approx(a, abs=0.6)
+
+
+def test_vis_image_lag():
+    T, nch = 30, 32
+    lc = np.zeros(T)
+    lc[10:14] = 50.0
+    f = np.zeros((T, nch)) + np.random.default_rng(1).normal(0, 2, (T, nch))
+    f[9:13] += 50.0                       # visibilities one integration EARLY vs the image planes
+    assert P.vis_image_lag(f, np.ones((T, nch)), lc)[0] == 1
+    f2 = np.zeros((T, nch))
+    f2[10:14] = 50.0
+    assert P.vis_image_lag(f2, np.ones((T, nch)), lc)[0] == 0
+
+
+def test_bin_channels_weights():
+    v = np.array([1.0, 3.0, np.nan, 5.0])
+    w = np.array([1.0, 1.0, 1.0, 0.0])
+    b, ws = SP.bin_channels(v, w, 2)
+    assert b[0] == pytest.approx(2.0) and np.isnan(b[1])
+
+
+# ----------------------------------------------------------------------------------------------- end to end
+@pytest.fixture
+def no_nvss(monkeypatch):
+    G._NV_CACHE[40] = dict(name=np.array(["FAR"]), ra_deg=np.array([200.0]), dec_deg=np.array([-30.0]),
+                           flux_mjy=np.array([50.0]))
+    yield
+    G._NV_CACHE.pop(40, None)
+
+
+def _ctx(tmp_path, cube, n_carry, inj=None):
+    T = cube.shape[0]
+    cfg = {"search": {"tint_s": TINT, "windows": [1, 2, 4], "statistics": ["sym", "step"], "nsig": 7.0,
+                      "min_true_mjy": 0.0, "sidelobe_merge_arcmin": 20, "same_pos_arcmin": 3},
+           "imaging": {"search_radius_deg": 3.1, "pb_fwhm_deg_at_1405": 3.4},
+           "products": {"outriggers": True, "spectra_bin_ch": 8, "n_subbands": 16}, "h20": {"threads_per_worker": 4}}
+    return dict(cfg=cfg, job={}, stamp="2026-12-07T06:01:52", key="2026-12-07T060152", outdir=str(tmp_path),
+                cube=cube, n_carry=n_carry, mjd=mjds(T, n_carry), header=header(cube.shape[1]),
+                plane_src=[("prev", 13 + i) if i < n_carry else ("this", i - n_carry) for i in range(T)],
+                ms={"this": None, "prev": None}, data_column="DATA", fluxscale=0.46, bright_sources=[],
+                psf_fits=None, make_all_ms=None, injection=inj)
+
+
+def test_run_synthetic_carry_straddle(tmp_path, no_nvss):
+    """n_carry=11; a transient on planes [9, 14) straddles the chunk boundary (plane 11 = first new plane)."""
+    n, n_carry, T = 256, 11, 35
+    rng = np.random.default_rng(7)
+    cube = rng.normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    cube[:n_carry, :, :40] = np.nan                                      # carried footprint gap
+    x, y = 150, 90
+    for i in range(9, 14):
+        cube[i] += blob(n, x, y, 0.012)
+    # static source with a NaN edge region in the carry: no detection inside NaN
+    ctx = _ctx(tmp_path, cube, n_carry, inj=dict(id="inj_x", ra=None, dec=None, t0=-2, nint=5))
+    geom = DT.Geometry(ctx["header"], ctx["mjd"], n_carry)
+    ra, dec = geom.pix2world(x, y)
+    ctx["injection"].update(ra=float(ra), dec=float(dec), s_true_mjy=None)
+    res = P.run(ctx)
+    evs = json.load(open(tmp_path / "events.json"))
+    assert res["n_events"] == len(evs) >= 1
+    e = evs[0]
+    assert e["injection"] and res["injection_recovered"] and res["injection_event"] == e["event_id"]
+    assert G.ang_sep_deg(e["ra"], e["dec"], ra, dec) * 60 < 0.5
+    assert e["duration_s"] == pytest.approx(5 * TINT, abs=0.5)
+    pbm = pb_gauss(geom.r_beam(ra, dec, ctx["mjd"][9:14]))
+    assert e["s_true_mjy"] == pytest.approx(float(np.mean(12.0 / 0.46 / pbm)), rel=0.1)
+    assert e["utc_start"] == G.mjd2iso(ctx["mjd"][9] - TINT / 2 / 86400)
+    assert all(m["t"] >= -11 for m in e["members"])
+    assert e["name"].startswith("ST261207_")
+    assert os.path.exists(tmp_path / e["files"]["panels"]) and os.path.exists(tmp_path / e["files"]["lc"])
+    assert os.path.exists(tmp_path / e["files"]["npz"])
+    # no false positives from the noise (7 sigma, ~100 tests x 65k px); no vetoes, annotations present
+    assert sum(1 for v in evs if not v["injection"]) == 0
+    assert e["vetoes"] == [] and res["n_vetoed"] == 0 and "near_bright" in e and "nvss" in e
+    assert set(res["sigma_mjy"]) == {"1", "2", "4"} and res["sigma_mjy"]["1"] > 0
+
+
+def test_run_no_detection_in_nan_region(tmp_path, no_nvss):
+    n, n_carry, T = 256, 11, 35
+    rng = np.random.default_rng(8)
+    cube = rng.normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    cube[:, :, :60] = np.nan
+    cube[12:14] += blob(n, 30, 128, 0.05)                    # inside NaN columns: never detected
+    res = P.run(_ctx(tmp_path, cube, n_carry))
+    assert res["n_events"] == 0 and res["injection_recovered"] is None
+
+
+def test_bright_arm_annotation():
+    """Events on the N-S / E-W PSF arms of a bright source are annotated (informational); off-arm ones are not."""
+    from dsart.slowtrans.group import bright_arm
+    br = [dict(name="3C454.3", ra=343.4906, dec=16.1482, app_jy=5.2), dict(name="faint", ra=343.49, dec=16.6, app_jy=3.1)]
+    ns = bright_arm(343.511, 16.611, br)                       # 28' north, 1.2' off the N-S arm (h20 013352_0)
+    assert ns["name"] == "3C454.3" and ns["axis"] == "ns" and ns["perp_arcmin"] < 1.5
+    assert bright_arm(343.511, 17.5, br)["name"] == "3C454.3"   # brightest arm wins
+    ew = bright_arm(337.992, 16.113, br)                       # 5.3 deg west on the E-W arm (h20 013352_22)
+    assert ew["name"] == "3C454.3" and ew["axis"] == "ew" and ew["along_deg"] < -5
+    assert bright_arm(342.5, 15.5, br) is None                 # off both arms
+    assert bright_arm(330.0, 16.15, br) is None                # beyond max_along_deg

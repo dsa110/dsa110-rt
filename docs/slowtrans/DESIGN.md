@@ -106,9 +106,10 @@ Event flux & duration from the light curve at the peak pixel over the contiguous
 position < 3′ and time gap ≤ 120 s), named after the max-S/N event: `ST<YYMMDD>_<HHMMSS>_J<HHMM><±DDMM>`
 (`common.cand_name`, time = centre of the peak window, RA/Dec truncated).
 
-Auto-vetoes (event kept, listed under 'vetoed'): `nvss` (within 3′/6′/15′ of NVSS > 40 mJy / > 1 Jy / > 5 Jy),
-`stripe` (±3′ EW/NS cross through sources > 3 Jy apparent), `multiplicity` (> 5 events in one window: RFI),
-`elongated` (axis ratio vs PSF > 2.5), `edge` (in carried NaN region), `injection` is a flag not a veto.
+NO auto-vetoes (user decision 2026-12-07: "I don't want to throw out variable sources"): every event becomes a
+candidate, including detections at NVSS / bright-source positions. `vetoes` stays an always-empty list. Events carry
+informational annotations only: `nvss` (nearest NVSS source) and `near_bright` (a > 3 Jy apparent source within 15′).
+Synthetic test injections are flagged `injection: true` (hidden from the default list, not vetoed).
 Chunks with the Sun < 15° from the pointing centre are not processed (feeder: status `skipped_sun`).
 
 ## Bundle (h20 `out/<YYYY-MM-DD>/<key>/`, pulled to h23 `products/<YYYY-MM-DD>/<key>/`)
@@ -145,7 +146,7 @@ Chunks with the Sun < 15° from the pointing centre are not processed (feeder: s
 Products per event: core before/during/after (+ during − ½(before+after)) 96-px cutouts from the cube; core+outrigger
 row via tclean on `all.ms` (written on demand from the raw) for non-vetoed events; beam-corrected light curve with
 the span shaded (carry included); **16-sub-band light curves** and **time-integrated on / off spectra** from the
-residual visibilities phase-rotated to the event position (Σ_bl w·Re[V_res e^{+2πi(ul+vm+w(n−1))/λ}]/Σw per channel
+residual visibilities phase-rotated to the event position (Σ_bl w·Re[V_res e^{−2πi(ul+vm+w(n−1))/λ}]/Σw per channel — sign verified by injection; w = the residual images' Briggs-0 imaging weights (natural weighting was ~4× noisier)
 and integration; on = event span, off = the before + after windows; channels binned by `spectra_bin_ch`; PB(f)
 corrected), all arrays in `<event_id>_diag.npz`. Vetoed events: panels + light curve only.
 

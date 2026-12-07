@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Chunk {{ row.stamp }} – Slow transients{% endblock %}
+{% block head_extra %}{% include "slowtrans_style.html" %}{% endblock %}
+
+{% block content %}
+<div class="st-bar">
+  <a href="{{ url_for('slowtrans.chunks') }}">&larr; chunks</a>
+  <b>Chunk {{ row.stamp }}</b> <span class="st-chip {{ row.status }}">{{ row.status }}</span>
+  <span class="right">updated {{ row.updated_utc }}</span>
+</div>
+<div class="st-evgrid">
+  <div class="card">
+    <h3 style="margin-top:0">Database row</h3>
+    <table class="st-m">
+      {% for k, v in row.items() %}<tr><td>{{ k }}</td><td class="mono" style="word-break:break-all">{{ v if v is not none else '–' }}</td></tr>{% endfor %}
+    </table>
+  </div>
+  <div>
+    <div class="card">
+      <h3 style="margin-top:0">Events</h3>
+      {% if evs %}
+      <table class="st-t">
+        <thead><tr><th>event</th><th>UTC</th><th class="num">S/N</th><th class="num">s_true</th><th class="num">window s</th><th>annotations</th><th>candidate</th></tr></thead>
+        <tbody>
+        {% for e in evs %}
+        <tr><td class="mono">{{ e.event_id }}</td><td class="mono">{{ e.utc }}</td><td class="num">{{ '%.1f'|format(e.snr) if e.snr is not none else '–' }}</td>
+          <td class="num">{{ '%.1f'|format(e.s_true_mjy) if e.s_true_mjy is not none else '–' }}</td><td class="num">{{ e.window_s }}</td>
+          <td class="wrap">{{ e.notes }}{% if e.injection %} <span class="st-lab inj">injection</span>{% endif %}</td>
+          <td class="mono">{% if e.url %}<a href="{{ e.url }}#ev-{{ e.event_id }}">{{ e.cand_name }}</a>{% endif %}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="st-muted">no events in this chunk</div>{% endif %}
+    </div>
+    {% if files %}
+    <div class="card">
+      <h3 style="margin-top:0">Bundle files</h3>
+      {% for f in files %}<a class="mono" href="{{ f.url }}" target="_blank">{{ f.name }}</a><br>{% endfor %}
+    </div>
+    {% endif %}
+    {% if cj %}
+    <div class="card">
+      <h3 style="margin-top:0">chunk.json</h3>
+      <pre class="st-json">{{ cj }}</pre>
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
