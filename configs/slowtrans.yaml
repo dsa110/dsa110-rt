@@ -93,6 +93,8 @@ search:
   sigma_block_px: 40
   min_true_mjy: 30.0          # beam- and flux-scale-corrected floor
   sun_avoid_deg: 15.0         # chunks with the Sun closer than this to the pointing centre are not searched
+  ateam_avoid_deg:            # chunks with these (resolved, unpeelable) sources this close to the beam centre are skipped
+    TauA: 7.5                 # 2026-12-07: Tau A 5.75 deg off in the first sidelobe -> 39 artefact events in one chunk
   # NO auto-vetoes (user decision 2026-12-07: keep variable known sources). Informational annotations only:
   nvss_annotate_arcmin: 3     # nearest NVSS source within this is reported on the event
   bright_annotate_arcmin: 15  # a > 3 Jy (apparent) source within this is reported as near_bright

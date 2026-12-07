@@ -52,7 +52,7 @@ LABEL_TEXT = {"unreviewed": "unreviewed", "real": "real?", "rfi": "RFI", "sidelo
               "artefact": "artefact", "known_variable": "known variable"}
 LABEL_BUTTONS = [("real", "Real?"), ("rfi", "RFI"), ("sidelobe", "Sidelobe"), ("artefact", "Artefact"),
                  ("known_variable", "Known variable")]
-STATUS_ORDER = ("done", "failed", "skipped_sun", "skipped_slew", "skipped_lag", "incomplete", "stopped", "sent",
+STATUS_ORDER = ("done", "failed", "skipped_sun", "skipped_ateam", "skipped_slew", "skipped_lag", "incomplete", "stopped", "sent",
                 "queued", "seen")
 IMG_KINDS = (("panels", "cutouts"), ("lc", "light curve"), ("sblc", "16 sub-band light curves"),
              ("spec", "on / off spectrum"))

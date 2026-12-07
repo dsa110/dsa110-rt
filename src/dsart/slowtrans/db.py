@@ -24,7 +24,7 @@ from .common import UTC, ang_sep_deg, cand_name, parse_utc
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chunk (
     stamp TEXT PRIMARY KEY,            -- '2026-12-07T06:01:52' (earliest sub-band file stamp)
-    status TEXT NOT NULL,              -- seen|queued|sent|done|failed|skipped_sun|skipped_slew|skipped_lag|incomplete|stopped
+    status TEXT NOT NULL,              -- seen|queued|sent|done|failed|skipped_sun|skipped_ateam|skipped_slew|skipped_lag|incomplete|stopped
     detail TEXT,                       -- reason / error text
     n_subbands INTEGER,
     dec_pointing REAL, ra0 REAL, dec0 REAL,

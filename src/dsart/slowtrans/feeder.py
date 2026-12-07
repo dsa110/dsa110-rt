@@ -55,7 +55,7 @@ from .common import CHUNK_S, TINT_S, UTC, parse_utc, stamp_iso, stamp_key
 LOG = logging.getLogger("slowtrans.feeder")
 VERSION = "feeder 2026-12-07b"
 
-FINAL = {"sent", "done", "failed", "failed_send", "skipped_sun", "skipped_slew", "skipped_lag", "incomplete"}
+FINAL = {"sent", "done", "failed", "failed_send", "skipped_sun", "skipped_ateam", "skipped_slew", "skipped_lag", "incomplete"}
 SENT_LIKE = ("sent", "done", "failed")
 JD_MJD = 2400000.5
 MJD_UNIX0 = 40587.0
@@ -520,6 +520,26 @@ class Feeder:
                 return None
         return None
 
+    def ateam_reason(self, hdr: dict) -> str | None:
+        """A resolved A-team source in the first sidelobe cannot be peeled as a point: skip the chunk while it is within
+        search.ateam_avoid_deg[name] of the (drifting) beam centre at any time in the chunk. 2026-12-07: Tau A, 5.75 deg
+        from the +16.25 pointing, turned the 08:21 chunk into 39 artefact events (sigma52 +18 %)."""
+        radii = (self.cfg.get("search") or {}).get("ateam_avoid_deg") or {}
+        if not radii:
+            return None
+        srcs = {a["name"]: a for a in (self.cfg.get("imaging") or {}).get("ateam") or []}
+        for name, rad in radii.items():
+            a = srcs.get(name)
+            if a is None:
+                continue
+            seps = []
+            for mjd in (hdr["mjd_start"], hdr["mjd_mid"], hdr["mjd_end"]):
+                ra_b, dec_b = common.meridian_radec(mjd, hdr["dec_deg"])
+                seps.append(float(common.ang_sep_deg(ra_b, dec_b, a["ra"], a["dec"])))
+            if min(seps) < float(rad):
+                return f"{name} {min(seps):.1f} deg from the beam centre (< {float(rad):.1f}; A-team avoidance)"
+        return None
+
     def slew_reason(self, stamp: str, hdr: dict, chunks: dict, dbrows: dict):
         t0u, t1u = mjd_to_unix(hdr["mjd_start"]), mjd_to_unix(hdr["mjd_end"])
         et = self.etcd_state
@@ -580,6 +600,9 @@ class Feeder:
         self.current["pointing_dec"] = d["dec_pointing"]
         if info["sun"] < float((self.cfg.get("search") or {}).get("sun_avoid_deg", 15.0)):
             return dict(d, status="skipped_sun", detail=f"Sun {info['sun']:.1f} deg from the pointing centre")
+        ateam = self.ateam_reason(hdr)
+        if ateam:
+            return dict(d, status="skipped_ateam", detail=ateam)
         slew = self.slew_reason(stamp, hdr, chunks, dbrows)
         if slew:
             return dict(d, status="skipped_slew", detail=slew)
