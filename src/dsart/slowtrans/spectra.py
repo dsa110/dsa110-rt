@@ -318,14 +318,15 @@ def summarise(flux_true: np.ndarray, wsum: np.ndarray, freq: np.ndarray, span: t
 #     the signal confined to ~3 of the 16 sub-bands; the window must also hold >= 10 sigma.
 REJECT_DEFAULTS = dict(enabled=True,
                        not_in_vis=dict(snr_max=3.0, flux_ratio_max=0.4),
-                       narrowband=dict(ratio_min=2.0, snr_min=10.0, max_subbands=3))
+                       narrowband=dict(ratio_min=2.0, snr_min=10.0, max_subbands=3),
+                       moving=dict(enabled=True, min_n=4, tol_arcmin=6.0, v_deg_min=[0.05, 30.0], use_prev_chunk=True))
 
 
 def reject_cfg(cfg: dict | None) -> dict:
     """configs/slowtrans.yaml `reject` merged over REJECT_DEFAULTS."""
     r = (cfg or {}).get("reject") or {}
     out = dict(enabled=bool(r.get("enabled", REJECT_DEFAULTS["enabled"])))
-    for k in ("not_in_vis", "narrowband"):
+    for k in ("not_in_vis", "narrowband", "moving"):
         out[k] = dict(REJECT_DEFAULTS[k], **(r.get(k) or {}))
     return out
 

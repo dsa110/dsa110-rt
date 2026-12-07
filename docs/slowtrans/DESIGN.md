@@ -138,7 +138,7 @@ Synthetic test injections are flagged `injection: true` (hidden from the default
 
 Events that fail either test are DROPPED on h20 (`products.run`): they never reach `events.json`, so never the DB;
 `<bundle>/rejected.json` keeps each one with its test values, and chunk.json has `n_vetoed` + `rejected`
-{n, narrowband, not_in_vis}. Both tests use the residual visibilities phase-rotated to the event position
+{n, narrowband, not_in_vis, moving, rank}. Both tests use the residual visibilities phase-rotated to the event position
 (`spectra.cube_spectra`, now for every event up to `products.max_plot_events`) and the SAME on/off planes as the
 image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `reject:` (deliberately conservative):
 
@@ -153,7 +153,18 @@ image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `rej
   AND >= 10 sigma in the window. A flat spectrum gives 0.45-0.7 (injections 0.65); a ratio of 2 needs the signal
   confined to ~3 of the 16 sub-bands. Satellite and band-edge RFI gave 2.0-4.8 (24/27 and 11/11 at these
   thresholds). Chromatic far sidelobes of a distant source (low-band only) are caught too.
+* `moving` (user decision 2026-12-07 evening): the event lies on a moving-source track (`group.moving_events` /
+  `find_tracks`: >= 4 events within 6' of one constant-velocity line at >= 3 distinct times, 0.05-30 deg/min), with
+  the previous chunk's events (kept and rejected, read from its bundle) as support so a pass crossing the boundary is
+  caught whole. Needs no visibilities. On 2026-12-07 it found the GNSS passes at 09:28, 12:02-12:14 (the "band-bottom
+  emitter") and 18:11-18:18 and nothing in any other chunk since the filters went live.
 A failed or impossible test (no visibilities for the planes, too few off planes) never rejects.
+
+Only the brightest `products.max_events_per_chunk` (2, user decision 2026-12-07) surviving events of a chunk, by S/N,
+are kept - the ones that get outrigger cutouts (`max_outrigger_events` 2, ~65 s each). The test injection is always
+kept (so its recovery is measured). The others are listed in `rejected.json` with reason `rank` (chunk.json
+`rejected.rank`).
+
 Chunks with the Sun < 15° from the pointing centre are not processed (feeder: status `skipped_sun`).
 
 ## Bundle (h20 `out/<YYYY-MM-DD>/<key>/`, pulled to h23 `products/<YYYY-MM-DD>/<key>/`)

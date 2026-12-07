@@ -516,6 +516,55 @@ def test_find_tracks_satellite_and_ghost():
     assert G.find_tracks(evs[14:]) == {}
 
 
+def test_moving_events_previous_chunk_support():
+    """A track with 3 events in each chunk: this chunk alone is below min_n = 4; with the previous chunk's events as
+    support all 3 of this chunk's are on the track; the previous chunk's are never returned; stationary ones never."""
+    v = np.array([0.30, 0.46]) / 60.0                       # deg / s (east, north): a GNSS-like 0.55 deg/min
+    track = [dict(t_s=i * 2 * TINT, ra=98.0 + v[0] * i * 2 * TINT / math.cos(math.radians(14.0)),
+                  dec=14.0 + v[1] * i * 2 * TINT, snr=9.0) for i in range(6)]
+    still = [dict(t_s=i * 3 * TINT, ra=95.0, dec=17.0, snr=8.0) for i in range(4)]
+    this = track[3:] + still
+    assert G.moving_events(this) == {}
+    mv = G.moving_events(this, prev=track[:3])
+    assert set(mv) == {0, 1, 2} and all(abs(t["v_deg_min"] - 0.549) < 0.02 for t in mv.values())
+
+
+def test_run_drops_moving_and_keeps_brightest_two(tmp_path, no_nvss, monkeypatch):
+    """User decisions 2026-12-07: events on a moving track are dropped (even without visibility spectra), and only the
+    brightest products.max_events_per_chunk = 2 events are kept - plus the test injection; the rest go to
+    rejected.json with reason 'rank'."""
+    def no_spectra(*a, **k):
+        raise RuntimeError("no MS in the test")
+    monkeypatch.setattr(P.SP, "cube_spectra", no_spectra)
+    n, n_carry, T = 256, 11, 35
+    cube = np.random.default_rng(11).normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    step_px = 0.15 / 60 * 2 * TINT * 3600 / 20.0           # 0.15 deg/min, one blob every 2 integrations
+    for k, plane in enumerate(range(13, 25, 2)):           # 6 single-integration blobs on a line: a satellite
+        cube[plane] += blob(n, 30 + k * step_px, 128, 0.02)
+    boxes = [((60, 225), 0.012, (14, 18)), ((200, 225), 0.010, (16, 20)), ((200, 50), 0.008, (20, 24)),
+             ((120, 30), 0.007, (26, 30))]
+    for (x, y), amp, (a, b) in boxes:
+        cube[a:b] += blob(n, x, y, amp)
+    ctx = _ctx(tmp_path, cube, n_carry, inj=dict(id="inj_c", ra=None, dec=None, t0=20 - n_carry, nint=4))
+    ctx["cfg"]["products"]["max_events_per_chunk"] = 2
+    geom = DT.Geometry(ctx["header"], ctx["mjd"], n_carry)
+    ra, dec = geom.pix2world(200, 50)
+    ctx["injection"].update(ra=float(ra), dec=float(dec), s_true_mjy=None)
+    res = P.run(ctx)
+    evs = json.load(open(tmp_path / "events.json"))
+    rj = json.load(open(tmp_path / "rejected.json"))["events"]
+    kept = sorted((float(geom.world2pix(e["ra"], e["dec"])[0]), float(geom.world2pix(e["ra"], e["dec"])[1]),
+                   e["injection"]) for e in evs)
+    want = [(60, 225, False), (200, 50, True), (200, 225, False)]
+    assert len(kept) == 3 and all(abs(k[0] - w[0]) <= 3 and abs(k[1] - w[1]) <= 3 and k[2] == w[2]
+                                  for k, w in zip(kept, want)), kept
+    assert res["injection_recovered"] is True
+    reasons = [r["checks"]["reasons"] for r in rj]
+    assert sum(1 for r in reasons if r == ["moving"]) >= 5 and sum(1 for r in reasons if r == ["rank"]) == 1
+    assert res["rejected"]["moving"] >= 5 and res["rejected"]["rank"] == 1
+    assert all(r["checks"]["track"]["v_deg_min"] == pytest.approx(0.15, abs=0.02) for r in rj if r["checks"]["reasons"] == ["moving"])
+
+
 def _fake_spectra(with_event: bool, x_amp=0.012, planes=(9, 14)):
     def fake(plane_src, ms, col, radec, n_threads=12, briggs=None):
         T = len(plane_src)
@@ -559,7 +608,7 @@ def test_run_drops_event_missing_in_visibilities(tmp_path, no_nvss, monkeypatch)
     rj = json.load(open(tmp_path / "rejected.json"))
     assert len(rj["events"]) == 1 and rj["events"][0]["checks"]["reasons"] == ["not_in_vis"]
     assert rj["events"][0]["injection"] and res["injection_recovered"] is False
-    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1) and res["n_events"] == 0
+    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1, moving=0, rank=0) and res["n_events"] == 0
     assert rj["events"][0]["checks"].get("exempt") is None
 
 

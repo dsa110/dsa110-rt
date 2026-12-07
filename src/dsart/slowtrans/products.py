@@ -12,8 +12,11 @@ s_true_mjy, t0, nint}), skip_outriggers (optional).
 
 Writes <outdir>/events.json and, per event, <event_id>_panels.png, _lc.png and (full products) _sblc.png,
 _spec.png, _diag.npz. Visibility spectra are computed at every event position (up to products.max_plot_events)
-and run the auto-reject tests (spectra.event_checks: narrow-band, not in the visibilities); rejected events are
-DROPPED (user decision 2026-12-07: they must never reach the DB) and listed only in <outdir>/rejected.json. Full
+and run the auto-reject tests (spectra.event_checks: narrow-band, not in the visibilities; group.moving_events:
+on a moving-source track, with the previous chunk's events as support); rejected events are DROPPED (user decision
+2026-12-07: they must never reach the DB) and listed only in <outdir>/rejected.json. Of the rest only the
+products.max_events_per_chunk (2, user decision 2026-12-07) highest-S/N events are kept (the test injection always
+is); the others are listed in rejected.json with reason 'rank'. Full
 products (spectra plots + outrigger cutouts) go to the products.max_full_events (10) highest-S/N kept events;
 outrigger cutouts to at most
 products.max_outrigger_events (default 2) of them (3 tclean images, ~15 s each, plus make_all_ms ~40 s per chunk).
@@ -30,6 +33,7 @@ import numpy as np
 
 from . import group as G
 from . import spectra as SP
+from .common import parse_utc
 from .detect import Geometry, detect, noise_summary
 
 log = logging.getLogger("dsart.slowtrans.products")
@@ -93,6 +97,23 @@ def _clean_event(e: dict) -> dict:
         if not k.startswith("_") and k not in out:
             out[k] = v
     return json.loads(json.dumps(out, default=_json_default))
+
+
+def _bundle_events(d: str | None) -> list:
+    """The events (kept and rejected) of a finished chunk's bundle as dicts t_s / ra / dec / snr; [] if absent."""
+    out = []
+    for f in ("events.json", "rejected.json"):
+        p = os.path.join(d, f) if d else None
+        if not p or not os.path.exists(p):
+            continue
+        try:
+            js = json.load(open(p))
+            for e in (js if isinstance(js, list) else js.get("events", [])):
+                out.append(dict(t_s=parse_utc(e["utc_peak"]).timestamp(), ra=float(e["ra"]), dec=float(e["dec"]),
+                                snr=float(e["snr"])))
+        except Exception:                                   # support only: never fail a chunk on it
+            log.exception("could not read %s", p)
+    return out
 
 
 def _write_rejected(outdir: str, rejected: list, rej: dict, stamp: str) -> None:
@@ -216,7 +237,7 @@ def plot_lc(path: str, e: dict, mjd: np.ndarray, n_carry: int, inj_planes=None) 
     a.set_ylabel("mJy (beam-corr.)", fontsize=7)
     a.tick_params(labelsize=6)
     a.set_title(f"peak pixel; yellow: span {e['duration_s']:.0f} s, {e['s_true_mjy']:.1f} mJy (red dashed)"
-                + ("; grey/open: carried" if n_carry > 0 else "") + ("; purple: injected" if inj_planes else ""),
+                + (f"; grey (open): previous chunk's last {n_carry} integrations" if n_carry > 0 else "") + ("; purple: injected" if inj_planes else ""),
                 fontsize=6)
     fig.tight_layout()
     fig.savefig(path, dpi=110)
@@ -354,22 +375,48 @@ def run(ctx: dict) -> dict:
             except Exception as ex:                                 # a failed test never rejects
                 log.exception("%s: auto-reject tests failed", key)
                 e["checks"] = dict(tested=False, reasons=[], error=f"{type(ex).__name__}: {ex}")
-        if rej["enabled"]:
-            # user decision 2026-12-07: rejected events are dropped here and never reach events.json or the DB
-            G.match_injection(evs, inj, n_carry)                    # flags only: shows a rejected injection
-            for e in evs:                                           # user 2026-12-07: keep planets, label them
-                if e.get("planet") and (e.get("checks") or {}).get("reasons"):
-                    e["checks"]["exempt"] = "planet"
-            rejected = [e for e in evs if (e.get("checks") or {}).get("reasons") and not e.get("planet")]
-            evs = [e for e in evs if not ((e.get("checks") or {}).get("reasons") and not e.get("planet"))]
+    if rej["enabled"]:
+        # user decision 2026-12-07: rejected events are dropped here and never reach events.json or the DB
+        mv = rej["moving"]
+        if mv.get("enabled") and evs:                               # satellites: needs no spectra
+            prev = _bundle_events(ctx.get("prev_outdir")) if mv.get("use_prev_chunk", True) else []
+            tracks = G.moving_events([dict(t_s=parse_utc(e["utc_peak"]).timestamp(), ra=e["ra"], dec=e["dec"],
+                                           snr=e["snr"]) for e in evs], prev, mv["min_n"], mv["tol_arcmin"],
+                                     mv["v_deg_min"])
+            for k, t in tracks.items():
+                ch = evs[k].setdefault("checks", dict(tested=False, reasons=[]))
+                ch.setdefault("reasons", []).append("moving")
+                ch["track"] = t
+        G.match_injection(evs, inj, n_carry)                        # flags only: shows a rejected injection
+        for e in evs:                                               # user 2026-12-07: keep planets, label them
+            if e.get("planet") and (e.get("checks") or {}).get("reasons"):
+                e["checks"]["exempt"] = "planet"
+        rejected = [e for e in evs if (e.get("checks") or {}).get("reasons") and not e.get("planet")]
+        evs = [e for e in evs if not ((e.get("checks") or {}).get("reasons") and not e.get("planet"))]
     recovered, inj_k = G.match_injection(evs, inj, n_carry)
+    # user decision 2026-12-07: present only the brightest products.max_events_per_chunk events of a chunk (the
+    # ones that get outrigger cutouts); the test injection is always kept so its recovery is still measured
+    max_ev = int(cp.get("max_events_per_chunk", 0) or 0)
+    n_rank = 0
+    if max_ev > 0 and len(evs) > max_ev:
+        order = sorted(range(len(evs)), key=lambda k: -evs[k]["snr"])
+        keep = set(order[:max_ev]) | ({inj_k} if inj_k is not None else set())
+        for k in order:
+            if k not in keep:
+                evs[k].setdefault("checks", dict(tested=False, reasons=[])).setdefault("reasons", []).append("rank")
+                rejected.append(evs[k])
+                n_rank += 1
+        evs = [evs[k] for k in sorted(keep)]
+        recovered, inj_k = G.match_injection(evs, inj, n_carry)
     G.name_events(evs, key, stamp)
     G.annotate(evs, cube, geom, fluxscale, psf, ctx.get("bright_sources"))
-    rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"]) for r in ("narrowband", "not_in_vis")}
+    rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"])
+                  for r in ("narrowband", "not_in_vis", "moving", "rank")}
     _write_rejected(outdir, rejected, rej, stamp)
     if rejected:
-        _say(ctx, f"auto-reject: dropped {len(rejected)} of {len(evs) + len(rejected)} events "
-                  f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']})"
+        _say(ctx, f"auto-reject: dropped {len(rejected) - n_rank} of {len(evs) + len(rejected)} events "
+                  f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, moving "
+                  f"{rej_counts['moving']}); {n_rank} more beyond the brightest {max_ev}"
                   + ("; THE INJECTION WAS REJECTED" if any(e.get("injection") for e in rejected) else ""))
 
     # ---- products

@@ -56,11 +56,14 @@ calibration:
 imaging:
   minuv_m: 50.0               # |uv| < 50 m flagged per integration by the writer
   flag_freq_mhz:              # permanent channel masks (msprep.freq_mask: any channel overlapping a range)
-    - [1379.0, 1389.0]        # GPS (user decision 2026-12-07): satellite line 1383.4-1387.0 MHz seen 09:28 UTC + the
-                              # L3 carrier 1381.05 MHz, each side widened by 2 MHz -> channels 277-318, 42 of 768 (5.5 %)
+    - [1370.0, 1392.0]        # GPS L3 (user decision 2026-12-07, widened from 1379-1389 the same evening): the P(Y)-code
+                              # main lobe is 1381.05 +- 10.23 MHz = 1370.8-1391.3; events kept/rejected at 16:38, 18:23
+                              # and 19:35 had on-off excess contiguous from 1370.8 up to the old 1379 edge, one at
+                              # 1388-1390 just above it -> channels ~242-332 (~11.7 %)
     - [1300.0, 1316.0]        # band-bottom emitter (user decision 2026-12-07): 12:02-12:14 UTC gave 36 candidates, the
                               # stacked on-off spectrum peaks in the lowest channel and falls to noise by 1313.7 MHz
-                              # (tail of something below 1311.3); +2 MHz -> channels 0-19 (2.6 %); both masks 62/768 (8.1 %)
+                              # (tail of something below 1311.3); +2 MHz -> channels 0-19 (2.6 %); both masks ~14 %
+                              # (that episode was in fact a satellite pass: a 0.5 deg/min track, PA 147)
   size: 1200
   scale_asec: 20
   weight: "briggs 0"
@@ -132,8 +135,17 @@ reject:                       # auto-reject (user decision 2026-12-07): events f
     ratio_min: 2.0            #   ratio >= 2 (flat spectrum 0.45-0.7, injections 0.65, satellite/band-edge RFI 2.0-4.8)
     snr_min: 10.0             #   AND >= 10 sigma inside the window
     max_subbands: 3
+  moving:                     # user decision 2026-12-07: events on a moving-source track are dropped (group.moving_events /
+    enabled: true             #   find_tracks: >= min_n events within tol_arcmin of one constant-velocity line at >= 3
+    min_n: 4                  #   distinct times, speed in v_deg_min deg/min; the previous chunk's events count as support).
+    tol_arcmin: 6.0           #   12-07: GNSS passes at 09:28 (36 of 52 events), 12:02-12:14 (19) and 18:11-18:18 (25 of 25
+    v_deg_min: [0.05, 30.0]   #   with the previous chunk); no track in any other chunk since the filters went live
+    use_prev_chunk: true
 
 products:
+  max_events_per_chunk: 2     # user decision 2026-12-07: only the brightest 2 (by S/N) events after the auto-reject are
+                              # presented (events.json / DB) - the ones that get outrigger cutouts; the test injection is
+                              # always kept; the rest are listed in rejected.json with reason 'rank'
   outriggers: true            # core+outrigger before/during/after cutouts (tclean) for non-vetoed events
   spectra_bin_ch: 8           # on/off spectra channel binning (768 -> 96)
   max_full_events: 10         # per chunk, by S/N: full products (spectra, sub-band light curves)

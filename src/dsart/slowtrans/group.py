@@ -325,7 +325,8 @@ TRACK_V_DEG_MIN = (0.05, 30.0)     # apparent speed range, deg / minute
 
 def find_tracks(evs: list[dict], min_n: int = TRACK_MIN_N, tol_arcmin: float = TRACK_TOL_ARCMIN,
                 v_range=TRACK_V_DEG_MIN, max_seed: int = 80) -> dict:
-    """Moving sources among one chunk's events (informational; never filters). evs: dicts with id, t_s (seconds),
+    """Moving sources among a set of events (the web's 'moving' label; the h20 auto-reject via moving_events).
+    evs: dicts with id, t_s (seconds),
     ra, dec, snr. Greedy, brightest pairs first: a pair (i, j) at different times defines a velocity; every unused
     event within tol_arcmin of the line at its own time joins; >= min_n members at >= 3 distinct times make a track
     (velocity refitted by least squares, members recomputed once). Returns {id: {track, n, v_deg_min, pa_deg}}.
@@ -369,6 +370,20 @@ def find_tracks(evs: list[dict], min_n: int = TRACK_MIN_N, tol_arcmin: float = T
             out[E[m]["id"]] = dict(track=k, n=int(mem.size), v_deg_min=round(spd, 3), pa_deg=round(pa, 1))
         k += 1
     return out
+
+
+def moving_events(evs: list[dict], prev: list[dict] | None = None, min_n: int = TRACK_MIN_N,
+                  tol_arcmin: float = TRACK_TOL_ARCMIN, v_deg_min=TRACK_V_DEG_MIN) -> dict:
+    """{index into evs: track} for this chunk's events on a moving-source track (find_tracks). prev: the previous
+    chunk's events (kept and rejected), used only as support so a pass crossing the chunk boundary is caught whole;
+    they are never returned. Both lists: dicts with t_s (seconds), ra, dec, snr. User decision 2026-12-07: events on
+    a track are dropped before the DB (satellite passes: 09:28, 12:02-12:14 and 18:11-18:18 UTC that day)."""
+    pts = [dict(id=("p", k), t_s=float(e["t_s"]), ra=float(e["ra"]), dec=float(e["dec"]), snr=float(e["snr"]))
+           for k, e in enumerate(prev or [])]
+    pts += [dict(id=("t", k), t_s=float(e["t_s"]), ra=float(e["ra"]), dec=float(e["dec"]), snr=float(e["snr"]))
+            for k, e in enumerate(evs)]
+    tr = find_tracks(pts, int(min_n), float(tol_arcmin), tuple(float(v) for v in v_deg_min))
+    return {i[1]: t for i, t in tr.items() if i[0] == "t"}
 
 
 def psf_sidelobe_of(evs: list[dict], psf: PSF | None, factor: float = PSF_SIDELOBE_FACTOR) -> None:

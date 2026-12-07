@@ -367,6 +367,7 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
                    fluxscale=fs["value"], bright_sources=chunk["bright_sources"],
                    psf_fits=os.path.join(imgdir, "deep-psf.fits"), make_all_ms=make_all_ms,
                    injection=chunk.get("injection") if inj else None,
+                   prev_outdir=bundle_dir(cfg, job["prev_stamp"], prevkey) if prevkey else None,
                    skip_outriggers=degrade >= 2, log=log)
         with T("products_total"):
             res = _products_run(ctx)
