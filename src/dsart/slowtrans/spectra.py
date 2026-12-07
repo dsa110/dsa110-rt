@@ -304,6 +304,122 @@ def summarise(flux_true: np.ndarray, wsum: np.ndarray, freq: np.ndarray, span: t
                 off_mjy=off_tot, alpha=alpha, alpha_err=alpha_err, on_planes=np.array(on_pl), off_planes=np.array(off_pl))
 
 
+# ----------------------------------------------------------------------------------------------- auto-reject tests
+# User decision 2026-12-07: events that are clearly narrow-band, or absent from the visibilities, are DROPPED on h20
+# (products.run): they never reach events.json or the DB; <bundle>/rejected.json keeps their test values. Thresholds
+# are deliberately conservative (user: "a little conservative"); they were set on the 169 events of 2026-12-07 that
+# had visibility spectra (docs/slowtrans/DESIGN.md §Auto-reject):
+#   not_in_vis: visibility step / image step (same on/off planes, true mJy) was 0.97-0.98 for both injections and
+#     0.83-0.97 for a GPS pass; the image-only artefacts (a smooth sidelobe wave that the per-chunk linear detrend
+#     turns into a jump at the chunk boundary) had ratio <= 0.43 and visibility S/N <= 1.8. A real event at image
+#     S/N 7 has visibility S/N ~10, so ratio < 0.4 AND S/N < 3 is a >= 6-sigma departure on each.
+#   narrowband: best window of <= 3 adjacent sub-bands (<= 35 MHz) / whole band, as inverse-variance S/N: 0.65 for
+#     both injections, 0.45-0.7 for a flat spectrum; 2.0-4.8 for 38 satellite / band-edge RFI events. >= 2.0 needs
+#     the signal confined to ~3 of the 16 sub-bands; the window must also hold >= 10 sigma.
+REJECT_DEFAULTS = dict(enabled=True,
+                       not_in_vis=dict(snr_max=3.0, flux_ratio_max=0.4),
+                       narrowband=dict(ratio_min=2.0, snr_min=10.0, max_subbands=3))
+
+
+def reject_cfg(cfg: dict | None) -> dict:
+    """configs/slowtrans.yaml `reject` merged over REJECT_DEFAULTS."""
+    r = (cfg or {}).get("reject") or {}
+    out = dict(enabled=bool(r.get("enabled", REJECT_DEFAULTS["enabled"])))
+    for k in ("not_in_vis", "narrowband"):
+        out[k] = dict(REJECT_DEFAULTS[k], **(r.get(k) or {}))
+    return out
+
+
+def fd_sigma(x: np.ndarray, excl=(), min_pairs: int = 6) -> float:
+    """Robust per-sample noise of a light curve from its first differences (1.4826 MAD / sqrt 2), skipping pairs
+    that touch an index in excl (the event planes) or a NaN. Insensitive to slow trends. NaN if < min_pairs."""
+    x = np.asarray(x, float)
+    ex = set(int(i) for i in excl)
+    d = np.array([x[i + 1] - x[i] for i in range(len(x) - 1)
+                  if i not in ex and (i + 1) not in ex and np.isfinite(x[i]) and np.isfinite(x[i + 1])])
+    if d.size < min_pairs:
+        return float("nan")
+    return float(1.4826 * np.median(np.abs(d - np.median(d))) / math.sqrt(2.0))
+
+
+def _f(v, nd=3):
+    return None if v is None or not np.isfinite(v) else round(float(v), nd)
+
+
+def event_checks(ftrue: np.ndarray, wsum: np.ndarray, lc_img: np.ndarray, span: tuple, before: tuple, after: tuple,
+                 freq: np.ndarray, have: np.ndarray | None = None, n_sb: int = 16, rej: dict | None = None) -> dict:
+    """Auto-reject tests of one event from the residual visibilities phase-rotated to its position.
+
+    ftrue (T, nch) true mJy, wsum (T, nch) weights (0 = flagged), lc_img (T,) the image (detrended cube) light curve
+    in true mJy, span/before/after the event and side-window plane ranges (products.side_windows), freq (nch,) Hz,
+    have (T,) planes with visibilities. Both tests use the SAME on/off planes as the image step; the visibility light
+    curve is not detrended (that is the point of the not_in_vis test).
+
+    Returns dict(tested, vis_step_mjy, img_step_mjy, flux_ratio, vis_snr, nb_snr_full, nb_snr_win, nb_ratio,
+    nb_band_mhz, reasons) with reasons a subset of ["narrowband", "not_in_vis"] (empty when a test cannot be run)."""
+    rej = rej or reject_cfg(None)
+    T, nch = ftrue.shape
+    ok = np.isfinite(ftrue) & (np.asarray(wsum) > 0)
+    w = np.where(ok, wsum, 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        V = np.where(w.sum(1) > 0, (np.where(ok, ftrue, 0.0) * w).sum(1) / w.sum(1), np.nan)
+    if have is not None:
+        V = np.where(np.asarray(have, bool), V, np.nan)
+    I = np.asarray(lc_img, float)
+    a0, b0 = int(span[0]), int(span[1])
+    on = [i for i in range(a0, b0) if 0 <= i < T and np.isfinite(V[i]) and np.isfinite(I[i])]
+    off = [i for i in list(range(*before)) + list(range(*after))
+           if 0 <= i < T and np.isfinite(V[i]) and np.isfinite(I[i])]
+    out = dict(tested=False, reasons=[], n_on=len(on), n_off=len(off))
+    if not on or len(off) < 2:
+        return out
+    excl = set(range(a0, b0)) | {a0 - 1, b0}
+    kfac = math.sqrt(1.0 / len(on) + 1.0 / len(off))
+    step_v = float(np.mean(V[on]) - np.mean(V[off]))
+    step_i = float(np.mean(I[on]) - np.mean(I[off]))
+    sig_v = fd_sigma(V, excl)
+    vis_snr = step_v / (sig_v * kfac) if np.isfinite(sig_v) and sig_v > 0 else float("nan")
+    ratio = step_v / step_i if step_i > 0 else float("nan")
+    out.update(tested=True, vis_step_mjy=_f(step_v, 1), img_step_mjy=_f(step_i, 1), flux_ratio=_f(ratio),
+               vis_snr=_f(vis_snr, 2))
+    nv = rej["not_in_vis"]
+    if np.isfinite(vis_snr) and np.isfinite(ratio) and vis_snr < float(nv["snr_max"]) \
+            and ratio < float(nv["flux_ratio_max"]):
+        out["reasons"].append("not_in_vis")
+
+    # narrow-band: inverse-variance S/N of the best <= max_subbands adjacent sub-bands vs the whole band
+    per = nch // n_sb
+    sb, _ = bin_channels(ftrue, w, per)                                 # (T, n_sb); NaN where fully flagged
+    if have is not None:
+        sb = np.where(np.asarray(have, bool)[:, None], sb, np.nan)
+    with np.errstate(invalid="ignore"):
+        d = np.nanmean(sb[on], 0) - np.nanmean(sb[off], 0)
+    sig = np.array([fd_sigma(sb[:, k], excl) for k in range(n_sb)]) * kfac
+    good = np.isfinite(d) & np.isfinite(sig) & (sig > 0)
+    if good.sum() >= max(8, n_sb // 2):
+        wk = np.where(good, 1.0 / np.where(good, sig, 1.0) ** 2, 0.0)
+        dz = np.where(good, d, 0.0)
+        snr_full = float((dz * wk).sum() / math.sqrt(wk.sum()))
+        best, k0, width = -np.inf, None, None
+        for wd in range(1, int(rej["narrowband"]["max_subbands"]) + 1):
+            for a in range(0, n_sb - wd + 1):
+                ww = wk[a:a + wd]
+                if ww.sum() > 0:
+                    s = float((dz[a:a + wd] * ww).sum() / math.sqrt(ww.sum()))
+                    if s > best:
+                        best, k0, width = s, a, wd
+        nb_ratio = best / snr_full if snr_full > 0 else (float("inf") if best > 0 else float("nan"))
+        df = float(freq[1] - freq[0]) if freq.size > 1 else 0.0
+        lo, hi = sorted((freq[k0 * per] - df / 2, freq[(k0 + width) * per - 1] + df / 2))
+        out.update(nb_snr_full=_f(snr_full, 2), nb_snr_win=_f(best, 2),
+                   nb_ratio=(99.0 if nb_ratio == float("inf") else _f(nb_ratio)),
+                   nb_band_mhz=[round(lo / 1e6, 1), round(hi / 1e6, 1)], nb_subbands=[int(k0), int(width)])
+        nb = rej["narrowband"]
+        if best >= float(nb["snr_min"]) and nb_ratio >= float(nb["ratio_min"]):
+            out["reasons"].append("narrowband")
+    return out
+
+
 def briggs_from_cfg(imaging: dict) -> dict | None:
     """{robust, npix, scale_arcsec} from configs/slowtrans.yaml imaging (weight 'briggs R'); None if not Briggs."""
     wt = str((imaging or {}).get("weight", "briggs 0")).split()

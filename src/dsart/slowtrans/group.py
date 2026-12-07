@@ -7,8 +7,10 @@
         Position and peak window come from the highest-S/N member. Flux and duration come from the peak-pixel
         light curve over the contiguous span >= 50 % of the in-window peak (fixes S/2 step-halving of long events).
 
-NO auto-vetoes (user decision 2026-12-07: variable known sources must come through as normal candidates). Every
-event gets 'vetoes': [] for schema compatibility plus informational annotations, never filters:
+No astrophysical vetoes (user decision 2026-12-07: variable known sources must come through as normal candidates).
+Every event gets 'vetoes': [] for schema compatibility plus informational annotations, never filters (the separate
+instrumental auto-reject tests, narrow-band and not-in-visibilities, run in products.run / spectra.event_checks and
+DROP failing events before they are stored):
     nvss         nearest NVSS (> 40 mJy) source {name, sep_arcmin, flux_mjy}
     near_bright  {name, sep_arcmin, app_jy} of the brightest source > 3 Jy apparent (image units) within 15', or None
     psf_sidelobe_of  {event_id, psf_frac} when the deep PSF predicts the event's peak as a sidelobe of a brighter

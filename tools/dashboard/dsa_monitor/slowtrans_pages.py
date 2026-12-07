@@ -22,7 +22,9 @@ Routes
   POST /slowtrans/cand/<id>/save         hard-link the raw data (saving.save_candidate)
   POST /slowtrans/cand/<id>/unsave       remove saved/<name>/ (saving.unsave_candidate)
 
-No auto-vetoes (user decision 2026-12-07): every event is a normal candidate; the per-event annotations "nvss"
+No astrophysical vetoes (user decision 2026-12-07). Instrumental auto-reject tests (narrow-band, not in the
+visibilities) drop failing events on h20 before they reach the DB (spectra.event_checks; <bundle>/rejected.json), so
+nothing here needs hiding. Every stored event is a normal candidate; the per-event annotations "nvss"
 (nearest NVSS source), "near_bright" (a > 3 Jy apparent source within 15') and "arm" (the event lies on the
 cross-shaped PSF arm of a > 0.3 Jy apparent source of its chunk; computed here from chunk.json bright_sources so
 older events get it too) and "track" (the event is one of >= 4 events of its chunk on a straight constant-velocity

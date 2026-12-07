@@ -242,6 +242,76 @@ def test_bin_channels_weights():
     assert b[0] == pytest.approx(2.0) and np.isnan(b[1])
 
 
+# ----------------------------------------------------------------------------------------------- auto-reject tests
+FREQ = 1311.38733e6 + np.arange(768) * 244140.625
+
+
+def _vis(T=35, noise_mjy=3.0, seed=0):
+    """(T, 768) true-mJy visibility spectra whose band average has noise_mjy per plane."""
+    rng = np.random.default_rng(seed)
+    return rng.normal(0.0, noise_mjy * np.sqrt(768), (T, 768)), np.ones((T, 768))
+
+
+def _chk(f, w, lc, span=(11, 14), have=None):
+    a0, b0 = span
+    return SP.event_checks(f, w, lc, span, (max(a0 - 4, 0), a0), (b0, min(b0 + 4, len(lc))), FREQ, have, 16,
+                           SP.reject_cfg(None))
+
+
+def test_reject_keeps_broadband_event():
+    f, w = _vis()
+    f[11:14] += 30.0
+    lc = np.zeros(35); lc[11:14] = 30.0
+    c = _chk(f, w, lc)
+    assert c["tested"] and c["reasons"] == []
+    assert c["flux_ratio"] == pytest.approx(1.0, abs=0.25) and c["vis_snr"] > 8 and c["nb_ratio"] < 1.0
+
+
+def test_reject_keeps_weak_broadband_event():
+    """Conservative: a real event only ~4 sigma in the visibilities (noisier than any seen) is still kept."""
+    for seed in range(20):
+        f, w = _vis(noise_mjy=10.0, seed=seed)
+        f[11:14] += 30.0
+        lc = np.zeros(35); lc[11:14] = 30.0
+        assert _chk(f, w, lc)["reasons"] == [], seed
+
+
+def test_reject_narrowband():
+    f, w = _vis()
+    f[11:14, :48] += 30.0 * 16                    # all of a 30 mJy band-average step in sub-band 0 (11.7 MHz)
+    lc = np.zeros(35); lc[11:14] = 30.0
+    c = _chk(f, w, lc)
+    assert c["reasons"] == ["narrowband"] and c["nb_ratio"] > 3 and c["nb_subbands"][0] == 0
+    assert c["nb_band_mhz"][0] == pytest.approx(1311.3, abs=0.1)
+
+
+def test_reject_narrowband_is_conservative():
+    """Signal spread over 6 sub-bands (70 MHz) is not rejected."""
+    f, w = _vis()
+    f[11:14, 240:528] += 30.0 * 16 / 6
+    lc = np.zeros(35); lc[11:14] = 30.0
+    assert _chk(f, w, lc)["reasons"] == []
+
+
+def test_reject_not_in_vis_detrend_boundary_step():
+    """A smooth sidelobe wave in the visibilities that the per-chunk detrend turned into an image jump at plane 11."""
+    f, w = _vis()
+    t = np.arange(35)
+    f += (200.0 * ((t - 17) / 17.0) ** 2 - 100.0)[:, None]
+    lc = np.zeros(35); lc[11:14] = 40.0
+    c = _chk(f, w, lc)
+    assert c["reasons"] == ["not_in_vis"] and c["flux_ratio"] < 0.4 and c["vis_snr"] < 3
+
+
+def test_reject_untested_without_visibilities():
+    f, w = _vis()
+    lc = np.zeros(35); lc[11:14] = 40.0
+    c = _chk(f, w, lc, have=np.zeros(35, bool))
+    assert not c["tested"] and c["reasons"] == []
+    c = _chk(np.full_like(f, np.nan), w, lc)
+    assert not c["tested"] and c["reasons"] == []
+
+
 # ----------------------------------------------------------------------------------------------- end to end
 @pytest.fixture
 def no_nvss(monkeypatch):
@@ -392,3 +462,49 @@ def test_find_tracks_satellite_and_ghost():
     assert len({tr[i]["track"] for i in range(14)}) == 2
     assert all(abs(t["v_deg_min"] - 0.549) < 0.02 and 25 < t["pa_deg"] < 40 for t in tr.values())
     assert G.find_tracks(evs[14:]) == {}
+
+
+def _fake_spectra(with_event: bool, x_amp=0.012, planes=(9, 14)):
+    def fake(plane_src, ms, col, radec, n_threads=12, briggs=None):
+        T = len(plane_src)
+        rng = np.random.default_rng(3)
+        fl = rng.normal(0.0, 1e-3 * np.sqrt(768), (len(radec), T, 768))
+        if with_event:
+            fl[:, planes[0]:planes[1]] += x_amp
+        return dict(flux=fl, wsum=np.ones((T, 768)), freq=FREQ, mjd=np.zeros(T), have=np.ones(T, bool),
+                    timing_s=0.0, info={})
+    return fake
+
+
+def _straddle_cube(seed=7):
+    n, n_carry, T = 256, 11, 35
+    cube = np.random.default_rng(seed).normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    for i in range(9, 14):
+        cube[i] += blob(n, 150, 90, 0.012)
+    return cube, n_carry
+
+
+def test_run_keeps_event_seen_in_visibilities(tmp_path, no_nvss, monkeypatch):
+    monkeypatch.setattr(P.SP, "cube_spectra", _fake_spectra(True))
+    cube, n_carry = _straddle_cube()
+    res = P.run(_ctx(tmp_path, cube, n_carry))
+    evs = json.load(open(tmp_path / "events.json"))
+    assert len(evs) == 1 and res["n_vetoed"] == 0 and evs[0]["checks"]["reasons"] == []
+    assert evs[0]["files"]["spec"] and os.path.exists(tmp_path / evs[0]["files"]["spec"])
+    assert json.load(open(tmp_path / "rejected.json"))["events"] == []
+
+
+def test_run_drops_event_missing_in_visibilities(tmp_path, no_nvss, monkeypatch):
+    """User decision 2026-12-07: a rejected event never reaches events.json (so never the DB); rejected.json has it."""
+    monkeypatch.setattr(P.SP, "cube_spectra", _fake_spectra(False))
+    cube, n_carry = _straddle_cube()
+    ctx = _ctx(tmp_path, cube, n_carry, inj=dict(id="inj_x", ra=None, dec=None, t0=-2, nint=5))
+    geom = DT.Geometry(ctx["header"], ctx["mjd"], n_carry)
+    ra, dec = geom.pix2world(150, 90)
+    ctx["injection"].update(ra=float(ra), dec=float(dec), s_true_mjy=None)
+    res = P.run(ctx)
+    assert json.load(open(tmp_path / "events.json")) == []
+    rj = json.load(open(tmp_path / "rejected.json"))
+    assert len(rj["events"]) == 1 and rj["events"][0]["checks"]["reasons"] == ["not_in_vis"]
+    assert rj["events"][0]["injection"] and res["injection_recovered"] is False
+    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1) and res["n_events"] == 0

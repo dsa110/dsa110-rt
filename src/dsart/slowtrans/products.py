@@ -11,8 +11,11 @@ bright_sources, psf_fits, make_all_ms (callable(which) -> all-antenna MS path), 
 s_true_mjy, t0, nint}), skip_outriggers (optional).
 
 Writes <outdir>/events.json and, per event, <event_id>_panels.png, _lc.png and (full products) _sblc.png,
-_spec.png, _diag.npz. Full products (spectra + outrigger cutouts) go to the products.max_full_events (10)
-highest-S/N events (no vetoes: user decision 2026-12-07); outrigger cutouts to at most
+_spec.png, _diag.npz. Visibility spectra are computed at every event position (up to products.max_plot_events)
+and run the auto-reject tests (spectra.event_checks: narrow-band, not in the visibilities); rejected events are
+DROPPED (user decision 2026-12-07: they must never reach the DB) and listed only in <outdir>/rejected.json. Full
+products (spectra plots + outrigger cutouts) go to the products.max_full_events (10) highest-S/N kept events;
+outrigger cutouts to at most
 products.max_outrigger_events (default 2) of them (3 tclean images, ~15 s each, plus make_all_ms ~40 s per chunk).
 """
 from __future__ import annotations
@@ -26,6 +29,7 @@ import time
 import numpy as np
 
 from . import group as G
+from . import spectra as SP
 from .detect import Geometry, detect, noise_summary
 
 log = logging.getLogger("dsart.slowtrans.products")
@@ -89,6 +93,20 @@ def _clean_event(e: dict) -> dict:
         if not k.startswith("_") and k not in out:
             out[k] = v
     return json.loads(json.dumps(out, default=_json_default))
+
+
+def _write_rejected(outdir: str, rejected: list, rej: dict, stamp: str) -> None:
+    """<bundle>/rejected.json: the events dropped by the auto-reject tests (never loaded into the DB), so a
+    rejection can be audited. Written for every chunk (possibly empty) so its absence means 'tests not run'."""
+    out = dict(stamp=stamp, thresholds=rej, events=[
+        dict(name=G.cand_name(e["utc_peak"], e["ra"], e["dec"]), utc_peak=e.get("utc_peak"), ra=e.get("ra"),
+             dec=e.get("dec"), snr=e.get("snr"), s_true_mjy=e.get("s_true_mjy"), duration_s=e.get("duration_s"),
+             window_s=e.get("window_s"), stat=e.get("stat"), injection=bool(e.get("injection")), checks=e.get("checks"))
+        for e in sorted(rejected, key=lambda e: -e["snr"])])
+    tmp = os.path.join(outdir, "rejected.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(json.loads(json.dumps(out, default=_json_default)), f, indent=1)
+    os.replace(tmp, os.path.join(outdir, "rejected.json"))
 
 
 def _json_default(o):
@@ -294,20 +312,61 @@ def run(ctx: dict) -> dict:
     fluxscale = _fluxscale(ctx.get("fluxscale"))
     geom = Geometry(ctx["header"], mjd, n_carry, fwhm)
 
-    # ---- detection, grouping, annotations (no vetoes)
+    # ---- detection, grouping
     dets, noise = detect(cube, n_carry, geom, fluxscale, cs, n_threads=n_threads)
     psf = G.PSF.from_fits(ctx.get("psf_fits"))
     dets1 = G.sidelobe_merge(dets, geom.pix_arcmin, float(cs.get("sidelobe_merge_arcmin", 20)))
     groups = G.same_position_groups(dets1, float(cs.get("same_pos_arcmin", 3)))
     evs = G.build_events(groups, cube, geom, n_carry, fluxscale, tint)
     inj = ctx.get("injection")
-    recovered, inj_k = G.match_injection(evs, inj, n_carry)
-    G.name_events(evs, key, stamp)
-    G.annotate(evs, cube, geom, fluxscale, psf, ctx.get("bright_sources"))
     sigma_mjy, sigma_true = noise_summary(noise, fluxscale)
     t_detect = time.time() - T_start
     _say(ctx, f"detect: {len(dets)} raw detections -> {len(dets1)} after sidelobe merge -> {len(evs)} events "
               f"({t_detect:.1f} s); sigma_mjy {sigma_mjy}")
+
+    # ---- visibility spectra at the event positions (one pass over each MS) and the auto-reject tests
+    max_plot = int(cp.get("max_plot_events", 60))
+    n_sb = int(cp.get("n_subbands", 16))
+    rej = SP.reject_cfg(cfg)
+    spec_evs = sorted(evs, key=lambda e: -e["snr"])[:max_plot]
+    spec_res, t_spec = None, 0.0
+    if spec_evs:
+        try:
+            spec_res = SP.cube_spectra(
+                plane_src, ctx.get("ms") or {}, ctx.get("data_column", "DATA"), [(e["ra"], e["dec"]) for e in spec_evs],
+                n_threads, briggs=SP.briggs_from_cfg(cfg.get("imaging", {})))
+            t_spec = spec_res["timing_s"]
+        except Exception as ex:                                     # no spectra -> no tests: keep every event
+            log.exception("%s: spectra failed", key)
+            spec_res = dict(error=f"{type(ex).__name__}: {ex}")
+    rejected: list = []
+    if spec_res is not None and spec_res.get("flux") is not None:
+        freq = spec_res["freq"]
+        for k, e in enumerate(spec_evs):
+            e["_spec_k"] = k
+            e["_pbf"] = G.pb_gauss(geom.r_beam(e["ra"], e["dec"], mjd)[:, None], freq[None, :], fwhm)
+            e["_ftrue"] = spec_res["flux"][k] / fluxscale / np.maximum(e["_pbf"], 1e-6) * 1e3     # true mJy
+            (ba, bb), (aa, ab) = side_windows(e["_a0"], e["_b0"], T)
+            try:
+                e["checks"] = SP.event_checks(e["_ftrue"], spec_res["wsum"], e["_lc_true"] * 1e3, (e["_a0"], e["_b0"]),
+                                              (ba, bb), (aa, ab), freq, spec_res.get("have"), n_sb, rej)
+            except Exception as ex:                                 # a failed test never rejects
+                log.exception("%s: auto-reject tests failed", key)
+                e["checks"] = dict(tested=False, reasons=[], error=f"{type(ex).__name__}: {ex}")
+        if rej["enabled"]:
+            # user decision 2026-12-07: rejected events are dropped here and never reach events.json or the DB
+            G.match_injection(evs, inj, n_carry)                    # flags only: shows a rejected injection
+            rejected = [e for e in evs if (e.get("checks") or {}).get("reasons")]
+            evs = [e for e in evs if not (e.get("checks") or {}).get("reasons")]
+    recovered, inj_k = G.match_injection(evs, inj, n_carry)
+    G.name_events(evs, key, stamp)
+    G.annotate(evs, cube, geom, fluxscale, psf, ctx.get("bright_sources"))
+    rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"]) for r in ("narrowband", "not_in_vis")}
+    _write_rejected(outdir, rejected, rej, stamp)
+    if rejected:
+        _say(ctx, f"auto-reject: dropped {len(rejected)} of {len(evs) + len(rejected)} events "
+                  f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']})"
+                  + ("; THE INJECTION WAS REJECTED" if any(e.get("injection") for e in rejected) else ""))
 
     # ---- products
     T1 = time.time()
@@ -318,25 +377,10 @@ def run(ctx: dict) -> dict:
     full_ids = {e["event_id"] for e in full}
     outr_ids = {e["event_id"] for e in full[:max_outr]} if do_outr else set()
     # panels + lc for at most max_plot_events by S/N (RFI storms: the rest are listed without PNGs)
-    max_plot = int(cp.get("max_plot_events", 60))
     plot_ids = {e["event_id"] for e in sorted(evs, key=lambda e: -e["snr"])[:max_plot]}
-
-    # spectra: one pass over each MS for all full-product events
-    spec_res, t_spec = None, 0.0
-    if full:
-        try:
-            from . import spectra as SP
-            spec_res = SP.cube_spectra(
-                plane_src, ctx.get("ms") or {}, ctx.get("data_column", "DATA"), [(e["ra"], e["dec"]) for e in full],
-                n_threads, briggs=SP.briggs_from_cfg(cfg.get("imaging", {})))
-            t_spec = spec_res["timing_s"]
-        except Exception as ex:                                     # spectra are diagnostics: never fail the chunk
-            log.exception("%s: spectra failed", key)
-            spec_res = dict(error=f"{type(ex).__name__}: {ex}")
 
     all_ms_cache: dict = {}
     t_outr = 0.0
-    from . import spectra as SP
     for e in evs:
         eid = e["event_id"]
         files = dict(panels=f"{eid}_panels.png", lc=f"{eid}_lc.png", sblc=None, spec=None, npz=None, outriggers=False)
@@ -391,13 +435,11 @@ def run(ctx: dict) -> dict:
         npz.update(lc_app_jy=e["_lc"], lc_true_mjy=e["_lc_true"] * 1e3, pb_t=e["_pb_t"], mjd=mjd,
                    span=np.array([a0, b0]), before=np.array([ba, bb]), after=np.array([aa, ab]), n_carry=n_carry,
                    xy=np.array([x, y]))
-        if eid in full_ids and spec_res is not None and spec_res.get("flux") is not None:
+        if eid in full_ids and e.get("_ftrue") is not None:
             try:
-                k = [f["event_id"] for f in full].index(eid)
-                fl = spec_res["flux"][k]                            # (T, nch) Jy apparent
+                fl = spec_res["flux"][e["_spec_k"]]                 # (T, nch) Jy apparent
                 freq = spec_res["freq"]
-                pbf = G.pb_gauss(geom.r_beam(e["ra"], e["dec"], mjd)[:, None], freq[None, :], fwhm)
-                ftrue = fl / fluxscale / np.maximum(pbf, 1e-6) * 1e3        # true mJy
+                pbf, ftrue = e["_pbf"], e["_ftrue"]                 # true mJy
                 off = list(range(ba, bb)) + list(range(aa, ab))
                 sm = SP.summarise(ftrue, spec_res["wsum"], freq, (a0, b0), off,
                                   int(cp.get("n_subbands", 16)), int(cp.get("spectra_bin_ch", 8)))
@@ -441,7 +483,8 @@ def run(ctx: dict) -> dict:
         json.dump(out_evs, f, indent=1)
     os.replace(tmp, os.path.join(outdir, "events.json"))
     res = dict(n_detections=int(sum(e["n_det"] for e in evs)), n_detections_raw=len(dets), n_events=len(evs),
-               n_vetoed=0, sigma_mjy=sigma_mjy, sigma_true_centre_mjy=sigma_true,
+               n_vetoed=len(rejected), rejected=dict(n=len(rejected), **rej_counts), sigma_mjy=sigma_mjy,
+               sigma_true_centre_mjy=sigma_true,
                injection_recovered=(None if not inj else bool(recovered)),
                injection_event=(evs[inj_k]["event_id"] if inj_k is not None else None),
                timings=dict(detect=round(t_detect, 1), products=round(t_products, 1), spectra=round(t_spec, 1),

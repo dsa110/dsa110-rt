@@ -114,10 +114,29 @@ Event flux & duration from the light curve at the peak pixel over the contiguous
 position < 3′ and time gap ≤ 120 s), named after the max-S/N event: `ST<YYMMDD>_<HHMMSS>_J<HHMM><±DDMM>`
 (`common.cand_name`, time = centre of the peak window, RA/Dec truncated).
 
-NO auto-vetoes (user decision 2026-12-07: "I don't want to throw out variable sources"): every event becomes a
-candidate, including detections at NVSS / bright-source positions. `vetoes` stays an always-empty list. Events carry
-informational annotations only: `nvss` (nearest NVSS source) and `near_bright` (a > 3 Jy apparent source within 15′).
+No astrophysical vetoes (user decision 2026-12-07: "I don't want to throw out variable sources"): detections at
+NVSS / bright-source positions remain candidates. `vetoes` stays an empty list on every stored event. Events carry
+informational annotations: `nvss` (nearest NVSS source) and `near_bright` (a > 3 Jy apparent source within 15′).
 Synthetic test injections are flagged `injection: true` (hidden from the default list, not vetoed).
+
+### Auto-reject (instrumental tests, user decision 2026-12-07)
+
+Events that fail either test are DROPPED on h20 (`products.run`): they never reach `events.json`, so never the DB;
+`<bundle>/rejected.json` keeps each one with its test values, and chunk.json has `n_vetoed` + `rejected`
+{n, narrowband, not_in_vis}. Both tests use the residual visibilities phase-rotated to the event position
+(`spectra.cube_spectra`, now for every event up to `products.max_plot_events`) and the SAME on/off planes as the
+image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `reject:` (deliberately conservative):
+
+* `not_in_vis`: visibility S/N < 3 AND (visibility step / image step) < 0.4. The visibility light curve is NOT
+  detrended. Measured 2026-12-07: both injections 0.97-0.98 (vis S/N 11-16), a GPS pass 0.83-0.97; the image-only
+  artefacts were <= 0.43 with vis S/N <= 1.8. Mechanism: a smooth sidelobe / grating-lobe wave of a source drifting
+  through the pattern is continuous in the visibilities, but the per-chunk linear detrend leaves a different residual
+  at the end of one chunk and the start of the next, so the image steps at the chunk boundary.
+* `narrowband`: inverse-variance S/N of the best window of <= 3 adjacent sub-bands (<= 35 MHz) / whole band >= 2.0,
+  AND >= 10 sigma in the window. A flat spectrum gives 0.45-0.7 (injections 0.65); a ratio of 2 needs the signal
+  confined to ~3 of the 16 sub-bands. Satellite and band-edge RFI gave 2.0-4.8 (24/27 and 11/11 at these
+  thresholds). Chromatic far sidelobes of a distant source (low-band only) are caught too.
+A failed or impossible test (no visibilities for the planes, too few off planes) never rejects.
 Chunks with the Sun < 15° from the pointing centre are not processed (feeder: status `skipped_sun`).
 
 ## Bundle (h20 `out/<YYYY-MM-DD>/<key>/`, pulled to h23 `products/<YYYY-MM-DD>/<key>/`)
