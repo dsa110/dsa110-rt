@@ -288,6 +288,9 @@ def near_bright(ra: float, dec: float, bright: list[dict], radius_arcmin: float 
 
 BRIGHT_ARM_PERP_ARCMIN = 5.0
 BRIGHT_ARM_MAX_DEG = 6.0
+BRIGHT_ARM_APP_JY = 0.3            # arms are annotated for much fainter sources than near_bright: live 2026-12-07
+                                   # 08:00-08:31 had 7-18 sigma step events on the arms of 0.4-0.8 Jy (image units)
+                                   # sources at r 1.5-2.5 deg (62 of 112 events on an arm at 0.3 Jy, 13 at 3 Jy)
 
 
 def bright_arm(ra: float, dec: float, bright: list[dict], perp_arcmin: float = BRIGHT_ARM_PERP_ARCMIN,
@@ -343,11 +346,12 @@ def annotate(evs: list[dict], cube: np.ndarray, geom, fluxscale: float, psf: PSF
     except Exception:              # catalogue missing: annotations only, recorded as None
         nv = None
     bright = bright_sources_app(geom, fluxscale, NEAR_BRIGHT_APP_JY, bright_sources, nv)
+    arm_src = bright_sources_app(geom, fluxscale, BRIGHT_ARM_APP_JY, bright_sources, nv)
     for e in evs:
         e["vetoes"] = []
         e["nvss"] = nearest_nvss(nv, e["ra"], e["dec"]) if nv is not None else None
         e["near_bright"] = near_bright(e["ra"], e["dec"], bright)
-        e["bright_arm"] = bright_arm(e["ra"], e["dec"], bright)
+        e["bright_arm"] = bright_arm(e["ra"], e["dec"], arm_src)
         hy = slice(max(e["_y"] - 8, 0), e["_y"] + 9)
         hx = slice(max(e["_x"] - 8, 0), e["_x"] + 9)
         try:

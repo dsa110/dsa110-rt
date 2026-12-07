@@ -19,6 +19,7 @@
       event {{ e.utc }} &middot; S/N {{ e.snr }} ({{ e.window }} s {{ e.stat }}) &middot; {{ e.members|length }} detection{{ '' if e.members|length == 1 else 's' }}
       {% if e.nvss %}&middot; <span class="st-ann">{{ e.nvss }}</span>{% endif %}
       {% if e.near_bright %}&middot; <span class="st-ann bright">{{ e.near_bright }}</span>{% endif %}
+      {% if e.arm %}&middot; <span class="st-ann bright">{{ e.arm }}</span>{% endif %}
       {% if e.injection %}&middot; <span class="st-lab inj">injection</span>{% endif %}
     </td></tr>
     {% for m in e.members %}
@@ -68,6 +69,7 @@
   <tr><td>beam weight, radius</td><td>{{ c.best.pb }} at {{ c.best.r_deg }}&deg;</td></tr>
   <tr><td>nearest NVSS</td><td>{{ c.best.nvss or '–' }}</td></tr>
   {% if c.best.near_bright %}<tr><td>bright source (&gt; 3 Jy app.)</td><td><span class="st-ann bright">{{ c.best.near_bright }}</span></td></tr>{% endif %}
+  {% if c.best.arm %}<tr><td>PSF arm (&gt; 0.3 Jy app.)</td><td><span class="st-ann bright">{{ c.best.arm }}</span></td></tr>{% endif %}
   {% endif %}
   <tr><td>events / detections / chunks</td><td>{{ c.n_events }} / {{ c.n_det }} / {{ c.stamps|length }}
       {% if c.n_events > 1 %}<span class="st-muted">&middot; {{ c.utc_first[11:] }} – {{ c.utc_last[11:] }}</span>{% endif %}</td></tr>

@@ -23,8 +23,9 @@ Routes
   POST /slowtrans/cand/<id>/unsave       remove saved/<name>/ (saving.unsave_candidate)
 
 No auto-vetoes (user decision 2026-12-07): every event is a normal candidate; the per-event annotations "nvss"
-(nearest NVSS source) and "near_bright" (a > 3 Jy apparent source within 15') are shown so the user can judge
-variable known sources. Only test injections (candidate.injection=1) are hidden by default.
+(nearest NVSS source), "near_bright" (a > 3 Jy apparent source within 15') and "arm" (the event lies on the
+cross-shaped PSF arm of a > 0.3 Jy apparent source of its chunk; computed here from chunk.json bright_sources so
+older events get it too) are shown so the user can judge variable known sources and bright-source residuals. Only test injections (candidate.injection=1) are hidden by default.
 
 POSTs require a JSON body (a cross-site HTML form cannot send one without a CORS preflight). The DB is opened per
 request (WAL; every write is one short transaction).
@@ -42,7 +43,7 @@ from typing import Any, Optional
 
 from flask import Blueprint, abort, jsonify, render_template, request, send_file, url_for
 
-from dsart.slowtrans import common, db, saving
+from dsart.slowtrans import common, db, group, saving
 
 LOG = logging.getLogger(__name__)
 bp = Blueprint("slowtrans", __name__)
@@ -335,6 +336,50 @@ def bright_text(nb: Any) -> Optional[str]:
     return f"near bright {nb.get('name') or 'source'}" + (f" ({extra})" if extra else "")
 
 
+_ARM_CACHE: dict = {}
+
+
+def chunk_bright(stamp: Optional[str]) -> list:
+    """chunk.json bright_sources of a chunk ({name, ra, dec, app_jy (image units)}), cached per stamp."""
+    if not stamp:
+        return []
+    if stamp not in _ARM_CACHE:
+        with _db() as con:
+            r = db.rows(con, "SELECT chunk_json FROM chunk WHERE stamp=?", (stamp,))
+        bs = _jd(r[0]["chunk_json"] if r else None).get("bright_sources") or []
+        if not r or not r[0]["chunk_json"]:
+            return bs                                   # not ingested yet: do not cache
+        if len(_ARM_CACHE) > 2000:
+            _ARM_CACHE.clear()
+        _ARM_CACHE[stamp] = bs
+    return _ARM_CACHE[stamp]
+
+
+def event_arm(stamp: Optional[str], ra: Any, dec: Any, ev: Optional[dict] = None) -> Optional[dict]:
+    """The brightest > group.BRIGHT_ARM_APP_JY source of the chunk whose PSF arm passes through (ra, dec)."""
+    ra, dec = _num(ra), _num(dec)
+    if math.isnan(ra) or math.isnan(dec):
+        return (ev or {}).get("bright_arm")
+    try:
+        src = [b for b in chunk_bright(stamp) if _num(b.get("app_jy")) > group.BRIGHT_ARM_APP_JY]
+        return group.bright_arm(ra, dec, src) or group.near_bright(ra, dec, src, radius_arcmin=group.BRIGHT_ARM_PERP_ARCMIN)
+    except Exception:                                   # annotation only: never break a page
+        LOG.exception("bright-arm annotation failed for %s", stamp)
+        return (ev or {}).get("bright_arm")
+
+
+def arm_text(a: Any) -> Optional[str]:
+    """'on N-S PSF arm of J054046+172839 (0.71 Jy app., 0.75° along, 2.1′ off)' / 'on J0540+1728 itself'."""
+    if not isinstance(a, dict) or not a:
+        return None
+    name = a.get("name") or "source"
+    if "axis" not in a:
+        return f"at bright {name} ({fmt(a.get('app_jy'))} Jy app., {fmt(a.get('sep_arcmin'))}′)"
+    ax = "N–S" if a.get("axis") == "ns" else "E–W"
+    return (f"on {ax} PSF arm of {name} ({fmt(a.get('app_jy'))} Jy app., {fmt(a.get('along_deg'))}° along, "
+            f"{fmt(a.get('perp_arcmin'))}′ off)")
+
+
 def event_view(e: dict) -> dict:
     ev = e.get("ev") or {}
     files = ev.get("files") or {}
@@ -355,6 +400,7 @@ def event_view(e: dict) -> dict:
                 ra_deg=fmt(e["ra"], ".4f"), dec_deg=fmt(e["dec"], "+.4f"),
                 injection=bool(e["injection"]), n_det=ev.get("n_det", len(ev.get("members") or [])),
                 nvss=nvss_text(ev.get("nvss")), near_bright=bright_text(ev.get("near_bright")),
+                arm=arm_text(event_arm(e["stamp"], e["ra"], e["dec"], ev)),
                 members=_member_rows(ev), imgs=imgs, extra=extra, snr_v=_num(e["snr"]))
 
 
@@ -575,7 +621,8 @@ def chunk_page(key: str):
         row = db.get_chunk(con, stamp)
         if row is None:
             abort(404)
-        evs = db.rows(con, "SELECT e.event_id, e.utc_peak, e.snr, e.s_true_mjy, e.window_s, e.event_json, e.injection, "
+        evs = db.rows(con, "SELECT e.event_id, e.utc_peak, e.ra, e.dec, e.snr, e.s_true_mjy, e.window_s, e.event_json, "
+                           "e.injection, "
                            "e.cand_id, c.name AS cand_name FROM event e LEFT JOIN candidate c ON c.id=e.cand_id "
                            "WHERE e.stamp=? ORDER BY e.snr DESC", (stamp,))
     cj = row.pop("chunk_json", None)
@@ -586,7 +633,8 @@ def chunk_page(key: str):
     for e in evs:
         e["utc"] = fmt_utc(e["utc_peak"])
         ej = _jd(e.pop("event_json", None))
-        e["notes"] = "; ".join(x for x in (nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright"))) if x)
+        e["notes"] = "; ".join(x for x in (nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
+                                           arm_text(event_arm(stamp, e.get("ra"), e.get("dec"), ej))) if x)
         e["url"] = url_for("slowtrans.cand_page", ref=str(e["cand_id"])) if e["cand_id"] else None
     files = []
     bd = row.get("bundle_dir")
