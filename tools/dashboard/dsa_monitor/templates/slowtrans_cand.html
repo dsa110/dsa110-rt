@@ -21,6 +21,7 @@
     <span>{{ e.utc }} &middot; S/N <b>{{ e.snr }}</b> &middot; {{ e.s_true }} mJy true ({{ e.s_app }} image) &middot; {{ e.window }} s {{ e.stat }} &middot; duration {{ e.duration }} s</span>
     {% if e.nvss %}<span class="st-ann">{{ e.nvss }}</span>{% endif %}
     {% if e.near_bright %}<span class="st-ann bright">{{ e.near_bright }}</span>{% endif %}
+    {% if e.track %}<span class="st-ann bright">{{ e.track }}</span>{% endif %}
     {% if e.arm %}<span class="st-ann bright">{{ e.arm }}</span>{% endif %}
     {% if e.injection %}<span class="st-lab inj">injection</span>{% endif %}
     {% if e.event_id == (c.best.event_id if c.best else '') %}<span class="st-lab">max S/N</span>{% endif %}
@@ -41,6 +42,7 @@
         <tr><td>nearest NVSS</td><td>{{ e.nvss or '–' }}</td></tr>
         <tr><td>bright source (&gt; 3 Jy app.)</td><td>{{ e.near_bright or 'none within 15′' }}</td></tr>
         <tr><td>PSF arm of a source (&gt; 0.3 Jy app.)</td><td>{{ e.arm or 'none' }}</td></tr>
+        <tr><td>moving track</td><td>{{ e.track or 'none' }}</td></tr>
         <tr><td>chunk</td><td><a href="{{ url_for('slowtrans.chunk_page', key=e.stamp_key) }}">{{ e.stamp }}</a></td></tr>
         {% if e.extra %}<tr><td>other products</td><td>{% for x in e.extra %}<a href="{{ x.url }}">{{ x.name }}</a> {% endfor %}</td></tr>{% endif %}
       </table>

@@ -313,6 +313,59 @@ def bright_arm(ra: float, dec: float, bright: list[dict], perp_arcmin: float = B
     return best
 
 
+TRACK_MIN_N = 4                    # events on one straight constant-velocity line
+TRACK_TOL_ARCMIN = 6.0
+TRACK_V_DEG_MIN = (0.05, 30.0)     # apparent speed range, deg / minute
+
+
+def find_tracks(evs: list[dict], min_n: int = TRACK_MIN_N, tol_arcmin: float = TRACK_TOL_ARCMIN,
+                v_range=TRACK_V_DEG_MIN, max_seed: int = 80) -> dict:
+    """Moving sources among one chunk's events (informational; never filters). evs: dicts with id, t_s (seconds),
+    ra, dec, snr. Greedy, brightest pairs first: a pair (i, j) at different times defines a velocity; every unused
+    event within tol_arcmin of the line at its own time joins; >= min_n members at >= 3 distinct times make a track
+    (velocity refitted by least squares, members recomputed once). Returns {id: {track, n, v_deg_min, pa_deg}}.
+
+    Live 2026-12-07T092802: 52 events, 34 on 5 tracks - a GPS satellite (narrowband ~1384-1387 MHz, 0.52 deg/min
+    NE) and its grating-lobe ghosts ~1.2-1.5 deg apart in Dec, each ghost its own parallel track."""
+    if len(evs) < min_n:
+        return {}
+    E = sorted(evs, key=lambda e: -float(e["snr"]))
+    ra0, de0 = float(E[0]["ra"]), float(E[0]["dec"])
+    cd = math.cos(math.radians(de0))
+    P = np.array([[((float(e["ra"]) - ra0 + 180.0) % 360.0 - 180.0) * cd, float(e["dec"]) - de0] for e in E])
+    T = np.array([float(e["t_s"]) for e in E])
+    tol = tol_arcmin / 60.0
+    used = np.zeros(len(E), bool)
+    out, k = {}, 0
+    ns = min(len(E), max_seed)
+    pairs = sorted(((i, j) for i in range(ns) for j in range(i + 1, ns)),
+                   key=lambda p: -(float(E[p[0]]["snr"]) + float(E[p[1]]["snr"])))
+    for i, j in pairs:
+        if used[i] or used[j] or abs(T[j] - T[i]) < 6.0:
+            continue
+        v = (P[j] - P[i]) / (T[j] - T[i])                             # deg / s
+        if not (v_range[0] <= float(np.hypot(*v)) * 60.0 <= v_range[1]):
+            continue
+        mem = np.nonzero(~used & (np.hypot(*(P - P[i] - np.outer(T - T[i], v)).T) < tol))[0]
+        if mem.size < min_n or np.unique(np.round(T[mem])).size < 3:
+            continue
+        tm = T[mem] - T[mem].mean()                                    # least-squares refit
+        if np.ptp(tm) <= 0:
+            continue
+        v = (tm[:, None] * (P[mem] - P[mem].mean(0))).sum(0) / (tm * tm).sum()
+        p0 = P[mem].mean(0) - v * T[mem].mean()
+        mem = np.nonzero(~used & (np.hypot(*(P - p0 - np.outer(T, v)).T) < tol))[0]
+        spd = float(np.hypot(*v)) * 60.0
+        if mem.size < min_n or np.unique(np.round(T[mem])).size < 3 or not (v_range[0] <= spd <= v_range[1]):
+            continue
+        used[mem] = True
+        pa = float(np.degrees(np.arctan2(v[0], v[1])) % 360.0)       # east of north
+        for m in mem:
+            out[E[m]["id"]] = dict(track=k, n=int(mem.size), v_deg_min=round(spd, 3), pa_deg=round(pa, 1))
+        k += 1
+    return out
+
+
 def psf_sidelobe_of(evs: list[dict], psf: PSF | None, factor: float = PSF_SIDELOBE_FACTOR) -> None:
     """Annotate ev['psf_sidelobe_of'] (informational): the best member's value is <= factor x |PSF(offset)| x the
     value of a brighter event's detection in the same test image."""

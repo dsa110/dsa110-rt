@@ -369,3 +369,26 @@ def test_detrend_nan_planes_and_pixels():
     assert np.isnan(d[3]).all() and np.isnan(d[:, 0, 0]).all()
     assert np.isfinite(d[22:, 1, 1]).all()
     assert abs(np.nanmean(d[:, 5:, 5:])) < 0.1
+
+
+def test_find_tracks_satellite_and_ghost():
+    """A 0.55 deg/min satellite + a parallel ghost 1.3 deg south (live 2026-12-07T092802) are two tracks; stationary
+    and scattered events are not on any track."""
+    rng = np.random.default_rng(4)
+    evs, k = [], 0
+    v = np.array([0.30, 0.46]) / 60.0                       # deg / s on the sky (east, north)
+    for dd in (0.0, -1.3):
+        for i in range(6, 20, 2):
+            t = i * TINT
+            evs.append(dict(id=k, t_s=t, ra=98.0 + v[0] * t / math.cos(math.radians(14.0)), dec=14.0 + dd + v[1] * t,
+                            snr=8 + rng.random())); k += 1
+    for i in range(5):                                       # same source at several times: not moving
+        evs.append(dict(id=k, t_s=i * 3 * TINT, ra=93.27, dec=17.98, snr=9.0)); k += 1
+    for i in range(6):                                       # scattered
+        evs.append(dict(id=k, t_s=rng.integers(0, 24) * TINT, ra=95 + 4 * rng.random(), dec=13 + 5 * rng.random(),
+                        snr=7.5)); k += 1
+    tr = G.find_tracks(evs)
+    assert set(tr) == set(range(14))
+    assert len({tr[i]["track"] for i in range(14)}) == 2
+    assert all(abs(t["v_deg_min"] - 0.549) < 0.02 and 25 < t["pa_deg"] < 40 for t in tr.values())
+    assert G.find_tracks(evs[14:]) == {}

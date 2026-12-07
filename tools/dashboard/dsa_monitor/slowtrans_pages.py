@@ -25,7 +25,8 @@ Routes
 No auto-vetoes (user decision 2026-12-07): every event is a normal candidate; the per-event annotations "nvss"
 (nearest NVSS source), "near_bright" (a > 3 Jy apparent source within 15') and "arm" (the event lies on the
 cross-shaped PSF arm of a > 0.3 Jy apparent source of its chunk; computed here from chunk.json bright_sources so
-older events get it too) are shown so the user can judge variable known sources and bright-source residuals. Only test injections (candidate.injection=1) are hidden by default.
+older events get it too) and "track" (the event is one of >= 4 events of its chunk on a straight constant-velocity
+line: satellites and their grating-lobe ghosts; group.find_tracks, computed here) are shown so the user can judge variable known sources and bright-source residuals. Only test injections (candidate.injection=1) are hidden by default.
 
 POSTs require a JSON body (a cross-site HTML form cannot send one without a CORS preflight). The DB is opened per
 request (WAL; every write is one short transaction).
@@ -370,6 +371,46 @@ def event_arm(stamp: Optional[str], ra: Any, dec: Any, ev: Optional[dict] = None
         return (ev or {}).get("bright_arm")
 
 
+_TRACK_CACHE: dict = {}
+
+
+def chunk_tracks(stamp: Optional[str]) -> dict:
+    """group.find_tracks over a chunk's events (moving sources: satellites and their grating-lobe ghosts),
+    {event_id: {track, n, v_deg_min, pa_deg}}, cached per stamp once the chunk is ingested."""
+    if not stamp:
+        return {}
+    if stamp not in _TRACK_CACHE:
+        with _db() as con:
+            rows = db.rows(con, "SELECT event_id, utc_peak, ra, dec, snr FROM event WHERE stamp=?", (stamp,))
+            done = db.rows(con, "SELECT status FROM chunk WHERE stamp=?", (stamp,))
+        evs = []
+        for r in rows:
+            try:
+                evs.append(dict(id=r["event_id"], t_s=common.parse_utc(r["utc_peak"]).timestamp(),
+                                ra=float(r["ra"]), dec=float(r["dec"]), snr=float(r["snr"])))
+            except (TypeError, ValueError):
+                continue
+        try:
+            tr = group.find_tracks(evs)
+        except Exception:                                  # annotation only: never break a page
+            LOG.exception("track annotation failed for %s", stamp)
+            tr = {}
+        if not (done and done[0]["status"] == "done"):
+            return tr                                      # not final yet: do not cache
+        if len(_TRACK_CACHE) > 2000:
+            _TRACK_CACHE.clear()
+        _TRACK_CACHE[stamp] = tr
+    return _TRACK_CACHE[stamp]
+
+
+def track_text(t: Any) -> Optional[str]:
+    """'moving: one of 8 events on a 0.57°/min track (PA 33°), satellite-like'."""
+    if not isinstance(t, dict) or not t:
+        return None
+    return (f"moving: one of {t.get('n')} events on a {fmt(t.get('v_deg_min'), '.2f')}°/min track "
+            f"(PA {fmt(t.get('pa_deg'), '.0f')}°), satellite-like")
+
+
 def arm_text(a: Any) -> Optional[str]:
     """'on N-S PSF arm of J054046+172839 (0.71 Jy app., 0.75° along, 2.1′ off)' / 'on J0540+1728 itself'."""
     if not isinstance(a, dict) or not a:
@@ -403,6 +444,7 @@ def event_view(e: dict) -> dict:
                 injection=bool(e["injection"]), n_det=ev.get("n_det", len(ev.get("members") or [])),
                 nvss=nvss_text(ev.get("nvss")), near_bright=bright_text(ev.get("near_bright")),
                 arm=arm_text(event_arm(e["stamp"], e["ra"], e["dec"], ev)),
+                track=track_text(chunk_tracks(e["stamp"]).get(e["event_id"])),
                 members=_member_rows(ev), imgs=imgs, extra=extra, snr_v=_num(e["snr"]))
 
 
@@ -635,7 +677,8 @@ def chunk_page(key: str):
     for e in evs:
         e["utc"] = fmt_utc(e["utc_peak"])
         ej = _jd(e.pop("event_json", None))
-        e["notes"] = "; ".join(x for x in (nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
+        e["notes"] = "; ".join(x for x in (track_text(chunk_tracks(stamp).get(e["event_id"])),
+                                           nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
                                            arm_text(event_arm(stamp, e.get("ra"), e.get("dec"), ej))) if x)
         e["url"] = url_for("slowtrans.cand_page", ref=str(e["cand_id"])) if e["cand_id"] else None
     files = []
