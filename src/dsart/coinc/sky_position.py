@@ -18,7 +18,7 @@ at the annulus edge (2.9 deg) in Dec (tests/test_sky_position.py pins the number
 Here: (optional empirical correction) -> instrument -> true SIN (exact root of the
 quadratic) -> exact SIN deprojection about ``(LST_apparent, dec0)`` (apparent, TETE) ->
 ICRS. ``correct=True`` first subtracts the B1933+16-measured constant offset
-(``psr.astrometry.L_CORR_RAD`` / ``M_CORR_RAD``: -1.22 / -2.15 px, i.e. 55" / 97") that
+(``psr.astrometry.L_CORR_RAD`` / ``M_CORR_RAD``: -1.18 / -1.91 px, i.e. 53" / 86") that
 ``radec_to_c1_lm(correct=True)`` adds; it is OFF by default (a measured, pointing- and
 calibration-dependent constant, not geometry).
 

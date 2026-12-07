@@ -59,17 +59,31 @@ N_GRID: int = 256
 CELL_RAD: float = 2.181661564992912e-4
 
 #: Empirical constant offsets ADDED to the model (l, m) (instrument frame),
-#: measured 2026-12-04 from 2343 B1933+16 single-pulse C2 detections
-#: (2026-11-27..12-04, pointing dec +16.2734; docs/x2/psrfold/P0.md section 1):
-#: measured - model = -1.22 px in l (std 0.31 px, flat in hour angle /
-#: across the field, stable day to day to 0.1 px) and -2.15 px in m (sub-pixel
-#: fit to the row 131 -> 132 transition of the curved track; nearest-pixel
-#: median -2.04). Equivalent to 3.8 s of time in l, so it may be a label-time
+#: measured on B1933+16 single-pulse C2 detections at pointing dec +16.2734
+#: (docs/x2/psrfold/P0.md section 1).
+#:
+#: * 2026-12-04 (2343 detections 11-27..12-04, op-point ``2x-gridded-ns4-cint4``):
+#:   -1.22 px in l (std 0.31 px, flat in hour angle / across the field, stable
+#:   day to day to 0.1 px) and -2.15 px in m (sub-pixel fit to the row 131 -> 132
+#:   transition of the curved track; nearest-pixel median -2.04).
+#: * 2026-12-07 (current): the 12-05 KB + ring deploy (op-point
+#:   ``2x-baselines-ns4-cint4``: per-baseline values gridded on the search node)
+#:   moved the image of B1933+16 by +0.24 px in m and +0.04 px in l. Sub-pixel
+#:   maximum-likelihood fit of 2180 integer C2 positions against the model
+#:   track: m +0.245 (12-05) / +0.240 (12-06) vs +0.005 on 12-02/03 with the
+#:   old constants; l +0.045 / +0.040 vs -0.005. Confirmed directly by a
+#:   position-grid fold of a 12-06 raw window with the live KB 1.75 value map:
+#:   beam peak (+0.32, +0.02) px (row, col) from the old model, S/N there 0.80
+#:   of the peak. Hence -1.18 / -1.91 (residual hour-angle tilt +-0.07 px in m).
+#:
+#: The l offset is equivalent to ~3.7 s of time, so it may be a label-time
 #: offset rather than astrometry -- the tap uses the same MjdClock labels as
 #: C1, so the correction applies to it unchanged either way. Re-measure after
-#: a re-pointing or a new calibration (these are not geometric constants).
-L_CORR_PX: float = -1.22
-M_CORR_PX: float = -2.15
+#: a re-pointing, a new calibration or an imaging / op-point change (these are
+#: not geometric constants). The tap beam is ~1.5 px FWHM in m: a 0.25 px error
+#: costs ~8 % S/N.
+L_CORR_PX: float = -1.18
+M_CORR_PX: float = -1.91
 L_CORR_RAD: float = L_CORR_PX * CELL_RAD
 M_CORR_RAD: float = M_CORR_PX * CELL_RAD
 
