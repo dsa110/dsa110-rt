@@ -79,6 +79,16 @@ imaging:
   peel_antenna_above_jy: 2.0      # antenna-based peel terms for peeled sources this bright; null = off
   drift_model: true          # MODEL_DATA(t) = predict(deep model x pb(r_t)/mean_t pb(r_t)): the sky drifts 1.29 deg per
                              # chunk through the fixed beam; a static model leaves ramps that fire the step statistic
+  drift_beam:                # beam profile + centre of the drifting model (user decision 2026-12-07: "try the beam-model
+                             # fix first"). Fitted to the within-chunk curvature of 6624 line-removed light curves of
+                             # isolated unpeeled NVSS sources (133 chunks 06:58-20:27): the 3.4 deg Gaussian left a
+                             # curvature of -0.011..+0.036 of the source flux at 2-3 deg (-> a cusp at every chunk
+                             # boundary); this profile leaves <= 0.005 and gains chi2 2491 (held-out halves 1130/1342).
+                             # exp(-4 ln2 (x/fwhm)^2 - quartic x^4), x = r f/1405 MHz. null keys = the plain Gaussian.
+    fwhm_deg_at_1405: 3.484
+    quartic_per_deg4: 0.0022
+    offset_ra_deg: -0.059      # beam centre west of the phase centre on the sky (~15 s of drift); stable in 3 day-parts
+    offset_dec_deg: 0.0        # fitted +0.19 but unstable (+0.21/+0.38/-0.12 by day-part) and worth only chi2 26: off
   peel_k: 8
   peel_min_app_jy: 0.3
   peel_pos_terms_above_jy: 2.0

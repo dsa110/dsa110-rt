@@ -120,7 +120,19 @@ real detector (7 passes; ~700 injections at ideal S/N 10, scored in both passes 
 
 (The 5 detections are the 09:02 test injection, kept at 7.6σ by both, plus for joint one 7.2σ boundary step.)
 A quadratic term or fitting only the 11 carried planes was no better; harder clipping (3 passes at 2.5σ) gave 25
-detections.
+detections. A look-ahead fit over chunks N−1, N, N+1 (a half-chunk sliding window at the detrend stage, one chunk of
+latency) recovered 0.99 vs 0.98 of 580 injections but made 40 detections vs 4 on the same cubes: rejected.
+
+Boundary cusps (measured 2026-12-07 ~20:15). With joint, ~60 % of events still peaked within planes −3..+2 of a
+boundary (25 % if uniform), nearly all step/step_off. Cause: a jump is absorbed by J, a change of CURVATURE is not.
+The line-removed residual at the hottest pixels is a parabola in every chunk (mean |r| 1.24 at the chunk ends, 0.81
+at planes 4–5 and 18–19 = the roots of P2), so adjacent chunks meet in a cusp. A fit of the drift model's beam to
+6624 light curves of isolated unpeeled NVSS sources (133 cubes) showed the 3.4° Gaussian leaves a curvature of
+−0.011 to +0.036 of the source flux at 2–3° from the beam centre (E–W asymmetric). `imaging.drift_beam` (exp(−4 ln2
+(x/3.484)² − 0.0022 x⁴), x = r f/1405 MHz, centre 0.059° west) leaves ≤ 0.005 (χ² −2491; held-out halves −1130 /
+−1342). Peeled sources are unaffected (peel fits a free amplitude per integration and sub-band). If the boundary
+excess survives this, the fallback is overlapping imaging windows (each chunk imaged with the previous chunk's last
+11 integrations, ~1.46x imaging), so every boundary test sits inside one consistently modelled window.
 
 Within a chunk: (1) simultaneous detections within `sidelobe_merge_arcmin` → keep brightest (PSF sidelobes); (2)
 same position (< `same_pos_arcmin`) at any time/width/statistic → one EVENT whose members list every detection.

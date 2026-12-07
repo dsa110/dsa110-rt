@@ -131,6 +131,26 @@ def pb_gauss(r_deg, freq_hz=1.405e9, fwhm_at_1405=3.4):
     return np.exp(-4.0 * math.log(2.0) * (np.asarray(r_deg, float) / fwhm) ** 2)
 
 
+def pb_drift(r_deg, freq_hz=1.405e9, fwhm_at_1405=3.4, quartic_per_deg4=0.0):
+    """Beam profile of the drifting model: exp(-4 ln2 (x/FWHM)^2 - b x^4) with x = r f / 1405 MHz (the whole profile
+    scales as 1/f). b = 0 is pb_gauss. Fitted 2026-12-07 to the within-chunk curvature of 6624 light curves of
+    isolated NVSS sources (imaging.drift_beam in configs/slowtrans.yaml)."""
+    x = np.asarray(r_deg, float) * (np.asarray(freq_hz, float) / 1.405e9)
+    return np.exp(-4.0 * math.log(2.0) * (x / float(fwhm_at_1405)) ** 2 - float(quartic_per_deg4) * x ** 4)
+
+
+def drift_beam_params(im: dict) -> dict:
+    """imaging.drift_beam (fwhm_deg_at_1405, quartic_per_deg4, offset_ra_deg, offset_dec_deg), each defaulting to
+    the plain Gaussian (pb_fwhm_deg_at_1405, 0, 0, 0) when the block or a key is absent or null."""
+    db = im.get("drift_beam") or {}
+    def num(k, d):
+        v = db.get(k)
+        return float(d if v is None else v)
+    return dict(fwhm_deg_at_1405=num("fwhm_deg_at_1405", im.get("pb_fwhm_deg_at_1405", 3.4)),
+                quartic_per_deg4=num("quartic_per_deg4", 0.0), offset_ra_deg=num("offset_ra_deg", 0.0),
+                offset_dec_deg=num("offset_dec_deg", 0.0))
+
+
 def meridian_radec(mjd: float, dec_deg: float) -> tuple[float, float]:
     """J2000 (ra, dec) deg of HA=0 at the given declination and time, OVRO. Approximate (~arcmin: no
     nutation/aberration care); fine for Sun checks and bookkeeping. The h20 writer derives the exact phase centre

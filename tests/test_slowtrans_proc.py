@@ -305,6 +305,59 @@ def test_drift_gains_ramp_and_normalisation():
     assert np.all(g[:, 4] == 1.0)                                           # beyond 4.5 deg: no correction
 
 
+def test_drift_beam_params_default_to_the_gaussian():
+    from dsart.slowtrans.common import drift_beam_params, pb_drift, pb_gauss
+    im = {"pb_fwhm_deg_at_1405": 3.4}
+    assert drift_beam_params(im) == dict(fwhm_deg_at_1405=3.4, quartic_per_deg4=0.0, offset_ra_deg=0.0, offset_dec_deg=0.0)
+    assert drift_beam_params(dict(im, drift_beam=dict(fwhm_deg_at_1405=None, quartic_per_deg4=0.002)))["fwhm_deg_at_1405"] == 3.4
+    r = np.linspace(0, 4, 9)
+    for f in (1.31e9, 1.405e9, 1.5e9):
+        assert np.allclose(pb_drift(r, f, 3.4, 0.0), pb_gauss(r, f, 3.4))
+    # the quartic term steepens the wings only, and the profile scales as 1/f
+    assert pb_drift(3.0, 1.405e9, 3.4, 0.002) < pb_gauss(3.0) and abs(pb_drift(0.3, 1.405e9, 3.4, 0.002) - pb_gauss(0.3)) < 1e-4
+    assert np.isclose(pb_drift(2.0, 1.5e9, 3.5, 0.002), pb_drift(2.0 * 1.5 / 1.405, 1.405e9, 3.5, 0.002))
+
+
+def test_drift_gains_fitted_beam_and_offset():
+    mid = 61381.25
+    mjd = mid + (np.arange(24) - 11.5) * TINT_S / 86400
+    ra0, dec0 = 42.0, 16.1
+    ra = np.array([42.0, 44.5, 39.5]); dec = np.full(3, 16.1)
+    gauss = imaging.drift_gains(ra, dec, mjd, mid, ra0, dec0)
+    same = imaging.drift_gains(ra, dec, mjd, mid, ra0, dec0, beam=dict(
+        fwhm_deg_at_1405=3.4, quartic_per_deg4=0.0, offset_ra_deg=0.0, offset_dec_deg=0.0))
+    assert np.allclose(gauss, same, atol=1e-6)
+    # a beam centre east of the phase centre (+RA): the centre source peaks EARLIER (the drifting beam reaches it sooner)
+    east = imaging.drift_gains(ra, dec, mjd, mid, ra0, dec0, beam=dict(
+        fwhm_deg_at_1405=3.4, quartic_per_deg4=0.0, offset_ra_deg=0.3, offset_dec_deg=0.0))
+    assert np.argmax(east[:, 0]) < np.argmax(gauss[:, 0]) and np.allclose(east.mean(axis=0), 1.0, atol=1e-5)
+    # the fitted quartic changes the within-chunk shape at 2.5 deg (what the drifting model removes), not just a scale
+    q = imaging.drift_gains(ra, dec, mjd, mid, ra0, dec0, beam=dict(
+        fwhm_deg_at_1405=3.484, quartic_per_deg4=0.0022, offset_ra_deg=0.0, offset_dec_deg=0.0))
+    assert np.max(np.abs(q[:, 1] - gauss[:, 1])) > 0.005 and np.allclose(q.mean(axis=0), 1.0, atol=1e-5)
+
+
+def test_drift_models_follow_the_configured_beam(tmp_path):
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    w = WCS(naxis=2); w.wcs.ctype = ["RA---SIN", "DEC--SIN"]; w.wcs.crval = [42.0, 16.1]
+    w.wcs.crpix = [51, 51]; w.wcs.cdelt = [-0.05, 0.05]
+    img = np.zeros((100, 100), np.float32); img[50, 10] = 1.0                       # one component ~2 deg east
+    path = str(tmp_path / "deep-model.fits"); fits.writeto(path, img, w.to_header())
+    mid = 61381.25
+    mjd = mid + (np.arange(24) - 11.5) * TINT_S / 86400
+    ra, de = w.pixel_to_world_values(10.0, 50.0)
+    out = {}
+    for name, db in (("g", None), ("f", dict(fwhm_deg_at_1405=3.484, quartic_per_deg4=0.0022, offset_ra_deg=-0.059))):
+        cfg = {"imaging": {"pb_fwhm_deg_at_1405": 3.4, "drift_beam": db}}
+        info = imaging.write_drift_models(path, str(tmp_path / name), mjd, mid, 42.0, 16.1, cfg)
+        out[name] = np.array([fits.getdata(str(tmp_path / f"{name}-t{t:04d}-model.fits"))[50, 10] for t in range(24)])
+        b = None if db is None else dict(imaging.drift_beam_params(cfg["imaging"]))
+        assert np.allclose(out[name], imaging.drift_gains(ra, de, mjd, mid, 42.0, 16.1, beam=b), atol=1e-5)
+        assert info["beam"]["fwhm_deg_at_1405"] == (3.4 if db is None else 3.484)
+    assert np.max(np.abs(out["f"] - out["g"])) > 1e-3
+
+
 def test_plane_time_check_fails_loudly_on_shift():
     from astropy.time import Time
     mjd_i = 61381.2345

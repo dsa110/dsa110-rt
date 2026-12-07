@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from .common import nvss_catalog, pb_gauss
+from .common import drift_beam_params, nvss_catalog, pb_drift, pb_gauss
 
 WSCLEAN = "/usr/bin/wsclean"
 AOFLAGGER = "/usr/bin/aoflagger"
@@ -218,16 +218,31 @@ SIDEREAL_DEG_PER_DAY = 360.9856
 DRIFT_R_MAX_DEG = 4.5          # beyond this the Gaussian beam is not a model of the response: no correction (g = 1)
 
 
+def beam_track(mjd, mjd_mid: float, ra0_deg: float, dec0_deg: float, beam: dict | None = None):
+    """Beam-centre (RA_t, Dec) along a chunk: (RA0 + 360.9856 deg/day (mjd_t - mjd_mid), Dec0), shifted by the
+    drift beam's measured offset (offset_ra_deg is on the sky, i.e. RA x cos Dec)."""
+    b = beam or {}
+    dra = float(b.get("offset_ra_deg", 0.0)) / max(math.cos(math.radians(dec0_deg)), 1e-6)
+    rab = (ra0_deg + dra + SIDEREAL_DEG_PER_DAY * (np.asarray(mjd, float) - mjd_mid)) % 360.0
+    return rab, dec0_deg + float(b.get("offset_dec_deg", 0.0))
+
+
+def _beam(r, freq_hz, fwhm_at_1405, beam):
+    if beam is None:
+        return pb_gauss(r, freq_hz, fwhm_at_1405)
+    return pb_drift(r, freq_hz, beam["fwhm_deg_at_1405"], beam["quartic_per_deg4"])
+
+
 def drift_gains(ra_deg, dec_deg, mjd, mjd_mid: float, ra0_deg: float, dec0_deg: float, freq_hz: float = 1.405e9,
-                fwhm_at_1405: float = 3.4, r_max: float = DRIFT_R_MAX_DEG) -> np.ndarray:
+                fwhm_at_1405: float = 3.4, r_max: float = DRIFT_R_MAX_DEG, beam: dict | None = None) -> np.ndarray:
     """g_t = pb(r_t) / mean_t pb(r_t) for sky positions (ra, dec) (any shape), with the beam centre drifting as
     (RA0 + 360.9856 deg/day (mjd_t - mjd_mid), Dec0): the dishes are fixed, the sky moves 1.29 deg per chunk.
+    beam (common.drift_beam_params) selects the fitted profile and centre offset; None = Gaussian fwhm_at_1405.
     Returns (T,) + shape float32; g = 1 where the mid-chunk separation exceeds r_max."""
     from .common import ang_sep_deg
     ra = np.asarray(ra_deg, float); de = np.asarray(dec_deg, float)
-    mjd = np.asarray(mjd, float)
-    rab = (ra0_deg + SIDEREAL_DEG_PER_DAY * (mjd - mjd_mid)) % 360.0
-    pb = np.array([pb_gauss(ang_sep_deg(ra, de, r, dec0_deg), freq_hz, fwhm_at_1405) for r in rab])
+    rab, decb = beam_track(mjd, mjd_mid, ra0_deg, dec0_deg, beam)
+    pb = np.array([_beam(ang_sep_deg(ra, de, r, decb), freq_hz, fwhm_at_1405, beam) for r in rab])
     g = pb / np.maximum(pb.mean(axis=0), 1e-12)
     g[:, ang_sep_deg(ra, de, ra0_deg, dec0_deg) > r_max] = 1.0
     return g.astype(np.float32)
@@ -275,13 +290,13 @@ def write_drift_models(deep_model: str, prefix: str, mjd, mjd_mid: float, ra0_de
     w = WCS(hdu.header).celestial
     ra, de = w.pixel_to_world_values(xx.astype(float), yy.astype(float))
     fw = float(cfg["imaging"]["pb_fwhm_deg_at_1405"])
+    beam = drift_beam_params(cfg["imaging"])     # fitted profile + centre offset (imaging.drift_beam)
     freqs = list(group_freqs) if group_freqs is not None and len(group_freqs) > 1 else [1.405e9]
-    # un-normalised pb_t(f) per group via drift_gains x its mean (drift_gains normalises per position)
     from .common import ang_sep_deg
     mjd = np.asarray(mjd, float)
-    rab = (ra0_deg + SIDEREAL_DEG_PER_DAY * (mjd - mjd_mid)) % 360.0
-    sep = np.array([ang_sep_deg(ra, de, r, dec0_deg) for r in rab])                       # (T, n)
-    pb = np.array([pb_gauss(sep, f, fw) for f in freqs])                                   # (C, T, n)
+    rab, decb = beam_track(mjd, mjd_mid, ra0_deg, dec0_deg, beam)
+    sep = np.array([ang_sep_deg(ra, de, r, decb) for r in rab])                            # (T, n)
+    pb = np.array([_beam(sep, f, fw, beam) for f in freqs])                                # (C, T, n)
     g = pb / np.maximum(pb.mean(axis=(0, 1)), 1e-12)
     g[:, :, ang_sep_deg(ra, de, ra0_deg, dec0_deg) > DRIFT_R_MAX_DEG] = 1.0
     g = g.astype(np.float32)
@@ -292,7 +307,7 @@ def write_drift_models(deep_model: str, prefix: str, mjd, mjd_mid: float, ra0_de
             fits.writeto(name, m.reshape(data.shape), hdu.header, overwrite=True)
     flux = np.abs(img[yy, xx])
     gw = (g.mean(axis=0) * flux).sum(axis=1) / max(flux.sum(), 1e-12)
-    return dict(n_comp=int(yy.size), model_jy=float(img[yy, xx].sum()), n_chan_groups=len(freqs),
+    return dict(n_comp=int(yy.size), model_jy=float(img[yy, xx].sum()), n_chan_groups=len(freqs), beam=beam,
                 g_fluxweighted_first_last=[float(gw[0]), float(gw[-1])],
                 g_range=[float(g.min()), float(g.max())] if g.size else [1.0, 1.0])
 
