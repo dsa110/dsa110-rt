@@ -1,0 +1,108 @@
+# Slow-transient imaging search on the slow-vis (calibration) correlator files.
+# Design / contracts: docs/slowtrans/DESIGN.md.  Read by dsart.slowtrans.common.load_config().
+# Every bundle records the sha1 of this file (config_hash) so products can be traced to the settings used.
+
+h23:
+  corr_dir: /dataz/dsa110/operations/correlator          # read-only input (deleted by delete_level1_data.py, mtime > 3.5 d)
+  root: /dataz/dsa110/operations/slowtrans                # MUST be on the same filesystem as corr_dir (hard-link saves)
+  db: /dataz/dsa110/operations/slowtrans/slowtrans.sqlite
+  products: /dataz/dsa110/operations/slowtrans/products   # <YYYY-MM-DD>/<stamp>/ bundles pulled back from h20
+  saved: /dataz/dsa110/operations/slowtrans/saved         # <cand name>/ hard-linked raw files + bundle copies
+  templates: /dataz/dsa110/operations/slowtrans/templates # <sig>/ MS templates built here (dsacalib), pushed to h20
+  cal_dir: /dataz/dsa110/operations/calibration           # dsacalib solutions <date>_<cal>_<cal>_bcal
+  python_cal: /home/ubuntu/anaconda3/envs/casa38/bin/python   # has dsacalib + casacore (feeder, template builds)
+  python_web: /home/ubuntu/anaconda3/envs/dsart_h23/bin/python
+  web_port: 5779
+
+h20:
+  host: lxd110h20.pro.pvt
+  root: /dataz/slowtrans
+  incoming: /dataz/slowtrans/incoming     # <stamp>/ 16 hdf5 + job.json (job.json written LAST, atomically)
+  work: /dataz/slowtrans/work             # <stamp>/ per-chunk MS + imaging scratch (deleted with raw)
+  cubes: /dataz/slowtrans/cubes           # <stamp>.npy residual cube + <stamp>.json (WCS header, times)
+  out: /dataz/slowtrans/out               # <YYYY-MM-DD>/<stamp>/ bundles; DONE marker written last
+  templates: /dataz/slowtrans/templates   # <sig>/ copied from h23
+  cal: /dataz/slowtrans/cal               # bcal tables copied from h23
+  state: /dataz/slowtrans/state           # control + claim files
+  code: /home/ubuntu/proj/slowtrans-rt    # rsync of this worktree's src/ + configs/ (PYTHONPATH=<code>/src)
+  python: /home/ubuntu/anaconda3/envs/casa38/bin/python
+  n_workers: 2
+  threads_per_worker: 12
+  cpu_affinity: "10-19 30-39 4-9 24-29"   # NUMA node 1 + part of node 0; etcd/influx keep cpus 0-3,20-23
+  nice: 10
+
+feeder:
+  poll_s: 30
+  min_file_age_s: 60          # newest file of a chunk must be this old
+  complete_wait_s: 240        # after the first file appears, wait this long for all 16 sub-bands
+  min_subbands: 12            # process with >= this many (recorded); fewer -> status 'incomplete'
+  backfill_minutes: 15        # on Start, only chunks newer than this are queued
+  max_queue: 6                # chunks sent to h20 but not done; above this the oldest queued are dropped ('lag')
+  pointing_settle_tol_deg: 0.05   # pointing Dec must agree with the previous chunk to count as settled
+
+calibration:
+  # bcal = full complex gain (delay+bandpass+amp); apply it ALONE (kcal+bcal double-applies the delay).
+  sefd_calibrators: []        # filled from the SEFD-monitoring set (see DESIGN.md §cal); empty = any calibrator
+  max_flag_frac: 0.35         # reject a bcal with more flagged solutions than this
+  min_good_ants: 60
+  min_age_s: 300              # ignore solutions younger than this (may still be being written)
+  warn_dec_offset_deg: 2.0    # UI warning when the calibrator Dec differs from the pointing Dec by more
+
+imaging:
+  minuv_m: 50.0               # |uv| < 50 m flagged per integration by the writer
+  size: 1200
+  scale_asec: 20
+  weight: "briggs 0"
+  deep_niter: 100000
+  deep_auto_threshold: 3
+  deep_mgain: 0.8
+  mask_smin_app_jy: 0.002     # NVSS clean-mask discs for sources with apparent (image-unit) flux >= this
+  mask_radius_arcmin: [1.5, 3.0]   # < 1 Jy, >= 1 Jy
+  aoflagger: true
+  peel_k: 8
+  peel_min_app_jy: 0.3
+  peel_pos_terms_above_jy: 2.0
+  selfcal_above_app_jy: 5.0   # phase-only selfcal per integration when a source this bright (apparent) is in the beam
+  fluxscale_default: 0.46     # image units / NVSS when the per-chunk bootstrap has < 8 sources
+  pb_fwhm_deg_at_1405: 3.4    # measured Gaussian beam; FWHM scales as 1/f
+  search_radius_deg: 3.1      # 10 % power point
+  ateam:                      # out-of-field bright sources added to the peel list when their sidelobe response matters
+    - {name: TauA, ra: 83.63308, dec: 22.01450, jy: 700}
+    - {name: CygA, ra: 299.86815, dec: 40.73392, jy: 1590}
+    - {name: CasA, ra: 350.85000, dec: 58.81500, jy: 1800}
+    - {name: VirA, ra: 187.70593, dec: 12.39112, jy: 210}
+  sidelobe_level: 0.007       # assumed first-sidelobe response 4.5-7 deg from the beam centre
+
+search:
+  tint_s: 12.885
+  windows: [1, 2, 4]          # integrations
+  statistics: [sym, step]     # sym: S(t) - (S(t-w)+S(t+w))/2 ; step: S(t) - S(t-w) (both signs, see DESIGN)
+  carry_ints: 11              # residual images carried from the previous chunk (3*max(w)-1)
+  nsig: 7.0                   # local sigma (40-px block MAD)
+  min_true_mjy: 30.0          # beam- and flux-scale-corrected floor
+  sun_avoid_deg: 15.0         # chunks with the Sun closer than this to the pointing centre are not searched
+  nvss_veto_arcmin: [3, 6, 15]      # NVSS > 40 mJy / > 1 Jy / > 5 Jy: detections within are auto-vetoed ('nvss')
+  stripe_veto_app_jy: 3.0     # +/-3' EW/NS cross through sources brighter than this (apparent): veto 'stripe'
+  sidelobe_merge_arcmin: 20   # simultaneous detections within this -> one event (brightest)
+  same_pos_arcmin: 3          # same position within a chunk -> one event; across chunks -> one candidate
+  group_gap_s: 120            # cross-chunk grouping: time gap allowed between events of one candidate
+  max_events_per_window: 5    # more -> veto 'multiplicity' for that window (RFI)
+  elongation_max: 2.5         # peak axis ratio vs the PSF; above -> veto 'elongated'
+
+products:
+  outriggers: true            # core+outrigger before/during/after cutouts (tclean) for non-vetoed events
+  spectra_bin_ch: 8           # on/off spectra channel binning (768 -> 96)
+  n_subbands: 16
+
+retention:
+  h20_raw_hours: 2            # incoming/<stamp> + work/<stamp> MS
+  h20_cube_hours: 48
+  h20_bundle_days: 7          # bundles are also pulled to h23 (kept indefinitely there)
+  save_warn_gb: 200
+
+injection:
+  enabled: true
+  every_n_chunks: 12          # ~hourly
+  s_true_mjy: [20, 100]
+  nint: [1, 12]
+  r_max_deg: 2.5

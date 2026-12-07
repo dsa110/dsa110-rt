@@ -1,0 +1,171 @@
+# Slow-transient imaging search — design and contracts
+
+Plan: `scratch/slowtrans/DSA110_slow_transient_plan_v2.pdf` (workspace). Prototype scripts that this package
+productionises: `/home/ubuntu/vikram/dev/scratch/slowtrans/*.py` (fastvis, ms_writer, nvss_mask, peel_lite,
+detect, products, cutout, inject_corr, selfcal_test, run_chunk.sh, masktest.sh). Config: `configs/slowtrans.yaml`.
+
+Search 13 / 26 / 52-s windows (1 / 2 / 4 integrations of 12.885 s) in model-subtracted per-integration images of the
+core baselines (|uv| > 50 m) of every 5.15-min slow-vis chunk, as the chunks arrive. Stokes I only.
+
+## Hosts and flow
+
+```
+h23  correlator/*.hdf5 ──(feeder: discover, Sun check, pick bcal, rsync)──► h20 incoming/<key>/ + job.json
+h20  worker x2: write MS ─ AOFlagger ─ NVSS-masked CLEAN ─ (selfcal) ─ peel-lite ─ residual images ─ carry ─
+     detect ─ group ─ products ─► out/<date>/<key>/ (chunk.json, events.json, PNGs, npz, DONE)
+h23  feeder pulls bundles ─► products/<date>/<key>/ ─► db.ingest_bundle ─► SQLite ─► web tab (port 5779 / dsa_monitor)
+```
+
+`<key>` = `common.stamp_key(stamp)` e.g. `2026-12-07T060152`; `stamp` = ISO `2026-12-07T06:01:52` = the earliest
+sub-band file stamp of the chunk (`common.group_chunks`).
+
+Control is MANUAL: the web page has Start / Stop. `db.pipeline_state()` is read by the feeder every poll; when
+`stopped`, no new chunks are sent (in-flight chunks finish and are ingested). On Start, chunks newer than
+`feeder.backfill_minutes` are queued. No SNAP-restart awareness (user decision 2026-12-07).
+
+## Components and file ownership (one owner per file)
+
+| File | Owner | Runs on |
+|---|---|---|
+| `configs/slowtrans.yaml`, `src/dsart/slowtrans/common.py`, `db.py`, `template.py`, this doc | lead | both |
+| `src/dsart/slowtrans/msprep.py` (writer), `imaging.py`, `peel.py`, `selfcal.py`, `carry.py`, `inject.py`, `worker.py`, `systemd/dsart_slowtrans_worker.service`, `tools/ops/slowtrans_deploy_h20.sh` | proc agent | h20 |
+| `src/dsart/slowtrans/detect.py`, `group.py`, `products.py`, `spectra.py`, `cutouts.py` | detect agent | h20 |
+| `src/dsart/slowtrans/feeder.py`, `calsel.py`, `systemd/dsart_slowtrans_feeder.service` | feeder agent | h23 |
+| `tools/dashboard/dsa_monitor/slowtrans_pages.py`, `slowtrans_app.py`, `templates/slowtrans*.html`, `src/dsart/slowtrans/saving.py`, `systemd/dsart_slowtrans_web.service`, the nav-tab line in `templates/base.html` | web agent | h23 |
+| `tests/test_slowtrans_*.py` | each owner for its own modules | |
+
+Agents do NOT commit; the lead commits. Do not edit files you do not own: ask the lead (SendMessage to main).
+
+## Environments
+
+* h23: `/home/ubuntu/anaconda3/envs/casa38/bin/python` (dsacalib, casatools, casacore, h5py, astropy, etcd3) for the
+  feeder; `/home/ubuntu/anaconda3/envs/dsart_h23/bin/python` (Flask) for the web app. wsclean 2.5 at /usr/bin.
+* h20 (`ssh lxd110h20.pro.pvt`, Ubuntu 18.04, 40 threads, also runs etcd + InfluxDB: be gentle): 
+  `/home/ubuntu/anaconda3/envs/casa38/bin/python` (casatools, casatasks, casacore 3.4, h5py, astropy 5.0, scipy,
+  matplotlib, yaml; NO dsacalib, NO flask). Do NOT pip/conda install into casa38 (etcd2db bridge uses it); if a
+  package is missing, tell the lead. wsclean 2.5 + aoflagger 2.10 from apt at /usr/bin. Code is rsynced to
+  `/home/ubuntu/proj/slowtrans-rt` (`src/` on PYTHONPATH, `configs/`); set `DSART_SLOWTRANS_CONFIG` and
+  `DSART_SLOWTRANS_NVSS_DIR=/dataz/slowtrans/nvss`. Always `export MKL_INTERFACE_LAYER=GNU,LP64`; no `set -u`.
+
+## h20 inputs (written by the feeder)
+
+`/dataz/slowtrans/incoming/<key>/` holds the chunk's `*_sbNN.hdf5` files and, written LAST via rename,
+`job.json`:
+
+```json
+{"stamp": "2026-12-07T06:01:52", "key": "2026-12-07T060152", "files": ["2026-12-07T06:01:52_sb00.hdf5", ...],
+ "n_subbands": 16, "bcal": "2026-12-06_2253+161_2253+161_bcal", "bcal_dec_deg": 16.15,
+ "template_sig": "08437d81da", "dec_pointing_deg": 16.25, "sun_sep_deg": 92.1,
+ "prev_stamp": "2026-12-07T05:56:43" | null,
+ "injection": null | {"id": "inj_2026-12-07T060152", "ra": 123.4, "dec": 16.9, "s_true_mjy": 55.0, "t0": 7, "nint": 3},
+ "config_hash": "abc123", "queued_utc": "..."}
+```
+
+* bcal tables: `/dataz/slowtrans/cal/<bcal name>/` (CASA table dir copied from h23 `calibration.cal_dir`).
+* templates: `/dataz/slowtrans/templates/<sig>/{core.ms, all.ms, antpos_itrf.npy, signature.json}` built on h23
+  by `template.build()` (dsacalib) — cross-correlations only, NO uv cut, columns DATA/FLAG/WEIGHT/... (no MODEL /
+  CORRECTED). `antpos_itrf.npy[a]` is the ITRF position of uvh5 antenna number `a` (as `fastvis._itrf_positions`).
+  The writer flags |uv| < `imaging.minuv_m` per row & integration, so templates survive Dec changes. A chunk whose
+  signature differs from every template waits until the feeder builds one (~10 min).
+* NVSS: `/dataz/slowtrans/nvss/nvss_min{40,100}mJy_260201873_1652483594.npz` (copied from h23 sky_monitor).
+
+## Worker (h20)
+
+Claim: atomically rename `incoming/<key>/job.json` → `job.claimed.<host>.<pid>`; process oldest first. Per chunk a
+fresh MS `work/<key>/core.ms` (copy of the template; kept with the raw for `retention.h20_raw_hours` so spectra /
+cutouts of events detected in the NEXT chunk's carry region can still read it). Steps & budget (12 threads):
+write 35 s, AOFlagger 12 s, NVSS mask + deep CLEAN 107 s, selfcal (bright fields only) ~140 s, peel 45-75 s, residual
+images 35 s, carry + detect + products < 60 s. Phase centre = HADEC(0, pt_dec) at chunk mid → J2000 via casatools
+measures. DATA holds bcal-calibrated visibilities (MS convention: conj(uvh5), −uvw); MODEL_DATA = deep-CLEAN model +
+peel fits; residual = DATA − MODEL_DATA (or CORRECTED_DATA − MODEL_DATA after selfcal: record `data_column`).
+
+Residual cube: `cubes/<key>.npy` float32 (24, 1200, 1200), Jy/beam image units, plus `cubes/<key>.json` with the FITS
+header of the residual images (WCS, SIN, 20″ px) and per-integration mid-times (MJD). Retained 48 h.
+
+Carry: before detection, the last `search.carry_ints` (11) integrations of the PREVIOUS chunk's cube are reprojected
+onto this chunk's grid (image-plane, bilinear via WCS; pixels outside the previous footprint = NaN). If the previous
+chunk is still processing, wait up to 10 min, else proceed without carry (record). A triplet/step test covering
+indices [a, b) of the combined cube (carry first) is evaluated only if b − 1 ≥ n_carry (it touches new data) and
+a ≥ 0, so every window position is tested exactly once across the chunk boundary.
+
+Injection (job.injection non-null): after writing the MS and before flagging, add a point source of apparent flux
+`s_true_mjy/1e3 × pb(r) × fluxscale_default` to DATA for integrations [t0, t0+nint) (raw files untouched).
+
+## Detection, grouping, vetoes (detect agent)
+
+Statistics per window w ∈ {1,2,4}: `sym` D = S_w(t) − ½[S_w(t−w) + S_w(t+w)]; `step` = S_w(t) − S_w(t−w), both signs
+(a negative step is a source that switched OFF: its bright side is the earlier window, report that). Local σ =
+1.4826 × MAD in 40-px blocks (interpolated), floor = global MAD. Detection: local peak (9-px max filter) with
+value > nsig·σ AND beam-corrected flux ≥ `min_true_mjy`, r ≤ `search_radius_deg`. Flux: s_true = s_app /
+fluxscale / pb(r); per-chunk fluxscale from the deep image vs NVSS (≥ 8 sources) else 0.46.
+
+Within a chunk: (1) simultaneous detections within `sidelobe_merge_arcmin` → keep brightest (PSF sidelobes); (2)
+same position (< `same_pos_arcmin`) at any time/width/statistic → one EVENT whose members list every detection.
+Event flux & duration from the light curve at the peak pixel over the contiguous span ≥ 50 % of the in-window peak
+(fixes S/2 step-halving of long events). Across chunks the DB groups events into CANDIDATES (db.ingest_event: same
+position < 3′ and time gap ≤ 120 s), named after the max-S/N event: `ST<YYMMDD>_<HHMMSS>_J<HHMM><±DDMM>`
+(`common.cand_name`, time = centre of the peak window, RA/Dec truncated).
+
+Auto-vetoes (event kept, listed under 'vetoed'): `nvss` (within 3′/6′/15′ of NVSS > 40 mJy / > 1 Jy / > 5 Jy),
+`stripe` (±3′ EW/NS cross through sources > 3 Jy apparent), `multiplicity` (> 5 events in one window: RFI),
+`elongated` (axis ratio vs PSF > 2.5), `edge` (in carried NaN region), `injection` is a flag not a veto.
+Chunks with the Sun < 15° from the pointing centre are not processed (feeder: status `skipped_sun`).
+
+## Bundle (h20 `out/<YYYY-MM-DD>/<key>/`, pulled to h23 `products/<YYYY-MM-DD>/<key>/`)
+
+`DONE` is written last. `chunk.json`:
+
+```json
+{"stamp": "...", "key": "...", "status": "done"|"failed", "error": null, "config_hash": "...", "worker": "h20/1",
+ "started_utc": "...", "finished_utc": "...", "n_subbands": 16, "ntimes": 24, "data_column": "DATA",
+ "pointing": {"dec_deg": 16.25, "ra0_deg": 91.2, "dec0_deg": 16.21}, "mjd_start": 61381.25, "mjd_mid": ...,
+ "bcal": "...", "bcal_dec_deg": 16.15, "template_sig": "...", "sun_sep_deg": 92.1, "flag_frac": 0.035,
+ "fluxscale": {"value": 0.46, "n_src": 22, "used_default": false},
+ "bright_sources": [{"name": "J2253+1608", "app_jy": 9.8, "r_deg": 0.5, "peeled": true}], "selfcal": false,
+ "sigma_mjy": {"1": 1.17, "2": 0.83, "4": 0.64}, "sigma_true_centre_mjy": {"1": 2.5, "2": 1.8, "4": 1.35},
+ "carry": {"from_stamp": "...", "n_ints": 11} | null, "n_detections": 3, "n_events": 1, "n_vetoed": 0,
+ "injection": null | {... job.injection ..., "recovered": true, "event_id": "..."},
+ "timings": {"write": 34, "aoflagger": 12, "deep": 107, "selfcal": 0, "peel": 50, "residual": 35, "detect": 8,
+             "products": 20, "total": 270}}
+```
+
+`events.json`: list of
+
+```json
+{"event_id": "2026-12-07T060152_0", "stamp": "2026-12-07T06:01:52", "name": "ST261207_060412_J0603+1615",
+ "utc_peak": "2026-12-07T06:04:12", "utc_start": "...", "utc_end": "...", "ra": 90.9, "dec": 16.26,
+ "r_deg": 0.8, "pb": 0.85, "snr": 14.2, "s_app_mjy": 13.1, "s_true_mjy": 33.5, "duration_s": 51.5,
+ "window_s": 51.5, "stat": "sym", "windows_fired": [25.8, 51.5], "n_det": 4,
+ "members": [{"w": 4, "stat": "sym", "t": 10, "utc": "...", "snr": 14.2, "mjy": 13.1}, ...],
+ "nvss": {"name": "...", "sep_arcmin": 12.0, "flux_mjy": 45.0}, "vetoes": [], "injection": false,
+ "files": {"panels": "<event_id>_panels.png", "lc": "<event_id>_lc.png", "sblc": "<event_id>_sblc.png",
+           "spec": "<event_id>_spec.png", "npz": "<event_id>_diag.npz", "outriggers": true}}
+```
+
+Products per event: core before/during/after (+ during − ½(before+after)) 96-px cutouts from the cube; core+outrigger
+row via tclean on `all.ms` (written on demand from the raw) for non-vetoed events; beam-corrected light curve with
+the span shaded (carry included); **16-sub-band light curves** and **time-integrated on / off spectra** from the
+residual visibilities phase-rotated to the event position (Σ_bl w·Re[V_res e^{+2πi(ul+vm+w(n−1))/λ}]/Σw per channel
+and integration; on = event span, off = the before + after windows; channels binned by `spectra_bin_ch`; PB(f)
+corrected), all arrays in `<event_id>_diag.npz`. Vetoed events: panels + light curve only.
+
+## Bookkeeping (h23 SQLite, `db.py`)
+
+Tables `chunk`, `event`, `candidate`, `label_log`, `save`, `control` — see db.py. Labels: unreviewed / real / rfi /
+sidelobe / artefact / known_variable. Notes and labels are stored immediately (POST) with a timestamped history in
+`label_log`; the DB is backed up daily with the other dashboard annotations (cron to add).
+
+## Web (h23)
+
+Blueprint `slowtrans` (`tools/dashboard/dsa_monitor/slowtrans_pages.py`), served standalone on port 5779 by
+`slowtrans_app.py` (systemd --user `dsart_slowtrans_web.service`) until it is registered in dsa_monitor.
+`/slowtrans`: status bar (pipeline state + Start/Stop, current bcal + age + Dec warning, last chunk + lag, today's
+chunk counts by status, noise, injection recovery, saved GB) and the latest 10 non-vetoed, non-injection candidates
+as cards. `/slowtrans/search`: date range, S/N range, timescale checkboxes (13/26/52 s), cone (RA, Dec, radius;
+sexagesimal or deg), label, include vetoed / injections. `/slowtrans/cand/<id>`: full card + members + repeats.
+`/slowtrans/chunks`: recent chunk table. POST label / note / save / unsave / control.
+
+Save (`saving.py`): hard-link (`os.link`, same filesystem verified) the 16 sub-band files of every chunk the
+candidate spans plus one chunk either side into `saved/<name>/raw/`, copy the bundles, the bcal table and write
+`manifest.json`; the deletion deadline (`common.deletion_time`) is shown on each card; after it the button is
+disabled. Unsave removes only the saved directory's links. Never touch `corr_dir`.
