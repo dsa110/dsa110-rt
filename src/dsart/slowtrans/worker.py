@@ -242,7 +242,8 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
                 imaging.aoflagger(ms, threads, "DATA", os.path.join(wdir, "aoflagger.log"))
         chunk["flag_frac"] = round(_flag_frac(ms, float(cfg["imaging"]["minuv_m"])), 4)
         log(f"flagged fraction (|uv| >= {cfg['imaging']['minuv_m']} m) {chunk['flag_frac']:.3f}")
-        sources = peel.source_list(ra0, dec0, cfg)
+        sources = peel.source_list(ra0, dec0, cfg, half_span_deg=0.5 * ((mjd[-1] - mjd[0]) * 86400.0 + TINT_S)
+                                   * imaging.SIDEREAL_DEG_PER_DAY / 86400.0)
         sc_src = peel.needs_selfcal(sources, cfg)
         mask = os.path.join(wdir, "nvss_mask.fits")
         with T("mask"):

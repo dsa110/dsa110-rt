@@ -362,7 +362,9 @@ def event_arm(stamp: Optional[str], ra: Any, dec: Any, ev: Optional[dict] = None
         return (ev or {}).get("bright_arm")
     try:
         src = [b for b in chunk_bright(stamp) if _num(b.get("app_jy")) > group.BRIGHT_ARM_APP_JY]
-        return group.bright_arm(ra, dec, src) or group.near_bright(ra, dec, src, radius_arcmin=group.BRIGHT_ARM_PERP_ARCMIN)
+        return (group.bright_arm(ra, dec, src)
+                or group.near_bright(ra, dec, src, radius_arcmin=group.BRIGHT_ARM_PERP_ARCMIN)
+                or (ev or {}).get("bright_arm"))         # h20's own (NVSS-based) arm annotation
     except Exception:                                   # annotation only: never break a page
         LOG.exception("bright-arm annotation failed for %s", stamp)
         return (ev or {}).get("bright_arm")

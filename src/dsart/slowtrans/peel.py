@@ -43,25 +43,42 @@ def ateam_response(r_deg, cfg: dict):
     return np.where((r >= MAIN_BEAM_DEG) & (r <= SIDELOBE_MAX_DEG), float(im["sidelobe_level"]), g)
 
 
-def source_list(ra0_deg: float, dec0_deg: float, cfg: dict, max_report: int = 20) -> list:
+def _track_ra0(ra0_deg: float, half_span_deg: float, n: int = 7) -> list:
+    """Beam-centre RAs sampled along the chunk (the sky drifts through the fixed beam): ra0 alone when
+    half_span_deg <= 0."""
+    if not half_span_deg or half_span_deg <= 0:
+        return [ra0_deg]
+    return [ra0_deg + float(k) for k in np.linspace(-half_span_deg, half_span_deg, n)]
+
+
+def source_list(ra0_deg: float, dec0_deg: float, cfg: dict, max_report: int = 20, half_span_deg: float = 0.0) -> list:
     """Bright sources of the field, brightest first: dicts name, ra, dec, r_deg, app_jy, nvss_mjy, kind
     ('nvss'|'ateam'), peel (in the peel set), pos_terms, main_beam. The peel set = the peel_k brightest NVSS
     (>= 100 mJy catalogue) with app_jy > peel_min_app_jy and r < 8 deg, plus every A-team source whose response
-    exceeds peel_min_app_jy (not counted against peel_k)."""
+    exceeds peel_min_app_jy (not counted against peel_k).
+
+    r_deg is the separation at the chunk mid. With imaging.peel_select == "chunk_max" (and half_span_deg > 0, the
+    beam-centre drift from the chunk mid to either end) app_jy is the MAXIMUM apparent flux along the chunk, so a
+    source entering or leaving the beam is peeled: live 2026-12-07T085157 NVSS J055118+163641 (2.0 Jy) fell from
+    ~0.45 to ~0.12 Jy apparent across the chunk, was 0.19 Jy at the mid (< peel_min_app_jy) and left 6 step
+    events on its N-S PSF arm."""
     im = cfg["imaging"]
     smin = float(im["peel_min_app_jy"]); K = int(im["peel_k"]); pos_thr = float(im["peel_pos_terms_above_jy"])
     fw = float(im["pb_fwhm_deg_at_1405"])
+    track = _track_ra0(ra0_deg, half_span_deg if im.get("peel_select", "mid") == "chunk_max" else 0.0)
     out = []
     for a in im.get("ateam") or []:
         _, _, r = _sep_lm(a["ra"], a["dec"], ra0_deg, dec0_deg)
-        app = float(a["jy"]) * float(ateam_response(r, cfg))
+        app = max(float(a["jy"]) * float(ateam_response(_sep_lm(a["ra"], a["dec"], t, dec0_deg)[2], cfg))
+                  for t in track)
         if app > smin:
             out.append(dict(name=a["name"], ra=float(a["ra"]), dec=float(a["dec"]), r_deg=float(r), app_jy=app,
                             nvss_mjy=None, kind="ateam", peel=True, main_beam=bool(r < MAIN_BEAM_DEG),
                             pos_terms=bool(r < MAIN_BEAM_DEG and app > pos_thr)))
     nv = nvss_catalog(100)
     _, _, sep = _sep_lm(nv["ra_deg"], nv["dec_deg"], ra0_deg, dec0_deg)
-    app = nv["flux_mjy"] / 1e3 * pb_gauss(sep, 1.405e9, fw)
+    app = nv["flux_mjy"] / 1e3 * np.max([pb_gauss(_sep_lm(nv["ra_deg"], nv["dec_deg"], t, dec0_deg)[2], 1.405e9, fw)
+                                         for t in track], axis=0)
     cand = [i for i in np.argsort(-app) if app[i] > smin and sep[i] < NVSS_MAX_SEP_DEG]
     if out:   # drop NVSS components of peeled A-team sources
         keep = []
