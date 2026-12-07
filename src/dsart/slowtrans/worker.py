@@ -457,7 +457,14 @@ def recover_stale(cfg: dict, log) -> None:
             log(f"{key}: re-queued interrupted claim (attempt {job['attempts']})")
 
 
-def retention(cfg: dict, log) -> dict:
+def retention(cfg: dict, log, running=()) -> dict:
+    """Delete h20 raw/work dirs 2 h after the chunk's DONE (24 h without one), cubes after 48 h, bundles after 7 d.
+
+    A chunk is protected while it is running: `running` (keys the calling supervisor is processing) plus any key
+    whose claim file names a live worker pid on this host AND that has no DONE yet. Bug fixed 2026-12-07: the claim
+    file is named after the SUPERVISOR's pid (claim() runs in the supervisor), so without the DONE condition every
+    chunk claimed by the running supervisor looked live forever and nothing was deleted between supervisor restarts
+    (72 chunks, ~400 GB on h20 by 16:00)."""
     r = cfg["retention"]; h = cfg["h20"]; roots = safe_roots(cfg); now = time.time()
     if len(roots) != len(SAFE_SUBDIRS):
         log(f"retention disabled: h20 dirs are not {SAFE_PARENT}/{{{','.join(SAFE_SUBDIRS)}}}")
@@ -465,12 +472,15 @@ def retention(cfg: dict, log) -> dict:
     raw_s = float(r["h20_raw_hours"]) * 3600; cube_s = float(r["h20_cube_hours"]) * 3600
     bund_s = float(r["h20_bundle_days"]) * 86400; stale_s = 24 * 3600
     n = dict(raw=0, work=0, cubes=0, bundles=0)
-    live = set()
+    live = set(running or ())
     for c in glob.glob(os.path.join(h["incoming"], "*", "job.claimed.*")):
+        key = os.path.basename(os.path.dirname(c))
+        if os.path.exists(done_path(cfg, key)):
+            continue                     # finished: the claim file is history, its pid is the long-lived supervisor
         parts = os.path.basename(c).split(".")
         try:
             if parts[2] == HOST and _pid_is_worker(int(parts[3])):
-                live.add(os.path.basename(os.path.dirname(c)))
+                live.add(key)
         except (IndexError, ValueError):
             pass
 
@@ -587,7 +597,7 @@ def supervisor(cfg: dict, n_workers: int) -> None:
         if now - last_ret > RETENTION_EVERY_S:
             last_ret = now
             try:
-                retention(cfg, log)
+                retention(cfg, log, running={r["key"] for r in slots.values() if r})
             except Exception as e:
                 log(f"retention error: {type(e).__name__}: {e}")
         time.sleep(POLL_S)

@@ -4,6 +4,7 @@ Run on h23 with the casa38 python (numpy, astropy):
     PYTHONPATH=src /home/ubuntu/anaconda3/envs/casa38/bin/python -m pytest tests/test_slowtrans_proc.py -q
 """
 import json
+import time
 import os
 
 import numpy as np
@@ -167,6 +168,36 @@ def test_safe_rm_guards(tmp_path, monkeypatch):
     assert not link.exists() and (other / "keep").exists()        # the link goes, its target stays
     # roots that are not SAFE_PARENT/<sub> are never used
     assert worker.safe_roots({"h20": {s: str(tmp_path / s) for s in worker.SAFE_SUBDIRS}}) == []
+
+
+def test_retention_deletes_done_chunks_claimed_by_live_supervisor(tmp_path, monkeypatch):
+    """2026-12-07 bug: claims are named after the (always alive) supervisor pid, so every finished chunk looked
+    live and h20 incoming/ + work/ grew ~400 GB. Finished (DONE > 2 h) -> deleted; running / unfinished -> kept."""
+    parent = tmp_path / "slowtrans"
+    for s_ in worker.SAFE_SUBDIRS:
+        (parent / s_).mkdir(parents=True)
+    monkeypatch.setattr(worker, "SAFE_PARENT", str(parent))
+    cfg = {"h20": {s_: str(parent / s_) for s_ in worker.SAFE_SUBDIRS},
+           "retention": {"h20_raw_hours": 2, "h20_cube_hours": 48, "h20_bundle_days": 7}}
+    me = os.getpid()                                          # stands in for the live supervisor
+    monkeypatch.setattr(worker, "_pid_is_worker", lambda pid: pid == me)
+    old = time.time() - 3 * 3600
+    keys = {"done_old": "2026-12-07T084648", "done_new": "2026-12-07T155435", "running": "2026-12-07T160000",
+            "unfinished": "2026-12-07T160500"}
+    for name, k in keys.items():
+        for sub in ("incoming", "work"):
+            d = parent / sub / k; d.mkdir(); (d / "x.hdf5").write_text("x")
+        (parent / "incoming" / k / f"job.claimed.{worker.HOST}.{me}").write_text("{}")
+        if name.startswith("done"):
+            dn = parent / "out" / k[:10] / k; dn.mkdir(parents=True); (dn / "DONE").write_text("")
+            if name == "done_old":
+                os.utime(dn / "DONE", (old, old))
+    n = worker.retention(cfg, lambda m: None, running={keys["running"]})
+    assert n["raw"] == 1 and n["work"] == 1
+    assert not (parent / "incoming" / keys["done_old"]).exists() and not (parent / "work" / keys["done_old"]).exists()
+    for name in ("done_new", "running", "unfinished"):
+        assert (parent / "incoming" / keys[name]).exists() and (parent / "work" / keys[name]).exists(), name
+    assert (parent / "out" / "2026-12-07" / keys["done_old"] / "DONE").exists()     # bundles keep 7 days
 
 
 def test_queued_jobs_oldest_first(tmp_path, monkeypatch):
