@@ -508,3 +508,27 @@ def test_run_drops_event_missing_in_visibilities(tmp_path, no_nvss, monkeypatch)
     assert len(rj["events"]) == 1 and rj["events"][0]["checks"]["reasons"] == ["not_in_vis"]
     assert rj["events"][0]["injection"] and res["injection_recovered"] is False
     assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1) and res["n_events"] == 0
+    assert rj["events"][0]["checks"].get("exempt") is None
+
+
+def test_planet_near_jupiter_cand281():
+    """2026-12-07 cand ST261207_124740_J0956+1325 is Jupiter (CASA measures: 3"; astropy builtin GCRS: ~12")."""
+    from dsart.slowtrans.common import planet_positions
+    mjd = 61381.0 + (12 * 3600 + 47 * 60 + 40) / 86400.0          # 2026-12-07T12:47:40
+    p = G.planet_near(149.11026, 13.42864, mjd)
+    assert p is not None and p["name"] == "Jupiter" and p["sep_arcmin"] < 0.5
+    assert G.planet_near(149.11026 + 1.0, 13.42864, mjd) is None
+    names = {q["name"] for q in planet_positions(mjd)}
+    assert {"Moon", "Jupiter", "Saturn"} <= names
+
+
+def test_run_keeps_planet_event_failing_reject(tmp_path, no_nvss, monkeypatch):
+    """User decision 2026-12-07: planets are kept (labelled), even when they fail an auto-reject test."""
+    monkeypatch.setattr(P.SP, "cube_spectra", _fake_spectra(False))
+    monkeypatch.setattr(G, "planet_near", lambda ra, dec, mjd, r=5.0: dict(name="Jupiter", sep_arcmin=0.2))
+    cube, n_carry = _straddle_cube()
+    res = P.run(_ctx(tmp_path, cube, n_carry))
+    evs = json.load(open(tmp_path / "events.json"))
+    assert len(evs) == 1 and evs[0]["planet"]["name"] == "Jupiter"
+    assert evs[0]["checks"]["reasons"] == ["not_in_vis"] and evs[0]["checks"]["exempt"] == "planet"
+    assert res["n_vetoed"] == 0 and json.load(open(tmp_path / "rejected.json"))["events"] == []

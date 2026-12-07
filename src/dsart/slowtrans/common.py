@@ -6,6 +6,7 @@ Contracts are in docs/slowtrans/DESIGN.md.
 from __future__ import annotations
 
 import datetime as _dt
+import functools
 import glob
 import hashlib
 import math
@@ -157,6 +158,46 @@ def sun_sep_deg(ra_deg: float, dec_deg: float, mjd: float) -> float:
     tgt = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg, frame="icrs").transform_to(GCRS(obstime=t))
     return float(SkyCoord(sun.ra, sun.dec, frame=GCRS(obstime=t)).separation(
         SkyCoord(tgt.ra, tgt.dec, frame=GCRS(obstime=t))).deg)
+
+
+PLANETS = ("moon", "mercury", "venus", "mars", "jupiter", "saturn", "uranus", "neptune")
+PLANET_DISC_ARCMIN = {"moon": 16.5}          # disc radius added to the labelling radius (planets: < 0.5', ignored)
+
+
+def planet_positions(mjd: float) -> list[dict]:
+    """[{name, ra, dec, disc_arcmin}] of the Moon and planets seen from OVRO at mjd (cached per minute).
+
+    Uses get_body's GCRS (topocentric) RA/Dec DIRECTLY: transforming a solar-system body to ICRS moves the origin
+    to the barycentre and shifts Jupiter by ~10 deg (same family of pitfall as sun_sep_deg). GCRS axes are ICRS axes,
+    so the remaining difference from J2000 event positions is aberration (< 21"). Checked 2026-12-07: Jupiter lands
+    12" from cand ST261207_124740_J0956+1325 (CASA measures: 3"). Never downloads IERS tables (scoped config)."""
+    return [dict(p) for p in _planet_positions_min(int(round(float(mjd) * 1440.0)))]
+
+
+@functools.lru_cache(maxsize=512)
+def _planet_positions_min(minute: int) -> tuple:
+    import contextlib
+    import warnings
+
+    import astropy.units as u
+    from astropy.coordinates import EarthLocation, get_body, solar_system_ephemeris
+    from astropy.time import Time
+    from astropy.utils import iers
+    ovro = EarthLocation(lat=37.2339 * u.deg, lon=-118.2825 * u.deg, height=1222 * u.m)
+    t = Time(minute / 1440.0, format="mjd", scale="utc")
+    out = []
+    with contextlib.ExitStack() as st, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        st.enter_context(iers.conf.set_temp("auto_download", False))
+        st.enter_context(iers.conf.set_temp("auto_max_age", None))
+        if hasattr(iers.conf, "iers_degraded_accuracy"):           # astropy >= 5.1 (h23); h20 has 5.0
+            st.enter_context(iers.conf.set_temp("iers_degraded_accuracy", "ignore"))
+        st.enter_context(solar_system_ephemeris.set("builtin"))
+        for b in PLANETS:
+            c = get_body(b, t, ovro)
+            out.append(dict(name=b.capitalize(), ra=float(c.ra.deg) % 360.0, dec=float(c.dec.deg),
+                            disc_arcmin=PLANET_DISC_ARCMIN.get(b, 0.0)))
+    return tuple(out)
 
 
 def parse_ra(s) -> float:

@@ -28,7 +28,9 @@ nothing here needs hiding. Every stored event is a normal candidate; the per-eve
 (nearest NVSS source), "near_bright" (a > 3 Jy apparent source within 15') and "arm" (the event lies on the
 cross-shaped PSF arm of a > 0.3 Jy apparent source of its chunk; computed here from chunk.json bright_sources so
 older events get it too) and "track" (the event is one of >= 4 events of its chunk on a straight constant-velocity
-line: satellites and their grating-lobe ghosts; group.find_tracks, computed here) are shown so the user can judge variable known sources and bright-source residuals. Only test injections (candidate.injection=1) are hidden by default.
+line: satellites and their grating-lobe ghosts; group.find_tracks, computed here) and "planet" (the Moon / a planet
+within 5′: planets are kept and labelled, user decision 2026-12-07; group.planet_near, computed here for older
+events) are shown so the user can judge variable known sources and bright-source residuals. Only test injections (candidate.injection=1) are hidden by default.
 
 POSTs require a JSON body (a cross-site HTML form cannot send one without a CORS preflight). The DB is opened per
 request (WAL; every write is one short transaction).
@@ -413,6 +415,26 @@ def track_text(t: Any) -> Optional[str]:
             f"(PA {fmt(t.get('pa_deg'), '.0f')}°), satellite-like")
 
 
+def event_planet(ev: dict, ra: Any, dec: Any, utc: Any) -> Optional[dict]:
+    """The Moon / planet at the event (group.planet_near): the h20 value when the event has one (events processed
+    after 2026-12-07 ~16:30), else computed here from its peak time and position so older events get the label too."""
+    if isinstance(ev, dict) and "planet" in ev:
+        return ev.get("planet")
+    try:
+        t = common.parse_utc(str(utc))
+        mjd = t.replace(tzinfo=_dt.timezone.utc).timestamp() / 86400.0 + 40587.0
+        return group.planet_near(float(ra), float(dec), mjd)
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def planet_text(p: Any) -> Optional[str]:
+    """'Jupiter (0.2′)'."""
+    if not isinstance(p, dict) or not p:
+        return None
+    return f"{p.get('name')} ({fmt(p.get('sep_arcmin'), '.1f')}′)"
+
+
 def arm_text(a: Any) -> Optional[str]:
     """'on N-S PSF arm of J054046+172839 (0.71 Jy app., 0.75° along, 2.1′ off)' / 'on J0540+1728 itself'."""
     if not isinstance(a, dict) or not a:
@@ -447,6 +469,7 @@ def event_view(e: dict) -> dict:
                 nvss=nvss_text(ev.get("nvss")), near_bright=bright_text(ev.get("near_bright")),
                 arm=arm_text(event_arm(e["stamp"], e["ra"], e["dec"], ev)),
                 track=track_text(chunk_tracks(e["stamp"]).get(e["event_id"])),
+                planet=planet_text(event_planet(ev, e["ra"], e["dec"], e["utc_peak"])),
                 members=_member_rows(ev), imgs=imgs, extra=extra, snr_v=_num(e["snr"]))
 
 
@@ -488,7 +511,7 @@ def card_view(con, c: dict, cand: dict, idx: Optional[saving.CorrIndex], now: _d
         s_app=fmt(cand.get("s_app_mjy")), duration=fmt(cand.get("duration_s")), window=fmt(cand.get("window_s")),
         wins=wins, n_events=cand.get("n_events") or len(evs), n_det=n_det, stamps=stamps,
         stamp_keys=[(s, common.stamp_key(s)) for s in stamps],
-        injection=bool(cand.get("injection")),
+        injection=bool(cand.get("injection")), planet=(best or {}).get("planet"),
         best=best, events=evs, saved=saved, save_fail=last_fail,
         plan=dict(n_chunks=plan["n_chunks"], gb=fmt_gb(plan["bytes"]), n_files=len(plan["files"]),
                   missing=plan["missing_stamps"], before=plan["before"], after=plan["after"]),
@@ -569,6 +592,13 @@ def search():
         if not errs:
             res = db.search_candidates(con, limit=500, **kw)
         saved_ids = {r[0] for r in con.execute("SELECT DISTINCT cand_id FROM save WHERE status='done'")}
+        best_ids = [r["best_event"] for r in res if r.get("best_event")]
+        best_ev = {}
+        for i in range(0, len(best_ids), 500):
+            chunk_ids = best_ids[i:i + 500]
+            for eid, ej in con.execute(f"SELECT event_id, event_json FROM event WHERE event_id IN "
+                                       f"({','.join('?' * len(chunk_ids))})", chunk_ids):
+                best_ev[eid] = _jd(ej)
     if sort == "snr":
         res.sort(key=lambda r: -(r["snr"] or 0.0))
     rows = []
@@ -579,6 +609,8 @@ def search():
                          wins=[w for w, k in zip(WINDOWS, ("w13", "w26", "w52")) if r.get(k)],
                          label=r["label"], label_text=LABEL_TEXT.get(r["label"], r["label"]),
                          injection=bool(r["injection"]), saved=r["id"] in saved_ids,
+                         planet=planet_text(event_planet(best_ev.get(r.get("best_event"), {}), r["ra"], r["dec"],
+                                                         r["utc_peak"])),
                          sep=(fmt(r["sep_deg"] * 60.0, ".2f") if "sep_deg" in r else None),
                          thumb=(url_for("slowtrans.ev_file", event_id=r["best_event"], kind="panels")
                                 if r.get("best_event") else None),
@@ -679,7 +711,9 @@ def chunk_page(key: str):
     for e in evs:
         e["utc"] = fmt_utc(e["utc_peak"])
         ej = _jd(e.pop("event_json", None))
-        e["notes"] = "; ".join(x for x in (track_text(chunk_tracks(stamp).get(e["event_id"])),
+        pl = planet_text(event_planet(ej, e.get("ra"), e.get("dec"), e.get("utc_peak")))
+        e["notes"] = "; ".join(x for x in ((f"planet: {pl}" if pl else None),
+                                           track_text(chunk_tracks(stamp).get(e["event_id"])),
                                            nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
                                            arm_text(event_arm(stamp, e.get("ra"), e.get("dec"), ej))) if x)
         e["url"] = url_for("slowtrans.cand_page", ref=str(e["cand_id"])) if e["cand_id"] else None

@@ -339,6 +339,7 @@ def run(ctx: dict) -> dict:
         except Exception as ex:                                     # no spectra -> no tests: keep every event
             log.exception("%s: spectra failed", key)
             spec_res = dict(error=f"{type(ex).__name__}: {ex}")
+    G.annotate_planets(evs, float(cs.get("planet_annotate_arcmin", G.PLANET_ANNOTATE_ARCMIN)))
     rejected: list = []
     if spec_res is not None and spec_res.get("flux") is not None:
         freq = spec_res["freq"]
@@ -356,8 +357,11 @@ def run(ctx: dict) -> dict:
         if rej["enabled"]:
             # user decision 2026-12-07: rejected events are dropped here and never reach events.json or the DB
             G.match_injection(evs, inj, n_carry)                    # flags only: shows a rejected injection
-            rejected = [e for e in evs if (e.get("checks") or {}).get("reasons")]
-            evs = [e for e in evs if not (e.get("checks") or {}).get("reasons")]
+            for e in evs:                                           # user 2026-12-07: keep planets, label them
+                if e.get("planet") and (e.get("checks") or {}).get("reasons"):
+                    e["checks"]["exempt"] = "planet"
+            rejected = [e for e in evs if (e.get("checks") or {}).get("reasons") and not e.get("planet")]
+            evs = [e for e in evs if not ((e.get("checks") or {}).get("reasons") and not e.get("planet"))]
     recovered, inj_k = G.match_injection(evs, inj, n_carry)
     G.name_events(evs, key, stamp)
     G.annotate(evs, cube, geom, fluxscale, psf, ctx.get("bright_sources"))

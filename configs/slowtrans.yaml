@@ -105,11 +105,14 @@ search:
   min_true_mjy: 30.0          # beam- and flux-scale-corrected floor
   sun_avoid_deg: 15.0         # chunks with the Sun closer than this to the pointing centre are not searched
   ateam_avoid_deg:            # chunks with these (resolved, unpeelable) sources this close to the beam centre are skipped
-    TauA: 10.0                # 2026-12-07: Tau A 5.75 deg off in the first sidelobe -> 39 artefact events in one chunk;
-    CygA: 10.0                # user decision 2026-12-07: 10 deg for all four A-team sources
-    CasA: 10.0
-    VirA: 10.0
-  # NO auto-vetoes (user decision 2026-12-07: keep variable known sources). Informational annotations only:
+    TauA: 7.5                 # 2026-12-07: Tau A 5.75 deg off in the first sidelobe -> 39 artefact events in one chunk;
+    CygA: 7.5                 # user decision 2026-12-07 (revised from 10): 7.5 deg for all four A-team sources. At Dec
+    CasA: 7.5                 # +16.25 that skips ~52 min of Vir A (closest 4.0 deg) and ~40 min of Tau A (5.8 deg) per
+    VirA: 7.5                 # day, plus up to a chunk at each edge; Cyg A / Cas A never come this close
+  planet_annotate_arcmin: 5.0 # events this close to the Moon (+ its disc) / a planet are labelled 'planet' and never
+                              # auto-rejected (user decision 2026-12-07: keep planets, label them)
+  # No astrophysical vetoes (user decision 2026-12-07: keep variable known sources; the instrumental auto-reject is
+  # in reject: below). Informational annotations:
   nvss_annotate_arcmin: 3     # nearest NVSS source within this is reported on the event
   bright_annotate_arcmin: 15  # a > 3 Jy (apparent) source within this is reported as near_bright
   sidelobe_merge_arcmin: 20   # simultaneous detections within this -> one event (brightest)

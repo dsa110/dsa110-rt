@@ -13,6 +13,9 @@ instrumental auto-reject tests, narrow-band and not-in-visibilities, run in prod
 DROP failing events before they are stored):
     nvss         nearest NVSS (> 40 mJy) source {name, sep_arcmin, flux_mjy}
     near_bright  {name, sep_arcmin, app_jy} of the brightest source > 3 Jy apparent (image units) within 15', or None
+    planet       {name, sep_arcmin} of the Moon / a planet within search.planet_annotate_arcmin (5') of the event
+                 (+ the Moon's disc), else None; set by annotate_planets in products.run BEFORE the auto-reject tests,
+                 which never drop a planet event (user 2026-12-07: keep planets, label them)
     psf_sidelobe_of  {event_id, psf_frac} when the deep PSF predicts the event's peak as a sidelobe of a brighter
                  simultaneous event farther than sidelobe_merge_arcmin away (val <= 1.5 x brighter x |PSF|), or None
     elongation   second-moment axis ratio of the detection image around the peak / the PSF's
@@ -24,7 +27,7 @@ import math
 
 import numpy as np
 
-from .common import UTC, ang_sep_deg, cand_name, pb_gauss
+from .common import UTC, ang_sep_deg, cand_name, pb_gauss, planet_positions
 
 MJD_UNIX0 = 40587.0
 
@@ -417,6 +420,32 @@ def annotate(evs: list[dict], cube: np.ndarray, geom, fluxscale: float, psf: PSF
         ref = psf.axis_ratio if psf is not None else 1.0
         e["elongation"] = round(ar / ref, 2) if np.isfinite(ar) else None
     psf_sidelobe_of(evs, psf)
+
+
+PLANET_ANNOTATE_ARCMIN = 5.0
+
+
+def planet_near(ra: float, dec: float, mjd: float, radius_arcmin: float = PLANET_ANNOTATE_ARCMIN) -> dict | None:
+    """{name, sep_arcmin} of the nearest Moon / planet within radius_arcmin (+ the Moon's disc radius) of (ra, dec)
+    at mjd, else None. User decision 2026-12-07: planets are KEPT as candidates (never auto-rejected) and labelled.
+    An ephemeris failure returns None (no label) rather than failing the chunk."""
+    try:
+        ps = planet_positions(mjd)
+    except Exception:                                  # noqa: BLE001
+        return None
+    best = None
+    for p in ps:
+        sep = float(ang_sep_deg(ra, dec, p["ra"], p["dec"])) * 60.0
+        if sep <= radius_arcmin + p["disc_arcmin"] and (best is None or sep < best["sep_arcmin"]):
+            best = dict(name=p["name"], sep_arcmin=round(sep, 2))
+    return best
+
+
+def annotate_planets(evs: list[dict], radius_arcmin: float = PLANET_ANNOTATE_ARCMIN) -> None:
+    """e['planet'] for every event (at its peak time): see planet_near."""
+    for e in evs:
+        mjd = e.get("_mjd_pk")
+        e["planet"] = planet_near(e["ra"], e["dec"], float(mjd), radius_arcmin) if mjd is not None else None
 
 
 def match_injection(evs: list[dict], inj: dict | None, n_carry: int, radius_arcmin: float = 3.0):
