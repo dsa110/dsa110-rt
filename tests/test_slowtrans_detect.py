@@ -369,6 +369,32 @@ def test_reject_narrowband_is_conservative():
     assert _chk(f, w, lc)["reasons"] == []
 
 
+def test_reject_weak_narrowband_relaxed_2026_12_08():
+    """Relaxed thresholds (ratio >= 1.8, >= 7 sigma in the window; was 2.0 / 10): a narrow-band step ~8-9 sigma in
+    its sub-band window (like cands 402, 471, 332) is now rejected."""
+    n_mid = 0
+    for seed in range(30):
+        f, w = _vis(noise_mjy=3.0, seed=seed)
+        f[11:14, 96:144] += 3.0 * 16 * 1.5         # sub-band 2 only
+        lc = np.zeros(35); lc[11:14] = 4.5
+        c = _chk(f, w, lc)
+        if 7.0 <= c["nb_snr_win"] < 10.0 and c["nb_ratio"] >= 1.8:   # passed the old 10-sigma floor
+            n_mid += 1
+            assert "narrowband" in c["reasons"], c
+    assert n_mid >= 5
+
+
+def test_reject_relaxed_narrowband_never_hits_flat_spectra():
+    """Flat-spectrum events from ~3 to ~30 sigma (band average): the relaxed narrow-band test never fires."""
+    for seed in range(120):
+        amp = 3.0 * (1.5 + 9.0 * (seed % 12) / 11.0)
+        f, w = _vis(noise_mjy=3.0 * 1.7, seed=1000 + seed)
+        f[11:14] += amp
+        lc = np.zeros(35); lc[11:14] = amp
+        c = _chk(f, w, lc)
+        assert "narrowband" not in c["reasons"], (seed, amp, c.get("nb_ratio"), c.get("nb_snr_win"))
+
+
 def test_reject_not_in_vis_detrend_boundary_step():
     """A smooth sidelobe wave in the visibilities that the per-chunk detrend turned into an image jump at plane 11."""
     f, w = _vis()

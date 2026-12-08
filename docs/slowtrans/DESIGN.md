@@ -184,8 +184,9 @@ image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `rej
   at the end of one chunk and the start of the next, so the image steps at the chunk boundary. (Measured with
   `search.detrend: linear`; `joint` shares the slope across the boundary, so a wave that is close to linear over
   the two chunks no longer steps there, but a curved one can still leave a fitted J.)
-* `narrowband`: inverse-variance S/N of the best window of <= 3 adjacent sub-bands (<= 35 MHz) / whole band >= 2.0,
-  AND >= 10 sigma in the window. A flat spectrum gives 0.45-0.7 (injections 0.65); a ratio of 2 needs the signal
+* `narrowband`: inverse-variance S/N of the best window of <= 3 adjacent sub-bands (<= 35 MHz) / whole band >= 1.8,
+  AND >= 7 sigma in the window (relaxed 2026-12-08 from 2.0 / 10 sigma, user decision: cands 402, 471, 332 were
+  narrow-band 1.9-99 at 7.7-9.1 sigma; the 15 real events of 12-07/08 are <= 0.71). Originally 2.0 / 10 sigma: A flat spectrum gives 0.45-0.7 (injections 0.65); a ratio of 2 needs the signal
   confined to ~3 of the 16 sub-bands. Satellite and band-edge RFI gave 2.0-4.8 (24/27 and 11/11 at these
   thresholds). Chromatic far sidelobes of a distant source (low-band only) are caught too.
 * `moving` (user decision 2026-12-07 evening): the event lies on a moving-source track (`group.moving_events` /

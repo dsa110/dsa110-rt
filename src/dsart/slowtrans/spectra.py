@@ -319,7 +319,7 @@ def summarise(flux_true: np.ndarray, wsum: np.ndarray, freq: np.ndarray, span: t
 #   not_in_outriggers (user request 2026-12-08): see outrigger_check.
 REJECT_DEFAULTS = dict(enabled=True,
                        not_in_vis=dict(snr_max=3.0, flux_ratio_max=0.4),
-                       narrowband=dict(ratio_min=2.0, snr_min=10.0, max_subbands=3),
+                       narrowband=dict(ratio_min=1.8, snr_min=7.0, max_subbands=3),
                        moving=dict(enabled=True, min_n=4, tol_arcmin=6.0, v_deg_min=[0.05, 30.0], use_prev_chunk=True),
                        not_in_outriggers=dict(enabled=True, radius_px=10, eta=0.6, k=1.5, min_depth=4.0,
                                               steady_frac=0.15, noise_rmin_px=20, core_rmin_px=6, promote=1),

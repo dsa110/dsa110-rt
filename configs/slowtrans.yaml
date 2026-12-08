@@ -169,8 +169,10 @@ reject:                       # auto-reject (user decision 2026-12-07): events f
     snr_max: 3.0              #   visibility S/N < 3 AND visibility/image flux < 0.4 (injections 0.97, artefacts <= 0.43)
     flux_ratio_max: 0.4
   narrowband:                 # best <= max_subbands adjacent sub-bands (<= 35 MHz) vs whole band (inverse-variance S/N):
-    ratio_min: 2.0            #   ratio >= 2 (flat spectrum 0.45-0.7, injections 0.65, satellite/band-edge RFI 2.0-4.8)
-    snr_min: 10.0             #   AND >= 10 sigma inside the window
+    ratio_min: 1.8            #   ratio >= 1.8 (flat spectrum 0.45-0.7, injections 0.65, satellite/band-edge RFI 2.0-4.8)
+    snr_min: 7.0              #   AND >= 7 sigma inside the window. Relaxed 2026-12-08 (user decision) from 2.0 / 10:
+                              #   cands 402, 471, 332 were narrow-band (1.9-99) at 7.7-9.1 sigma; the 15 real events
+                              #   of 12-07/08 (injections, B1133+16) are <= 0.71; 24 of 166 events would have been hit
     max_subbands: 3
   moving:                     # user decision 2026-12-07: events on a moving-source track are dropped (group.moving_events /
     enabled: true             #   find_tracks: >= min_n events within tol_arcmin of one constant-velocity line at >= 3
