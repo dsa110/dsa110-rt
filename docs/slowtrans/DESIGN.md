@@ -173,7 +173,7 @@ Synthetic test injections are flagged `injection: true` (hidden from the default
 
 Events that fail either test are DROPPED on h20 (`products.run`): they never reach `events.json`, so never the DB;
 `<bundle>/rejected.json` keeps each one with its test values, and chunk.json has `n_vetoed` + `rejected`
-{n, narrowband, not_in_vis, moving, rank}. Both tests use the residual visibilities phase-rotated to the event position
+{n, narrowband, not_in_vis, moving, not_in_outriggers, rank}. Both tests use the residual visibilities phase-rotated to the event position
 (`spectra.cube_spectra`, now for every event up to `products.max_plot_events`) and the SAME on/off planes as the
 image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `reject:` (deliberately conservative):
 
@@ -193,7 +193,28 @@ image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `rej
   the previous chunk's events (kept and rejected, read from its bundle) as support so a pass crossing the boundary is
   caught whole. Needs no visibilities. On 2026-12-07 it found the GNSS passes at 09:28, 12:02-12:14 (the "band-bottom
   emitter") and 18:11-18:18 and nothing in any other chunk since the filters went live.
-A failed or impossible test (no visibilities for the planes, too few off planes) never rejects.
+* `not_in_outriggers` (user request 2026-12-08; `spectra.outrigger_check`): run on every event that gets
+  core+outrigger cutouts, so it needs no visibilities beyond those. fo = max of the outrigger diff
+  (during - (before+after)/2, 3" pixels, tclean of the raw bcal-only all-antenna MS) within 30" of the core position;
+  fc = core diff peak (central 3x3, the panel title value); same units (Jy/beam apparent). Rejected iff
+  depth = fc/sigma_tot >= 4 AND fo + 1.5 sigma_tot < 0.6 fc, where sigma_tot^2 = sigma_outr^2 + (0.6 sigma_core)^2 +
+  (0.15 B)^2 and B is the steady (mean before/after) outrigger flux at the position: the all-antenna MS is unpeeled,
+  and a steady source leaves 5-11 % of its flux in the diff (13 field sources measured), so a flare of a bright
+  source is never rejected on that residual. A rejected event keeps its panels/npz (listed with `files` in
+  `rejected.json`), and its slot goes to the next-brightest event (`promote`: at most 1 per chunk, one more
+  outrigger run). Measured on the 123 DB events of 2026-12-07/08 (scripts + per-event results in `scratch/slowtrans/outrigger_test/` of the workspace):
+  - real point sources: 9/9 injections fo/fc 0.78-1.28 (<= 18" from the core position); steady NVSS sources within
+    1.8 deg of the beam centre 0.61-1.44 of NVSS x PB x fluxscale (outrigger calibration is coherent);
+  - candidates in the informative regime are not there: fc/sigma_outr >= 8 -> median fo/fc 0.32 (9 of 10 < 0.5),
+    which is the noise bias of the 30" maximum;
+  - point sources planted in the 113 non-injection outrigger diff images: lost ~0 / 0.1 / 1.3 % at a true fo/fc of
+    1.0 / 0.75 / 0.6; observed 12/113 rejected (0/9 injections) - the 3C 454.3 field at 01:24-01:56, three events on
+    the meridian at Jupiter's declination 12:34-12:50, events near the 8 Jy source at 05:47-06:19;
+  - requiring an outrigger DETECTION instead (S/N >= 4 within 30") would reject 101/113 but also 49 % (65 % at 0.75)
+    of real sources: most events' outrigger images are only 2-5 sigma deep at the core flux (median 3.9). The test is
+    limited by that depth, not by the threshold; deeper outrigger images (natural weighting, steady-sky subtraction)
+    would make it stronger.
+A failed or impossible test (no visibilities for the planes, too few off planes, no outrigger cutouts) never rejects.
 
 Only the brightest `products.max_events_per_chunk` (2, user decision 2026-12-07) surviving events of a chunk, by S/N,
 are kept - the ones that get outrigger cutouts (`max_outrigger_events` 2, ~65 s each). The test injection is always
