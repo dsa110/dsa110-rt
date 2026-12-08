@@ -405,7 +405,48 @@ def outrigger_check(core: dict, outr: dict | None, oc: dict) -> dict:
     return dict(tested=True, fail=fail, outr_mjy=_f(fo * 1e3, 2), core_mjy=_f(fc * 1e3, 2), ratio=_f(fo / fc),
                 outr_snr=_f(fo / so, 2), depth=_f(depth, 2), sigma_outr_mjy=_f(so * 1e3, 2),
                 sigma_core_mjy=_f(sc * 1e3, 2), steady_mjy=_f(B * 1e3, 1), sigma_tot_mjy=_f(stot * 1e3, 2),
-                margin_sigma=_f((eta * fc - fo) / stot, 2))
+                margin_sigma=_f((eta * fc - fo) / stot, 2), expect_snr=_f(fc / so, 2),
+                verdict=outrigger_verdict(depth, float(oc["min_depth"])))
+
+
+OUTR_MARGINAL_DEPTH = 2.5
+
+
+def outrigger_verdict(depth, min_depth: float = 4.0) -> str | None:
+    """Are the outrigger images deep enough to judge this event? (user request 2026-12-08: show it.) depth = core
+    flux / sigma_tot of outrigger_check: 'useful' at >= min_depth (the not_in_outriggers test can reject),
+    'marginal' at >= 2.5 (a real source of the core flux would be seen, but its absence proves nothing),
+    'not useful' below."""
+    try:
+        d = float(depth)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(d):
+        return None
+    return "useful" if d >= min_depth else "marginal" if d >= OUTR_MARGINAL_DEPTH else "not useful"
+
+
+def outrigger_noise_text(o: dict | None, min_depth: float = 4.0) -> str | None:
+    """One line for the web / panels: 'core σ 1.20 mJy, core+outr. σ 0.80 mJy (×0.67); the event (12.3 mJy) would
+    be 15.4σ in the outriggers, measured 10.2 mJy (0.83×, 12.8σ); test depth 4.6σ → useful'."""
+    if not isinstance(o, dict) or not o.get("tested"):
+        return None
+
+    def g(k, fmt):
+        v = o.get(k)
+        return "–" if v is None else format(v, fmt)
+
+    sc, so = o.get("sigma_core_mjy"), o.get("sigma_outr_mjy")
+    v = o.get("verdict") or outrigger_verdict(o.get("depth"), min_depth) or "?"
+    exp = o.get("expect_snr")
+    if exp is None and so and o.get("core_mjy") is not None:
+        exp = o["core_mjy"] / so
+    x = f" (×{so / sc:.2f})" if sc and so else ""
+    st = f", steady {o['steady_mjy']:.0f} mJy there" if (o.get("steady_mjy") or 0) >= 1 else ""
+    return (f"core σ {g('sigma_core_mjy', '.2f')} mJy, core+outr. σ {g('sigma_outr_mjy', '.2f')} mJy{x}{st}; "
+            f"the event ({g('core_mjy', '.1f')} mJy) would be {'–' if exp is None else format(exp, '.1f')}σ in the "
+            f"outriggers, measured {g('outr_mjy', '.1f')} mJy ({g('ratio', '.2f')}×, {g('outr_snr', '.1f')}σ); "
+            f"test depth {g('depth', '.1f')}σ → {v}")
 
 
 def fd_sigma(x: np.ndarray, excl=(), min_pairs: int = 6) -> float:

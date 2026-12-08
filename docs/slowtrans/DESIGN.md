@@ -214,7 +214,20 @@ image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `rej
     of real sources: most events' outrigger images are only 2-5 sigma deep at the core flux (median 3.9). The test is
     limited by that depth, not by the threshold; deeper outrigger images (natural weighting, steady-sky subtraction)
     would make it stronger.
+  The test result is stored (`checks.outriggers`) for every event with outrigger cutouts, even with the test disabled,
+  with `verdict` = are the outrigger images deep enough to judge the event (user request 2026-12-08): `useful` at
+  depth >= min_depth (the test can reject), `marginal` at 2.5-4 (a real source would show, its absence proves
+  nothing), `not useful` below (`spectra.outrigger_verdict`). The panels give sigma and the centre S/N in both diff
+  panels plus a title line, and the web shows "core sigma, core+outr. sigma, the event would be N sigma in the
+  outriggers, measured M sigma, depth -> verdict" (measured from the event npz for events processed before this).
 A failed or impossible test (no visibilities for the planes, too few off planes, no outrigger cutouts) never rejects.
+
+Known sources that the tests must keep (user decisions): planets / the Moon within `search.planet_annotate_arcmin`
+(5′, `group.planet_near`, 2026-12-07) and known pulsars within `search.pulsar_annotate_arcmin` (3′,
+`group.pulsar_near`, 2026-12-08: PSR B1133+16 scintillating through the beam gave cands 442-444) are labelled
+(`planet` / `pulsar` on the event, chips on the web) and exempt from every auto-reject test (`checks.exempt`,
+`group.exempt_reason`). The pulsar table `src/dsart/slowtrans/data/atnf_pulsars.json` is the bright subset of ATNF
+psrcat v1.59 (571: S1400 >= 1 mJy, or S400 >= 10 mJy without S1400); regenerate it with psrcat on h23.
 
 Only the brightest `products.max_events_per_chunk` (2, user decision 2026-12-07) surviving events of a chunk, by S/N,
 are kept - the ones that get outrigger cutouts (`max_outrigger_events` 2, ~65 s each). The test injection is always

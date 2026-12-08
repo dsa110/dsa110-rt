@@ -805,3 +805,68 @@ def test_run_drops_event_absent_from_outriggers_and_promotes_the_next(tmp_path, 
     assert out[0]["checks"]["outriggers"]["fail"] is True
     assert [r["checks"]["reasons"] for r in rj if r not in out] == [["rank"]]
     assert res["rejected"]["not_in_outriggers"] == 1 and res["rejected"]["rank"] == 1 and res["n_events"] == 2
+
+
+def test_outrigger_measured_when_the_test_is_disabled(tmp_path, no_nvss, monkeypatch):
+    """The noise / usefulness line (user request 2026-12-08) is measured whenever there are outrigger images; with
+    reject.not_in_outriggers.enabled false an event absent from them is still kept."""
+    def no_spectra(*a, **k):
+        raise RuntimeError("no MS in the test")
+    monkeypatch.setattr(P.SP, "cube_spectra", no_spectra)
+    n, n_carry, T = 256, 11, 35
+    cube = np.random.default_rng(12).normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    cube[14:18] += blob(n, 60, 225, 0.014)
+    ctx = _ctx(tmp_path, cube, n_carry)
+    ctx["cfg"]["reject"] = {"not_in_outriggers": {"enabled": False}}
+
+    def fake_outriggers(c, e, plane_src, before, during, after, cache, n_threads):
+        rng = np.random.default_rng(0)
+        return dict(before=_cut(160, 0, rng, 1e-3), during=None, after=_cut(160, 0, rng, 1e-3),
+                    diff=_cut(160, 0.0, rng, 1e-3), _errors=None, _timing_s=0.0)
+    monkeypatch.setattr(P, "_outriggers", fake_outriggers)
+    ctx["make_all_ms"] = lambda which: "all.ms"
+    res = P.run(ctx)
+    evs = json.load(open(tmp_path / "events.json"))
+    assert len(evs) == 1 and res["rejected"]["not_in_outriggers"] == 0
+    o = evs[0]["checks"]["outriggers"]
+    assert o["tested"] and o["verdict"] == "useful" and o["expect_snr"] > 4
+    assert "not_in_outriggers" not in evs[0]["checks"]["reasons"]
+
+
+def test_outrigger_verdict_and_noise_text():
+    assert SP.outrigger_verdict(5.0) == "useful" and SP.outrigger_verdict(4.0) == "useful"
+    assert SP.outrigger_verdict(3.0) == "marginal" and SP.outrigger_verdict(1.0) == "not useful"
+    assert SP.outrigger_verdict(None) is None and SP.outrigger_verdict(float("nan")) is None
+    assert SP.outrigger_noise_text(dict(tested=False)) is None and SP.outrigger_noise_text(None) is None
+    rng = np.random.default_rng(1)
+    outr = dict(before=_cut(160, 0, rng, 0.002), after=_cut(160, 0, rng, 0.002), diff=_cut(160, 0.020, rng, 0.002))
+    r = SP.outrigger_check(_core(rng), outr, OC)
+    t = SP.outrigger_noise_text(r)
+    assert r["verdict"] == "useful" and t.endswith("→ useful") and t.startswith("core σ 2.0") and "core+outr. σ " in t
+    old = {k: v for k, v in r.items() if k not in ("verdict", "expect_snr")}     # an event processed before 12-08 22h
+    assert SP.outrigger_noise_text(old) == t
+    assert "–" in SP.outrigger_noise_text(dict(r, ratio=None))
+
+
+def test_pulsar_near_b1133_and_exempt_reason():
+    """PSR B1133+16 was detected 2026-12-08 14:17-14:30 (cands 442-444, ~0.3' from the ATNF position)."""
+    p = G.pulsar_near(174.0167, 15.8540)
+    assert p is not None and p["name"] == "B1133+16" and p["jname"] == "J1136+1551" and p["sep_arcmin"] < 0.5
+    assert p["s1400_mjy"] > 5 and 4 < p["dm"] < 5
+    assert G.pulsar_near(174.0167 + 0.2, 15.8540) is None
+    assert G.exempt_reason(dict(planet=dict(name="Jupiter"), pulsar=p)) == "planet"
+    assert G.exempt_reason(dict(planet=None, pulsar=p)) == "pulsar"
+    assert G.exempt_reason(dict(planet=None, pulsar=None)) is None
+
+
+def test_run_keeps_pulsar_event_failing_reject(tmp_path, no_nvss, monkeypatch):
+    """User request 2026-12-08: known pulsars are labelled and kept like planets."""
+    monkeypatch.setattr(P.SP, "cube_spectra", _fake_spectra(False))
+    monkeypatch.setattr(G, "pulsar_near", lambda ra, dec, r=3.0: dict(name="B1133+16", jname="J1136+1551",
+                                                                       sep_arcmin=0.3, s1400_mjy=20.0, dm=4.8))
+    cube, n_carry = _straddle_cube()
+    res = P.run(_ctx(tmp_path, cube, n_carry))
+    evs = json.load(open(tmp_path / "events.json"))
+    assert len(evs) == 1 and evs[0]["pulsar"]["name"] == "B1133+16"
+    assert evs[0]["checks"]["reasons"] == ["not_in_vis"] and evs[0]["checks"]["exempt"] == "pulsar"
+    assert res["n_vetoed"] == 0 and json.load(open(tmp_path / "rejected.json"))["events"] == []

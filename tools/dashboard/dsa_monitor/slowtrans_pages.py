@@ -48,7 +48,7 @@ from typing import Any, Optional
 
 from flask import Blueprint, abort, jsonify, render_template, request, send_file, url_for
 
-from dsart.slowtrans import common, db, group, saving
+from dsart.slowtrans import common, db, group, saving, spectra
 
 LOG = logging.getLogger(__name__)
 bp = Blueprint("slowtrans", __name__)
@@ -435,6 +435,71 @@ def planet_text(p: Any) -> Optional[str]:
     return f"{p.get('name')} ({fmt(p.get('sep_arcmin'), '.1f')}′)"
 
 
+def event_pulsar(ev: dict, ra: Any, dec: Any) -> Optional[dict]:
+    """The known pulsar at the event (group.pulsar_near, ATNF bright subset): the h20 value when the event has one
+    (events processed after 2026-12-08 ~22:00), else computed here so older events get the label too (user request
+    2026-12-08: label known pulsars like planets)."""
+    if isinstance(ev, dict) and "pulsar" in ev:
+        return ev.get("pulsar")
+    try:
+        return group.pulsar_near(float(ra), float(dec))
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def pulsar_text(p: Any) -> Optional[str]:
+    """'B1133+16 (J1136+1551, 0.3′, S1400 20 mJy)'."""
+    if not isinstance(p, dict) or not p:
+        return None
+    jn = p.get("jname")
+    extra = [x for x in ((jn if jn and jn != p.get("name") else None), f"{fmt(p.get('sep_arcmin'), '.1f')}′",
+                         (f"S1400 {fmt(p.get('s1400_mjy'), '.0f')} mJy" if p.get("s1400_mjy") else None),
+                         (f"DM {fmt(p.get('dm'), '.1f' if (p.get('dm') or 0) < 100 else '.0f')}" if p.get("dm")
+                          else None)) if x]
+    return f"{p.get('name')} ({', '.join(extra)})"
+
+
+_OUTR_CACHE: dict = {}
+
+
+def event_outriggers(e: dict, ev: dict) -> Optional[dict]:
+    """Core / outrigger noise of the event and whether the outrigger images can judge it (spectra.outrigger_check;
+    user request 2026-12-08). The h20 result when stored (events processed after 2026-12-08 14:11), else measured
+    here from the event's _diag.npz (cached per file)."""
+    o = ((ev or {}).get("checks") or {}).get("outriggers")
+    if not (isinstance(o, dict) and o.get("tested")):
+        files = (ev or {}).get("files") or {}
+        f, bd = files.get("npz"), e.get("bundle_dir")
+        if not (files.get("outriggers") and isinstance(f, str) and bd and os.path.basename(f) == f):
+            return None
+        p = os.path.join(bd, f)
+        try:
+            key = (p, os.path.getmtime(p))
+        except OSError:
+            return None
+        if key not in _OUTR_CACHE:
+            try:
+                import numpy as np
+                with np.load(p, allow_pickle=False) as z:
+                    def im(k):
+                        return z[k] if k in z.files and np.ndim(z[k]) == 2 else None
+                    core = {k: im(f"core_{k}") for k in ("before", "during", "after", "diff")}
+                    outr = {k: im(f"outr_{k}") for k in ("before", "during", "after", "diff")}
+                _OUTR_CACHE[key] = spectra.outrigger_check(core, outr, spectra.reject_cfg(cfg())["not_in_outriggers"])
+            except Exception:                          # noqa: BLE001
+                LOG.exception("outrigger noise of %s", p)
+                _OUTR_CACHE[key] = None
+            if len(_OUTR_CACHE) > 4000:
+                _OUTR_CACHE.clear()
+        o = _OUTR_CACHE[key]
+    if not (isinstance(o, dict) and o.get("tested")):
+        return None
+    md = float(spectra.reject_cfg(cfg())["not_in_outriggers"].get("min_depth", 4.0))
+    v = o.get("verdict") or spectra.outrigger_verdict(o.get("depth"), md)
+    return dict(verdict=v, cls=(v or "").replace(" ", "-"), text=spectra.outrigger_noise_text(o, md),
+                depth=fmt(o.get("depth"), ".1f"))
+
+
 def arm_text(a: Any) -> Optional[str]:
     """'on N-S PSF arm of J054046+172839 (0.71 Jy app., 0.75° along, 2.1′ off)' / 'on J0540+1728 itself'."""
     if not isinstance(a, dict) or not a:
@@ -470,6 +535,7 @@ def event_view(e: dict) -> dict:
                 arm=arm_text(event_arm(e["stamp"], e["ra"], e["dec"], ev)),
                 track=track_text(chunk_tracks(e["stamp"]).get(e["event_id"])),
                 planet=planet_text(event_planet(ev, e["ra"], e["dec"], e["utc_peak"])),
+                pulsar=pulsar_text(event_pulsar(ev, e["ra"], e["dec"])), outr=event_outriggers(e, ev),
                 members=_member_rows(ev), imgs=imgs, extra=extra, snr_v=_num(e["snr"]))
 
 
@@ -512,6 +578,7 @@ def card_view(con, c: dict, cand: dict, idx: Optional[saving.CorrIndex], now: _d
         wins=wins, n_events=cand.get("n_events") or len(evs), n_det=n_det, stamps=stamps,
         stamp_keys=[(s, common.stamp_key(s)) for s in stamps],
         injection=bool(cand.get("injection")), planet=(best or {}).get("planet"),
+        pulsar=(best or {}).get("pulsar"),
         best=best, events=evs, saved=saved, save_fail=last_fail,
         plan=dict(n_chunks=plan["n_chunks"], gb=fmt_gb(plan["bytes"]), n_files=len(plan["files"]),
                   missing=plan["missing_stamps"], before=plan["before"], after=plan["after"]),
@@ -611,6 +678,7 @@ def search():
                          injection=bool(r["injection"]), saved=r["id"] in saved_ids,
                          planet=planet_text(event_planet(best_ev.get(r.get("best_event"), {}), r["ra"], r["dec"],
                                                          r["utc_peak"])),
+                         pulsar=pulsar_text(event_pulsar(best_ev.get(r.get("best_event"), {}), r["ra"], r["dec"])),
                          sep=(fmt(r["sep_deg"] * 60.0, ".2f") if "sep_deg" in r else None),
                          thumb=(url_for("slowtrans.ev_file", event_id=r["best_event"], kind="panels")
                                 if r.get("best_event") else None),
@@ -712,7 +780,8 @@ def chunk_page(key: str):
         e["utc"] = fmt_utc(e["utc_peak"])
         ej = _jd(e.pop("event_json", None))
         pl = planet_text(event_planet(ej, e.get("ra"), e.get("dec"), e.get("utc_peak")))
-        e["notes"] = "; ".join(x for x in ((f"planet: {pl}" if pl else None),
+        ps = pulsar_text(event_pulsar(ej, e.get("ra"), e.get("dec")))
+        e["notes"] = "; ".join(x for x in ((f"planet: {pl}" if pl else None), (f"pulsar: {ps}" if ps else None),
                                            track_text(chunk_tracks(stamp).get(e["event_id"])),
                                            nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
                                            arm_text(event_arm(stamp, e.get("ra"), e.get("dec"), ej))) if x)

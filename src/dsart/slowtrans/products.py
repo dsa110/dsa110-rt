@@ -159,15 +159,29 @@ def _plt():
     return plt
 
 
-def plot_panels(path: str, e: dict, core: dict, outr: dict | None, pix_arcmin: float, title: str) -> None:
-    """core / outr: {before, during, after, diff: 2-D arrays or None}."""
+def plot_panels(path: str, e: dict, core: dict, outr: dict | None, pix_arcmin: float, title: str,
+                o_res: dict | None = None) -> None:
+    """core / outr: {before, during, after, diff: 2-D arrays or None}. The diff panels also give their robust sigma
+    away from the centre (spectra._rstd_outside, the outrigger test's noise), and o_res (spectra.outrigger_check)
+    adds a line saying whether the outrigger images are deep enough to judge the event (user request 2026-12-08)."""
     plt = _plt()
+    oc = SP.REJECT_DEFAULTS.get("not_in_outriggers", {})
+    rmin = {"core": float(oc.get("core_rmin_px", 6)), "core+outr.": float(oc.get("noise_rmin_px", 20))}
     names = ("before", "during", "after", "diff")
     labels = {"before": "before", "during": "during", "after": "after", "diff": "dur.−½(bef.+aft.)"}
     rows = [("core", core, pix_arcmin)]
     if outr is not None:
         rows.append(("core+outr.", outr, 3.0 / 60.0))
-    fig, ax = plt.subplots(len(rows), 4, figsize=(9.6, 2.55 * len(rows) + 0.35), squeeze=False)
+    if isinstance(o_res, dict) and o_res.get("tested"):
+        def g(k, fmt=".1f"):
+            v = o_res.get(k)
+            return "–" if v is None else format(v, fmt)
+        title += (f"\noutriggers {o_res.get('verdict') or '?'} (test depth {g('depth')}σ): core σ "
+                  f"{g('sigma_core_mjy', '.2f')}, core+outr. σ {g('sigma_outr_mjy', '.2f')} mJy; the event would be "
+                  f"{g('expect_snr')}σ in the outriggers, measured {g('outr_snr')}σ ({g('ratio', '.2f')}× core)")
+    head = 0.27 + 0.2 * title.count("\n")                 # inches above the panels for the title lines
+    fig_h = 2.55 * len(rows) + 0.08 + head
+    fig, ax = plt.subplots(len(rows), 4, figsize=(9.6, fig_h), squeeze=False)
     for r, (tag, ims, pa) in enumerate(rows):
         dur = ims.get("during")
         ref = [ims.get(k) for k in names if ims.get(k) is not None]
@@ -191,6 +205,12 @@ def plot_panels(path: str, e: dict, core: dict, outr: dict | None, pix_arcmin: f
                 cc = im[c - 1:c + 2, c - 1:c + 2]
                 val = float(np.nanmax(cc)) * 1e3 if np.isfinite(cc).any() else float("nan")
                 a.set_title(f"{tag} {labels[nm]}: {val:.1f} mJy", fontsize=7.5)
+                if nm == "diff":
+                    sg = SP._rstd_outside(np.asarray(im, float), rmin.get(tag, 6.0)) * 1e3
+                    if np.isfinite(sg) and sg > 0:
+                        a.text(0.03, 0.97, f"σ {sg:.2f} mJy · {val / sg:.1f}σ", transform=a.transAxes, ha="left",
+                               va="top", fontsize=7, color="#1a5276",
+                               bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.8))
                 a.plot([half * 0.4, half * 0.18], [0, 0], color="#d35400", lw=0.9)
                 a.plot([0, 0], [half * 0.4, half * 0.18], color="#d35400", lw=0.9)
             a.tick_params(labelsize=6)
@@ -199,7 +219,7 @@ def plot_panels(path: str, e: dict, core: dict, outr: dict | None, pix_arcmin: f
             if r == len(rows) - 1:
                 a.set_xlabel("ΔRA (arcmin)", fontsize=6.5)
     fig.suptitle(title, fontsize=8.5)
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.tight_layout(rect=(0, 0, 1, 1.0 - 0.27 / fig_h))   # matplotlib >= 3.3 also makes room for the suptitle
     fig.savefig(path, dpi=90)
     plt.close(fig)
 
@@ -362,6 +382,7 @@ def run(ctx: dict) -> dict:
             log.exception("%s: spectra failed", key)
             spec_res = dict(error=f"{type(ex).__name__}: {ex}")
     G.annotate_planets(evs, float(cs.get("planet_annotate_arcmin", G.PLANET_ANNOTATE_ARCMIN)))
+    G.annotate_pulsars(evs, float(cs.get("pulsar_annotate_arcmin", G.PULSAR_ANNOTATE_ARCMIN)))
     rejected: list = []
     if spec_res is not None and spec_res.get("flux") is not None:
         freq = spec_res["freq"]
@@ -389,11 +410,11 @@ def run(ctx: dict) -> dict:
                 ch.setdefault("reasons", []).append("moving")
                 ch["track"] = t
         G.match_injection(evs, inj, n_carry)                        # flags only: shows a rejected injection
-        for e in evs:                                               # user 2026-12-07: keep planets, label them
-            if e.get("planet") and (e.get("checks") or {}).get("reasons"):
-                e["checks"]["exempt"] = "planet"
-        rejected = [e for e in evs if (e.get("checks") or {}).get("reasons") and not e.get("planet")]
-        evs = [e for e in evs if not ((e.get("checks") or {}).get("reasons") and not e.get("planet"))]
+        for e in evs:                                   # user 2026-12-07/08: keep planets and pulsars, label them
+            if G.exempt_reason(e) and (e.get("checks") or {}).get("reasons"):
+                e["checks"]["exempt"] = G.exempt_reason(e)
+        rejected = [e for e in evs if (e.get("checks") or {}).get("reasons") and not G.exempt_reason(e)]
+        evs = [e for e in evs if not ((e.get("checks") or {}).get("reasons") and not G.exempt_reason(e))]
     recovered, inj_k = G.match_injection(evs, inj, n_carry)
     # user decision 2026-12-07: present only the brightest products.max_events_per_chunk events of a chunk (the
     # ones that get outrigger cutouts); the test injection is always kept so its recovery is still measured
@@ -476,7 +497,10 @@ def run(ctx: dict) -> dict:
                 errors["outriggers"] = f"{type(ex).__name__}: {ex}"
                 outr = None
             t_outr += time.time() - t0
-        if outr is not None and test_outr:
+        o_res = None
+        if outr is not None and oc:
+            # measured whenever there are outrigger images (the noise / usefulness line on the panels and the web,
+            # user request 2026-12-08); it rejects only when the test is enabled
             try:
                 o_res = SP.outrigger_check(core, outr, oc)
             except Exception as ex:                               # a failed test never rejects
@@ -485,10 +509,10 @@ def run(ctx: dict) -> dict:
             ch = e.setdefault("checks", dict(tested=False, reasons=[]))
             ch.setdefault("reasons", [])
             ch["outriggers"] = o_res
-            if o_res.get("fail"):
+            if o_res.get("fail") and test_outr:
                 ch["reasons"].append("not_in_outriggers")
-                if e.get("planet"):
-                    ch["exempt"] = "planet"
+                if G.exempt_reason(e):
+                    ch["exempt"] = G.exempt_reason(e)
                 else:
                     e["_outr_rejected"] = True
                     outr_rejected.append(e)
@@ -499,7 +523,7 @@ def run(ctx: dict) -> dict:
                  f"{e['s_true_mjy']:.1f} mJy (beam-corr.)  {e['duration_s']:.0f} s  w={e['window_s']:.0f} s {e['stat']}"
                  + ("  [injection]" if e.get("injection") else ""))
         try:
-            plot_panels(os.path.join(outdir, files["panels"]), e, core, outr, geom.pix_arcmin, title)
+            plot_panels(os.path.join(outdir, files["panels"]), e, core, outr, geom.pix_arcmin, title, o_res)
         except Exception as ex:
             log.exception("%s: panels failed", eid)
             errors["panels"] = str(ex)

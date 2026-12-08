@@ -23,7 +23,10 @@ DROP failing events before they are stored):
 from __future__ import annotations
 
 import datetime as _dt
+import functools
+import json
 import math
+import os
 
 import numpy as np
 
@@ -461,6 +464,53 @@ def annotate_planets(evs: list[dict], radius_arcmin: float = PLANET_ANNOTATE_ARC
     for e in evs:
         mjd = e.get("_mjd_pk")
         e["planet"] = planet_near(e["ra"], e["dec"], float(mjd), radius_arcmin) if mjd is not None else None
+
+
+PULSAR_ANNOTATE_ARCMIN = 3.0
+PULSAR_TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "atnf_pulsars.json")
+
+
+@functools.lru_cache(maxsize=1)
+def _pulsars() -> tuple:
+    """data/atnf_pulsars.json (ATNF v1.59: S1400 >= 1 mJy, or no S1400 and S400 >= 10 mJy) -> (rows, ra, dec)."""
+    js = json.load(open(PULSAR_TABLE))
+    rows = [dict(zip(js["columns"], r)) for r in js["rows"]]
+    return rows, np.array([r["ra_deg"] for r in rows], float), np.array([r["dec_deg"] for r in rows], float)
+
+
+def pulsar_near(ra: float, dec: float, radius_arcmin: float = PULSAR_ANNOTATE_ARCMIN) -> dict | None:
+    """{name, jname, sep_arcmin, s1400_mjy, dm} of the nearest catalogue pulsar within radius_arcmin, else None.
+    User request 2026-12-08: known pulsars are labelled and KEPT like planets (never auto-rejected): PSR B1133+16
+    scintillating through the beam gave cands 442-444. Catalogue positions are J2000 at their epoch; proper motions
+    (< 1" for these over decades) are ignored. A missing / unreadable table returns None (no label)."""
+    try:
+        rows, pra, pdec = _pulsars()
+    except Exception:                                  # noqa: BLE001
+        return None
+    if not rows:
+        return None
+    sep = ang_sep_deg(float(ra), float(dec), pra, pdec) * 60.0
+    k = int(np.argmin(sep))
+    if sep[k] > radius_arcmin:
+        return None
+    r = rows[k]
+    return dict(name=r["name"], jname=r["jname"], sep_arcmin=round(float(sep[k]), 2), s1400_mjy=r.get("s1400_mjy"),
+                dm=r.get("dm"))
+
+
+def annotate_pulsars(evs: list[dict], radius_arcmin: float = PULSAR_ANNOTATE_ARCMIN) -> None:
+    """e['pulsar'] for every event: see pulsar_near."""
+    for e in evs:
+        e["pulsar"] = pulsar_near(e["ra"], e["dec"], radius_arcmin)
+
+
+def exempt_reason(e: dict) -> str | None:
+    """'planet' / 'pulsar' when the event is a labelled known source that the auto-reject must keep."""
+    if e.get("planet"):
+        return "planet"
+    if e.get("pulsar"):
+        return "pulsar"
+    return None
 
 
 def match_injection(evs: list[dict], inj: dict | None, n_carry: int, radius_arcmin: float = 3.0):

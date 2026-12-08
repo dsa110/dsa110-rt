@@ -140,6 +140,9 @@ search:
     VirA: 7.5                 # day, plus up to a chunk at each edge; Cyg A / Cas A never come this close
   planet_annotate_arcmin: 5.0 # events this close to the Moon (+ its disc) / a planet are labelled 'planet' and never
                               # auto-rejected (user decision 2026-12-07: keep planets, label them)
+  pulsar_annotate_arcmin: 3.0  # events this close to a catalogue pulsar (src/dsart/slowtrans/data/atnf_pulsars.json: ATNF
+                              # v1.59, S1400 >= 1 mJy or no S1400 and S400 >= 10 mJy; 571) are labelled 'pulsar' and
+                              # never auto-rejected (user request 2026-12-08: like planets; B1133+16 = cands 442-444)
   # No astrophysical vetoes (user decision 2026-12-07: keep variable known sources; the instrumental auto-reject is
   # in reject: below). Informational annotations:
   nvss_annotate_arcmin: 3     # nearest NVSS source within this is reported on the event
