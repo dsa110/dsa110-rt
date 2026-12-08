@@ -163,6 +163,17 @@ reject:                       # auto-reject (user decision 2026-12-07): events f
     tol_arcmin: 6.0           #   12-07: GNSS passes at 09:28 (36 of 52 events), 12:02-12:14 (19) and 18:11-18:18 (25 of 25
     v_deg_min: [0.05, 30.0]   #   with the previous chunk); no track in any other chunk since the filters went live
     use_prev_chunk: true
+  not_in_outriggers:          # user request 2026-12-08: drop events significantly ABSENT from the core+outrigger cutouts
+    enabled: true             #   (spectra.outrigger_check; only events that get outrigger cutouts are tested). fo = max of
+    radius_px: 10             #   the outrigger diff within 30" (3" px), fc = core diff peak; rejected iff fc/sigma_tot >=
+    eta: 0.6                  #   min_depth AND fo + k sigma_tot < eta fc. Real point sources: injections fo/fc 0.78-1.28,
+    k: 1.5                    #   steady NVSS within 1.8 deg 0.61-1.44 -> eta 0.6. Point sources planted in the 113 non-
+    min_depth: 4.0            #   injection images: lost ~0 / 0.1 / 1.3 % at fo/fc 1.0 / 0.75 / 0.6. Observed 12-07/08:
+    steady_frac: 0.15         #   12/113 rejected, 0/9 injections. The unpeeled all.ms leaves 5-11 % of a steady source
+    noise_rmin_px: 20         #   in the diff -> steady_frac x its flux enters sigma_tot (no rejection on that residual).
+    core_rmin_px: 6           #   'Must be DETECTED' (S/N >= 4) was rejected: 101/113 but 49 % of real sources (the
+    promote: 1                #   images are 2-5 sigma deep at the core flux). promote: a rejected event's slot goes to
+                              #   the next-brightest (<= 1 per chunk, one more outrigger run ~50 s)
 
 products:
   max_events_per_chunk: 2     # user decision 2026-12-07: only the brightest 2 (by S/N) events after the auto-reject are

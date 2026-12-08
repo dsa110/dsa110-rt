@@ -122,7 +122,8 @@ def _write_rejected(outdir: str, rejected: list, rej: dict, stamp: str) -> None:
     out = dict(stamp=stamp, thresholds=rej, events=[
         dict(name=G.cand_name(e["utc_peak"], e["ra"], e["dec"]), utc_peak=e.get("utc_peak"), ra=e.get("ra"),
              dec=e.get("dec"), snr=e.get("snr"), s_true_mjy=e.get("s_true_mjy"), duration_s=e.get("duration_s"),
-             window_s=e.get("window_s"), stat=e.get("stat"), injection=bool(e.get("injection")), checks=e.get("checks"))
+             window_s=e.get("window_s"), stat=e.get("stat"), injection=bool(e.get("injection")), checks=e.get("checks"),
+             **({"event_id": e["event_id"], "files": e["files"]} if e.get("files") else {}))
         for e in sorted(rejected, key=lambda e: -e["snr"])])
     tmp = os.path.join(outdir, "rejected.json.tmp")
     with open(tmp, "w") as f:
@@ -397,10 +398,22 @@ def run(ctx: dict) -> dict:
     # user decision 2026-12-07: present only the brightest products.max_events_per_chunk events of a chunk (the
     # ones that get outrigger cutouts); the test injection is always kept so its recovery is still measured
     max_ev = int(cp.get("max_events_per_chunk", 0) or 0)
+    max_outr = int(cp.get("max_outrigger_events", 2))     # ~45 s each (3 tclean images) + make_all_ms once
+    do_outr = bool(cp.get("outriggers", True)) and not ctx.get("skip_outriggers") and bool(ctx.get("make_all_ms"))
+    oc = rej.get("not_in_outriggers") or {}             # .get: a chunk that imported the old spectra mid-deploy
+    test_outr = bool(rej["enabled"] and oc.get("enabled") and do_outr and max_outr > 0)
+    # user request 2026-12-08: an event rejected by the outrigger test frees its slot for the next-brightest
+    # (at most `promote` spares per chunk, each one more outrigger imaging run, ~50 s)
+    n_promote = int(oc.get("promote", 0) or 0) if test_outr else 0
     n_rank = 0
     if max_ev > 0 and len(evs) > max_ev:
         order = sorted(range(len(evs)), key=lambda k: -evs[k]["snr"])
         keep = set(order[:max_ev]) | ({inj_k} if inj_k is not None else set())
+        if inj_k is not None and inj_k not in order[:max_ev]:
+            evs[inj_k]["_extra"] = True                     # kept beyond the slots: takes none
+        for k in [k for k in order if k not in keep][:n_promote]:
+            evs[k]["_spare"] = True                         # presented only if a slot is freed
+            keep.add(k)
         for k in order:
             if k not in keep:
                 evs[k].setdefault("checks", dict(tested=False, reasons=[])).setdefault("reasons", []).append("rank")
@@ -410,30 +423,27 @@ def run(ctx: dict) -> dict:
         recovered, inj_k = G.match_injection(evs, inj, n_carry)
     G.name_events(evs, key, stamp)
     G.annotate(evs, cube, geom, fluxscale, psf, ctx.get("bright_sources"))
-    rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"])
-                  for r in ("narrowband", "not_in_vis", "moving", "rank")}
-    _write_rejected(outdir, rejected, rej, stamp)
-    if rejected:
-        _say(ctx, f"auto-reject: dropped {len(rejected) - n_rank} of {len(evs) + len(rejected)} events "
-                  f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, moving "
-                  f"{rej_counts['moving']}); {n_rank} more beyond the brightest {max_ev}"
-                  + ("; THE INJECTION WAS REJECTED" if any(e.get("injection") for e in rejected) else ""))
 
     # ---- products
     T1 = time.time()
     max_full = int(cp.get("max_full_events", 10))
-    max_outr = int(cp.get("max_outrigger_events", 2))     # ~45 s each (3 tclean images) + make_all_ms once
-    do_outr = bool(cp.get("outriggers", True)) and not ctx.get("skip_outriggers")
     full = sorted(evs, key=lambda e: -e["snr"])[:max_full]
     full_ids = {e["event_id"] for e in full}
-    outr_ids = {e["event_id"] for e in full[:max_outr]} if do_outr else set()
     # panels + lc for at most max_plot_events by S/N (RFI storms: the rest are listed without PNGs)
     plot_ids = {e["event_id"] for e in sorted(evs, key=lambda e: -e["snr"])[:max_plot]}
 
     all_ms_cache: dict = {}
     t_outr = 0.0
-    for e in evs:
+    outr_left = max_outr if do_outr else 0                # outrigger cutouts, brightest first
+    n_slots = 0                                           # presented events (not the extra injection)
+    outr_rejected, unpromoted = [], []
+    for e in sorted(evs, key=lambda e: -e["snr"]):
         eid = e["event_id"]
+        if e.get("_spare"):
+            if n_slots >= max_ev:                         # no slot freed: dropped by rank, as before
+                unpromoted.append(e)
+                continue
+            _say(ctx, f"{eid}: promoted into a slot freed by the outrigger test")
         files = dict(panels=f"{eid}_panels.png", lc=f"{eid}_lc.png", sblc=None, spec=None, npz=None, outriggers=False)
         if eid not in plot_ids:
             e["files"] = dict(files, panels=None, lc=None)
@@ -447,7 +457,8 @@ def run(ctx: dict) -> dict:
         npz = dict(core_before=core["before"], core_during=core["during"], core_after=core["after"],
                    core_diff=core["diff"])
         outr = None
-        if eid in outr_ids and ctx.get("make_all_ms"):
+        if outr_left > 0 and eid in full_ids:
+            outr_left -= 1
             t0 = time.time()
             try:
                 outr = _outriggers(ctx, e, plane_src, (ba, bb), (a0, b0), (aa, ab), all_ms_cache, n_threads)
@@ -465,6 +476,25 @@ def run(ctx: dict) -> dict:
                 errors["outriggers"] = f"{type(ex).__name__}: {ex}"
                 outr = None
             t_outr += time.time() - t0
+        if outr is not None and test_outr:
+            try:
+                o_res = SP.outrigger_check(core, outr, oc)
+            except Exception as ex:                               # a failed test never rejects
+                log.exception("%s: outrigger test failed", eid)
+                o_res = dict(tested=False, error=f"{type(ex).__name__}: {ex}")
+            ch = e.setdefault("checks", dict(tested=False, reasons=[]))
+            ch.setdefault("reasons", [])
+            ch["outriggers"] = o_res
+            if o_res.get("fail"):
+                ch["reasons"].append("not_in_outriggers")
+                if e.get("planet"):
+                    ch["exempt"] = "planet"
+                else:
+                    e["_outr_rejected"] = True
+                    outr_rejected.append(e)
+                    outr_left += 1                                # the slot goes to the next event
+        if not e.get("_extra") and not e.get("_outr_rejected"):
+            n_slots += 1
         title = (f"{e['name']}  S/N {e['snr']:.1f}  "
                  f"{e['s_true_mjy']:.1f} mJy (beam-corr.)  {e['duration_s']:.0f} s  w={e['window_s']:.0f} s {e['stat']}"
                  + ("  [injection]" if e.get("injection") else ""))
@@ -527,6 +557,23 @@ def run(ctx: dict) -> dict:
         if errors:
             e["product_errors"] = errors
     t_products = time.time() - T1
+    if outr_rejected or unpromoted:
+        for e in unpromoted:
+            e.setdefault("checks", dict(tested=False, reasons=[])).setdefault("reasons", []).append("rank")
+            n_rank += 1
+        drop = {id(e) for e in outr_rejected + unpromoted}
+        rejected += outr_rejected + unpromoted
+        evs = [e for e in evs if id(e) not in drop]
+        recovered, inj_k = G.match_injection(evs, inj, n_carry)
+    rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"])
+                  for r in ("narrowband", "not_in_vis", "moving", "not_in_outriggers", "rank")}
+    _write_rejected(outdir, rejected, rej, stamp)
+    if rejected:
+        _say(ctx, f"auto-reject: dropped {len(rejected) - n_rank} of {len(evs) + len(rejected)} events "
+                  f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, moving "
+                  f"{rej_counts['moving']}, not_in_outriggers {rej_counts['not_in_outriggers']}); "
+                  f"{n_rank} more beyond the brightest {max_ev}"
+                  + ("; THE INJECTION WAS REJECTED" if any(e.get("injection") for e in rejected) else ""))
 
     out_evs = [_clean_event(e) for e in evs]
     tmp = os.path.join(outdir, "events.json.tmp")

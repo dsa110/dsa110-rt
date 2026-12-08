@@ -316,19 +316,96 @@ def summarise(flux_true: np.ndarray, wsum: np.ndarray, freq: np.ndarray, span: t
 #   narrowband: best window of <= 3 adjacent sub-bands (<= 35 MHz) / whole band, as inverse-variance S/N: 0.65 for
 #     both injections, 0.45-0.7 for a flat spectrum; 2.0-4.8 for 38 satellite / band-edge RFI events. >= 2.0 needs
 #     the signal confined to ~3 of the 16 sub-bands; the window must also hold >= 10 sigma.
+#   not_in_outriggers (user request 2026-12-08): see outrigger_check.
 REJECT_DEFAULTS = dict(enabled=True,
                        not_in_vis=dict(snr_max=3.0, flux_ratio_max=0.4),
                        narrowband=dict(ratio_min=2.0, snr_min=10.0, max_subbands=3),
-                       moving=dict(enabled=True, min_n=4, tol_arcmin=6.0, v_deg_min=[0.05, 30.0], use_prev_chunk=True))
+                       moving=dict(enabled=True, min_n=4, tol_arcmin=6.0, v_deg_min=[0.05, 30.0], use_prev_chunk=True),
+                       not_in_outriggers=dict(enabled=True, radius_px=10, eta=0.6, k=1.5, min_depth=4.0,
+                                              steady_frac=0.15, noise_rmin_px=20, core_rmin_px=6, promote=1))
 
 
 def reject_cfg(cfg: dict | None) -> dict:
     """configs/slowtrans.yaml `reject` merged over REJECT_DEFAULTS."""
     r = (cfg or {}).get("reject") or {}
     out = dict(enabled=bool(r.get("enabled", REJECT_DEFAULTS["enabled"])))
-    for k in ("not_in_vis", "narrowband", "moving"):
+    for k in ("not_in_vis", "narrowband", "moving", "not_in_outriggers"):
         out[k] = dict(REJECT_DEFAULTS[k], **(r.get(k) or {}))
     return out
+
+
+def _rstd_outside(im: np.ndarray, rmin: float) -> float:
+    """Robust (1.4826 MAD) sigma of the finite pixels of a cutout farther than rmin px from its centre."""
+    n0, n1 = im.shape
+    yy, xx = np.mgrid[:n0, :n1]
+    a = im[(np.hypot(yy - n0 // 2, xx - n1 // 2) > rmin) & np.isfinite(im)]
+    if a.size < 50:
+        return float("nan")
+    return float(1.4826 * np.median(np.abs(a - np.median(a))))
+
+
+def outrigger_check(core: dict, outr: dict | None, oc: dict) -> dict:
+    """Is the event in the core+outrigger images? (user request 2026-12-08: auto-reject events that are significantly
+    ABSENT from them.)
+
+    core / outr: products' cutouts {before, during, after, diff} (Jy/beam apparent, centred on the event; core 20"
+    pixels from the search cube, outr 3" pixels, tclean of the all-antenna MS: raw, bcal only, unpeeled). Both are
+    the same units: injections give outrigger/core 0.78-1.28 (9/9). Measured on the 123 events of 12-07/08:
+      fo  = max of outr.diff within radius_px of the centre (30": core position error; injections <= 18" off;
+            the max is biased UP by noise, which only makes a rejection harder);
+      fc  = core.diff peak in the central 3x3 (the value in the panel title);
+      sigma_tot^2 = sigma_o^2 + (eta sigma_c)^2 + (steady_frac B)^2: sigma_o / sigma_c robust sigma of the
+            outrigger / core diff away from the centre; B the steady (mean before/after) outrigger flux at the
+            position -- the unpeeled all.ms leaves 5-11 % of a steady source in the diff, so a flare of a bright
+            source is not rejected on that residual.
+    Rejected iff depth = fc/sigma_tot >= min_depth (the outriggers could see it) AND fo + k sigma_tot < eta fc (the
+    outrigger flux is k sigma below eta of the core flux). eta 0.6 is below every real point source measured (9
+    injections >= 0.78; steady NVSS sources within 1.8 deg of the beam centre 0.61-1.44 of NVSS x PB x fluxscale).
+    Planting point sources of eta_true x fc in the 113 non-injection outrigger diff images: real sources lost
+    ~0 % (eta_true 1.0), 0.1 % (0.75), 1.3 % (0.6); 12/113 observed events rejected, 0/9 injections. Requiring
+    an outrigger DETECTION instead (S/N >= 4) would reject 101/113 but also 49 % of real sources at eta_true 1:
+    most events' outrigger images are only 2-5 sigma deep at the core flux (docs/slowtrans/DESIGN.md).
+
+    Returns dict(tested=False) when the test cannot run (no images, NaN, non-positive core flux)."""
+    out = dict(tested=False)
+    if outr is None or core is None:
+        return out
+    od, cd = outr.get("diff"), core.get("diff")
+    if od is None or cd is None or np.ndim(od) != 2 or np.ndim(cd) != 2:
+        return out
+    od, cd = np.asarray(od, float), np.asarray(cd, float)
+    if not np.isfinite(od).any() or not np.isfinite(cd).any():
+        return out
+    R = float(oc["radius_px"])
+    n0, n1 = od.shape
+    yy, xx = np.mgrid[:n0, :n1]
+    disc = np.hypot(yy - n0 // 2, xx - n1 // 2) <= R
+    vals = od[disc & np.isfinite(od)]
+    c0, c1 = cd.shape[0] // 2, cd.shape[1] // 2
+    cc = cd[c0 - 1:c0 + 2, c1 - 1:c1 + 2]
+    if vals.size == 0 or not np.isfinite(cc).any():
+        return out
+    fo, fc = float(vals.max()), float(np.nanmax(cc))
+    so, sc = _rstd_outside(od, float(oc["noise_rmin_px"])), _rstd_outside(cd, float(oc["core_rmin_px"]))
+    B = 0.0
+    sides = [np.asarray(outr[k], float) for k in ("before", "after")
+             if outr.get(k) is not None and np.ndim(outr[k]) == 2 and np.shape(outr[k]) == od.shape
+             and np.isfinite(outr[k]).any()]
+    if sides:
+        st = sum(np.where(np.isfinite(s_), s_, 0.0) for s_ in sides) / np.maximum(
+            sum(np.isfinite(s_).astype(float) for s_ in sides), 1.0)
+        v = st[disc & np.any([np.isfinite(s_) for s_ in sides], axis=0)]
+        B = max(0.0, float(v.max())) if v.size else 0.0
+    if not (np.isfinite(so) and so > 0 and np.isfinite(sc) and fc > 0):
+        return out
+    eta, k = float(oc["eta"]), float(oc["k"])
+    stot = math.sqrt(so ** 2 + (eta * sc) ** 2 + (float(oc["steady_frac"]) * B) ** 2)
+    depth = fc / stot
+    fail = bool(depth >= float(oc["min_depth"]) and fo + k * stot < eta * fc)
+    return dict(tested=True, fail=fail, outr_mjy=_f(fo * 1e3, 2), core_mjy=_f(fc * 1e3, 2), ratio=_f(fo / fc),
+                outr_snr=_f(fo / so, 2), depth=_f(depth, 2), sigma_outr_mjy=_f(so * 1e3, 2),
+                sigma_core_mjy=_f(sc * 1e3, 2), steady_mjy=_f(B * 1e3, 1), sigma_tot_mjy=_f(stot * 1e3, 2),
+                margin_sigma=_f((eta * fc - fo) / stot, 2))
 
 
 def fd_sigma(x: np.ndarray, excl=(), min_pairs: int = 6) -> float:

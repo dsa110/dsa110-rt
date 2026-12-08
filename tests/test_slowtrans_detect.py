@@ -684,7 +684,7 @@ def test_run_drops_event_missing_in_visibilities(tmp_path, no_nvss, monkeypatch)
     rj = json.load(open(tmp_path / "rejected.json"))
     assert len(rj["events"]) == 1 and rj["events"][0]["checks"]["reasons"] == ["not_in_vis"]
     assert rj["events"][0]["injection"] and res["injection_recovered"] is False
-    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1, moving=0, rank=0) and res["n_events"] == 0
+    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1, moving=0, not_in_outriggers=0, rank=0) and res["n_events"] == 0
     assert rj["events"][0]["checks"].get("exempt") is None
 
 
@@ -709,3 +709,99 @@ def test_run_keeps_planet_event_failing_reject(tmp_path, no_nvss, monkeypatch):
     assert len(evs) == 1 and evs[0]["planet"]["name"] == "Jupiter"
     assert evs[0]["checks"]["reasons"] == ["not_in_vis"] and evs[0]["checks"]["exempt"] == "planet"
     assert res["n_vetoed"] == 0 and json.load(open(tmp_path / "rejected.json"))["events"] == []
+
+
+# ---- not_in_outriggers (user request 2026-12-08)
+OC = SP.reject_cfg(None)["not_in_outriggers"]
+
+
+def _cut(n, amp, rng, sigma, dx=0, dy=0):
+    im = rng.normal(0, sigma, (n, n))
+    if amp:
+        im += blob(n, n // 2 + dx, n // 2 + dy, amp, s=1.5)
+    return im
+
+
+def _core(rng, amp=0.020, sigma=0.002):
+    return dict(diff=_cut(96, amp, rng, sigma))
+
+
+def test_outrigger_check_keeps_a_point_source_seen_off_centre():
+    rng = np.random.default_rng(1)
+    outr = dict(before=_cut(160, 0, rng, 0.002), after=_cut(160, 0, rng, 0.002), diff=_cut(160, 0.020, rng, 0.002, 4, -3))
+    r = SP.outrigger_check(_core(rng), outr, OC)
+    assert r["tested"] and not r["fail"] and 0.8 < r["ratio"] < 1.4 and r["depth"] >= 4
+
+
+def test_outrigger_check_rejects_an_event_absent_from_deep_outrigger_images():
+    rng = np.random.default_rng(2)
+    outr = dict(before=_cut(160, 0, rng, 0.002), after=_cut(160, 0, rng, 0.002), diff=_cut(160, 0, rng, 0.002))
+    r = SP.outrigger_check(_core(rng), outr, OC)
+    assert r["tested"] and r["fail"] and r["ratio"] < 0.4 and r["margin_sigma"] > OC["k"]
+
+
+def test_outrigger_check_never_rejects_on_shallow_images():
+    """An outrigger image only ~2 sigma deep at the core flux says nothing: kept."""
+    rng = np.random.default_rng(3)
+    outr = dict(before=None, after=None, diff=_cut(160, 0, rng, 0.010))
+    r = SP.outrigger_check(_core(rng), outr, OC)
+    assert r["tested"] and not r["fail"] and r["depth"] < OC["min_depth"]
+
+
+def test_outrigger_check_protects_a_flare_of_a_bright_steady_source():
+    """The all-antenna MS is unpeeled: a 1 Jy steady source at the position may leave a negative diff residual."""
+    rng = np.random.default_rng(4)
+    steady = _cut(160, 1.0, rng, 0.002)
+    outr = dict(before=steady, after=steady, diff=_cut(160, -0.05, rng, 0.002))
+    r = SP.outrigger_check(_core(rng, amp=0.060), outr, OC)
+    assert r["tested"] and not r["fail"] and r["steady_mjy"] > 900
+
+
+def test_outrigger_check_untestable_inputs():
+    rng = np.random.default_rng(5)
+    assert SP.outrigger_check(_core(rng), None, OC) == dict(tested=False)
+    assert SP.outrigger_check(_core(rng), dict(diff=None), OC) == dict(tested=False)
+    assert SP.outrigger_check(_core(rng, amp=-0.02), dict(diff=_cut(160, 0, rng, 0.002)), OC) == dict(tested=False)
+
+
+def test_run_drops_event_absent_from_outriggers_and_promotes_the_next(tmp_path, no_nvss, monkeypatch):
+    """The brightest event is absent from the (deep) outrigger images: it goes to rejected.json with reason
+    not_in_outriggers (keeping its files), and the third-brightest takes the freed slot."""
+    def no_spectra(*a, **k):
+        raise RuntimeError("no MS in the test")
+    monkeypatch.setattr(P.SP, "cube_spectra", no_spectra)
+    n, n_carry, T = 256, 11, 35
+    cube = np.random.default_rng(12).normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    boxes = [((60, 225), 0.014, (14, 18)), ((200, 225), 0.011, (16, 20)), ((200, 50), 0.009, (20, 24)),
+             ((120, 30), 0.0075, (26, 30))]
+    for (x, y), amp, (a, b) in boxes:
+        cube[a:b] += blob(n, x, y, amp)
+    ctx = _ctx(tmp_path, cube, n_carry)
+    ctx["cfg"]["products"].update(max_events_per_chunk=2, max_outrigger_events=2)
+    geom = DT.Geometry(ctx["header"], ctx["mjd"], n_carry)
+    absent = geom.pix2world(60, 225)
+    calls = []
+
+    def fake_outriggers(c, e, plane_src, before, during, after, cache, n_threads):
+        rng = np.random.default_rng(len(calls))
+        calls.append(e["event_id"])
+        gone = G.ang_sep_deg(e["ra"], e["dec"], float(absent[0]), float(absent[1])) * 60 < 3
+        amp = 0.0 if gone else 0.02
+        return dict(before=_cut(160, 0, rng, 1e-3), during=None, after=_cut(160, 0, rng, 1e-3),
+                    diff=_cut(160, amp, rng, 1e-3), _errors=None, _timing_s=0.0)
+    monkeypatch.setattr(P, "_outriggers", fake_outriggers)
+    ctx["make_all_ms"] = lambda which: "all.ms"
+    res = P.run(ctx)
+    evs = json.load(open(tmp_path / "events.json"))
+    rj = json.load(open(tmp_path / "rejected.json"))["events"]
+    kept = sorted((round(float(geom.world2pix(e["ra"], e["dec"])[0])), round(float(geom.world2pix(e["ra"], e["dec"])[1])))
+                  for e in evs)
+    assert len(kept) == 2 and all(abs(k[0] - w[0]) <= 3 and abs(k[1] - w[1]) <= 3
+                                  for k, w in zip(kept, [(200, 50), (200, 225)])), kept
+    assert all(e["files"]["outriggers"] and e["checks"]["outriggers"]["tested"] for e in evs)
+    assert len(calls) == 3
+    out = [r for r in rj if "not_in_outriggers" in r["checks"]["reasons"]]
+    assert len(out) == 1 and out[0]["files"]["panels"] and os.path.exists(tmp_path / out[0]["files"]["panels"])
+    assert out[0]["checks"]["outriggers"]["fail"] is True
+    assert [r["checks"]["reasons"] for r in rj if r not in out] == [["rank"]]
+    assert res["rejected"]["not_in_outriggers"] == 1 and res["rejected"]["rank"] == 1 and res["n_events"] == 2
