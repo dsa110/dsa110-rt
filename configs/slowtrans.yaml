@@ -117,6 +117,18 @@ search:
                               # 96 % of S/N-10 injections, 91 % vs 79 % of onsets in the first 3 integrations
   detrend_nclip: 1
   detrend_clip_sigma: 3.0
+  window:                     # overlapping imaging windows (user decision 2026-12-07: "if [the beam-model fix] doesnt
+                              # work, do the overlapping windows"). The fitted drift beam did not remove the chunk-
+                              # boundary excess (boundary/interior event rate 1.82 -> 1.86 at 4.5 sigma): the artefacts
+                              # are excursions in the first/last ~4 integrations of each IMAGED MS, whatever its model.
+    mode: overlap             # overlap: image the previous chunk's last carry_ints + edge_ints integrations TOGETHER
+                              # with this chunk (one MS, one deep model / peel / flux scale), detrend the window with
+                              # one robust line, and evaluate each test in exactly one window, never on a window's
+                              # first or last edge_ints planes (worker.window_tests). Anything else: off (joint carry)
+    edge_ints: 4              # shadow 2026-12-07 (h23, 12 chunk pairs, window vs plain on the same toolchain): boundary/
+                              # interior 4.5-sigma blob rate 2.15 -> 0.94; raw >= 7 sigma detections 434 -> 138 (284 -> 19
+                              # within planes -3..+2 of the boundary); imaging stages 1.4-1.8x (docs/slowtrans/DESIGN.md)
+    max_degrade: 1            # a worker this far behind images the plain chunk (joint carry): ~1.6x less imaging
   nsig: 7.0                   # local sigma (40-px block MAD)
   sigma_block_px: 40
   min_true_mjy: 30.0          # beam- and flux-scale-corrected floor

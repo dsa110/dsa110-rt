@@ -331,10 +331,10 @@ def run(ctx: dict) -> dict:
     assert mjd.size == T, (mjd.size, T)
     plane_src = list(ctx.get("plane_src") or [("this", i - n_carry) for i in range(T)])
     fluxscale = _fluxscale(ctx.get("fluxscale"))
-    geom = Geometry(ctx["header"], mjd, n_carry, fwhm)
+    geom = Geometry(ctx["header"], mjd, n_carry, fwhm, phase_mjd_mid=ctx.get("phase_mjd_mid"))
 
     # ---- detection, grouping
-    dets, noise = detect(cube, n_carry, geom, fluxscale, cs, n_threads=n_threads)
+    dets, noise = detect(cube, n_carry, geom, fluxscale, cs, n_threads=n_threads, test_kw=ctx.get("test_kw"))
     psf = G.PSF.from_fits(ctx.get("psf_fits"))
     dets1 = G.sidelobe_merge(dets, geom.pix_arcmin, float(cs.get("sidelobe_merge_arcmin", 20)))
     groups = G.same_position_groups(dets1, float(cs.get("same_pos_arcmin", 3)))

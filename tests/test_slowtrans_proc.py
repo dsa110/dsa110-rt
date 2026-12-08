@@ -429,3 +429,71 @@ def test_freq_mask_gps_band():
     assert np.all((fm + df / 2e6 > 1379.0) & (fm - df / 2e6 < 1389.0))
     assert 40 <= m.sum() <= 43
     assert not freq_mask(f, None).any() and not freq_mask(f, []).any()
+
+
+# ----------------------------------------------------------------------------------------------- overlapping windows
+def _win_cfg(tmp_path):
+    return {"h20": {"incoming": str(tmp_path / "incoming"), "cubes": str(tmp_path / "cubes")}}
+
+
+def test_window_source_uses_previous_job_or_claim(tmp_path):
+    cfg = _win_cfg(tmp_path)
+    job = dict(stamp="2026-12-07T204312", prev_stamp="2026-12-07T203803", template_sig="abc", injection=None)
+    assert msprep.window_source(cfg, dict(job, prev_stamp=None), 15)[0] is None
+    win, why = msprep.window_source(cfg, job, 15)
+    assert win is None and "no job file" in why
+    pdir = tmp_path / "incoming" / "2026-12-07T203803"; pdir.mkdir(parents=True)
+    (pdir / "a.hdf5").write_text("x")
+    pj = dict(files=["a.hdf5", "b.hdf5"], template_sig="abc", injection={"id": "i1"})
+    (pdir / "job.claimed.h20.1").write_text(json.dumps(pj))
+    win, why = msprep.window_source(cfg, job, 15)
+    assert win is None and "not all on this host" in why
+    (pdir / "b.hdf5").write_text("x")
+    win, why = msprep.window_source(cfg, job, 15)
+    assert why == "" and win["n_carry"] == 15 and win["prev_injection"] == {"id": "i1"}
+    assert [os.path.basename(f) for f in win["prev_files"]] == ["a.hdf5", "b.hdf5"]
+    win, why = msprep.window_source(cfg, dict(job, template_sig="other"), 15)
+    assert win is None and "another template" in why
+
+
+def test_read_window_joins_and_refuses_gaps(monkeypatch):
+    dt = TINT_S / 86400.0
+    nbl, nch = 3, 2
+
+    def fake(mjd0, dec=0.28):
+        def f(files, tl, log=print, last=None):
+            assert tl["ntimes"] == 24
+            n0 = 24 - last if last else 0; n = 24 - n0
+            m = mjd0 + np.arange(n0, 24) * dt
+            return dict(vis=np.full((n, nbl, nch, 2), mjd0, np.complex64), flag=np.zeros((n, nbl, nch, 2), bool),
+                        mjd=m, a1=np.arange(nbl), a2=np.arange(nbl) + 1, pt_dec=dec,
+                        covered=np.array([True, mjd0 > 0]), sb_chan=None)
+        return f
+    calls = {}
+
+    def reader(files, tl, log=print, last=None):
+        assert (files == "p") == (last == 15)          # the carry: only its last 15 integrations are read
+        return calls[files](files, tl, log, last)
+    monkeypatch.setattr(msprep, "read_uvh5", reader)
+    calls["p"] = fake(0.0); calls["t"] = fake(24 * dt)
+    d = msprep.read_window("p", "t", {"ntimes": 39}, 15)
+    assert d["vis"].shape[0] == 39 and np.allclose(d["mjd"], np.arange(9, 48) * dt)
+    assert np.all(d["vis"][:15] == 0) and np.all(d["vis"][15:] == 24 * dt)
+    assert list(d["covered"]) == [True, False]
+    calls["t"] = fake(30 * dt)
+    with pytest.raises(ValueError, match="not contiguous"):
+        msprep.read_window("p", "t", {"ntimes": 39}, 15)
+    calls["t"] = fake(24 * dt, dec=0.29)
+    with pytest.raises(ValueError, match="Dec changed"):
+        msprep.read_window("p", "t", {"ntimes": 39}, 15)
+
+
+def test_prev_window_from_saved_cube_meta(tmp_path):
+    cfg = _win_cfg(tmp_path); (tmp_path / "cubes").mkdir()
+    job = dict(prev_stamp="2026-12-07T203803")
+    assert worker.prev_window(cfg, dict(job, prev_stamp=None)) is False
+    assert worker.prev_window(cfg, job) is None
+    (tmp_path / "cubes" / "2026-12-07T203803.json").write_text(json.dumps({"mjd": []}))
+    assert worker.prev_window(cfg, job) is False
+    (tmp_path / "cubes" / "2026-12-07T203803.json").write_text(json.dumps({"window_n_carry": 15}))
+    assert worker.prev_window(cfg, job) is True

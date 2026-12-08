@@ -49,7 +49,7 @@ MAD_K = 1.4826
 class Geometry:
     """Image WCS + drifting primary-beam centre for one chunk's residual-image grid."""
 
-    def __init__(self, header: dict, mjd, n_carry: int, fwhm_at_1405: float = 3.4):
+    def __init__(self, header: dict, mjd, n_carry: int, fwhm_at_1405: float = 3.4, phase_mjd_mid: float | None = None):
         from astropy.io import fits
         from astropy.wcs import WCS
         h = fits.Header()
@@ -67,7 +67,9 @@ class Geometry:
         self.pix_arcmin = self.pix_deg * 60.0
         self.mjd = np.asarray(mjd, float)
         this = self.mjd[n_carry:] if len(self.mjd) > n_carry else self.mjd
-        self.mjd_mid = 0.5 * (this[0] + this[-1])
+        # the phase centre (CRVAL) is the meridian at the MS mid-time: this chunk's planes when the carried planes are
+        # reprojected from the previous chunk; the whole window when the chunk is imaged with its carry (overlap)
+        self.mjd_mid = float(phase_mjd_mid) if phase_mjd_mid is not None else 0.5 * (this[0] + this[-1])
         self.fwhm = fwhm_at_1405
 
     def beam_centre(self, mjd):
@@ -96,21 +98,36 @@ class Geometry:
 
 
 # ----------------------------------------------------------------------------------------------- tests
-def test_list(T: int, n_carry: int, windows=(1, 2, 4), stats=("sym", "step")) -> list[tuple]:
+def test_list(T: int, n_carry: int, windows=(1, 2, 4), stats=("sym", "step"), first: int = 0,
+              lead: int | None = None, defer: tuple | None = None) -> list[tuple]:
     """All (w, stat, t) tests to evaluate on a cube of T planes whose first n_carry planes are carried.
 
     t is the index of S_w(t) in the statistic's definition (see module doc). Returns tuples
-    (w, stat, t, a, b) with [a, b) the planes the test uses."""
+    (w, stat, t, a, b) with [a, b) the planes the test uses; by default every test whose last plane b-1 is in this
+    chunk (>= n_carry). Overlapping imaging windows (search.window) partition the tests between consecutive windows
+    so that no test touches the first or last `edge` planes of the window it is evaluated in:
+      first: drop tests touching planes < first (the window's leading edge planes);
+      lead:  evaluate tests whose last plane is >= lead instead of >= n_carry (lead = n_carry - edge picks up the
+             tests the previous window deferred);
+      defer: (b_gt, a_ge) drop tests with b > b_gt AND a >= a_ge - they touch this window's trailing edge planes
+             (b_gt = T - edge) but lie wholly inside the next window's interior (a_ge = chunk length + edge), where
+             the next window (lead = n_carry - edge) evaluates them."""
     out = []
+    first = max(0, int(first))
+    last_min = int(n_carry if lead is None else lead)
+    dfb, dfa = (int(defer[0]), int(defer[1])) if defer else (T + 1, T + 1)
+
+    def keep(a, b):
+        return a >= first and b <= T and b - 1 >= last_min and not (b > dfb and a >= dfa)
     for w in windows:
         for t in range(T):
             if "sym" in stats:
                 a, b = t - w, t + 2 * w
-                if a >= 0 and b <= T and b - 1 >= n_carry:
+                if keep(a, b):
                     out.append((w, "sym", t, a, b))
             if "step" in stats:
                 a, b = t - w, t + w
-                if a >= 0 and b <= T and b - 1 >= n_carry:
+                if keep(a, b):
                     out.append((w, "step", t, a, b))
     return out
 
@@ -129,17 +146,19 @@ def window_means(cube: np.ndarray, w: int) -> np.ndarray:
 
 
 # ----------------------------------------------------------------------------------------------- detrend
-def detrend_cube(cube: np.ndarray, nclip: int = 1, k: float = 3.0) -> np.ndarray:
+def detrend_cube(cube: np.ndarray, nclip: int = 1, k: float = 3.0, fit_planes=None) -> np.ndarray:
     """cube (T, ny, nx) minus a per-pixel least-squares line a + b t, refitted nclip times without the samples more
     than k x (1.4826 per-pixel MAD of the residual) from the previous fit. NaN samples are ignored (and stay NaN);
-    pixels with < 2 finite samples get only their mean removed (or nothing). Returns a new float32 cube."""
+    pixels with < 2 finite samples get only their mean removed (or nothing). fit_planes (bool (T,) or None = all):
+    only these planes enter the fit; the line is subtracted from every plane. Returns a new float32 cube."""
     T = cube.shape[0]
     if T < 3:
         return np.asarray(cube, np.float32).copy()
     t = (np.arange(T, dtype=np.float32) - 0.5 * (T - 1))[:, None, None]
     fin = np.isfinite(cube)
     c = np.where(fin, cube, 0.0).astype(np.float32)
-    w = fin.astype(np.float32)
+    usable = fin if fit_planes is None else fin & np.asarray(fit_planes, bool)[:, None, None]
+    w = usable.astype(np.float32)
     for it in range(nclip + 1):
         sw = w.sum(0); st = (w * t).sum(0); stt = (w * t * t).sum(0)
         sy = (w * c).sum(0); sty = (w * c * t).sum(0)
@@ -148,9 +167,9 @@ def detrend_cube(cube: np.ndarray, nclip: int = 1, k: float = 3.0) -> np.ndarray
         b = np.where(ok, (sw * sty - st * sy) / np.where(ok, den, 1.0), 0.0).astype(np.float32)
         a = np.where(sw > 0, (sy - b * st) / np.where(sw > 0, sw, 1.0), 0.0).astype(np.float32)
         if it < nclip:
-            r = np.where(fin, c - (a[None] + b[None] * t), np.nan)
-            s = MAD_K * np.nanmedian(np.abs(r), axis=0) if fin.any() else np.zeros(cube.shape[1:], np.float32)
-            keep = fin & (np.abs(np.nan_to_num(r)) <= k * np.nan_to_num(s)[None])
+            r = np.where(usable, c - (a[None] + b[None] * t), np.nan)
+            s = MAD_K * np.nanmedian(np.abs(r), axis=0) if usable.any() else np.zeros(cube.shape[1:], np.float32)
+            keep = usable & (np.abs(np.nan_to_num(r)) <= k * np.nan_to_num(s)[None])
             # never clip a pixel below 3 samples: keep its previous weights
             enough = keep.sum(0) >= 3
             w = np.where(enough[None], keep, w > 0).astype(np.float32)
@@ -301,7 +320,8 @@ def local_peaks(D: np.ndarray, thr: np.ndarray, size: int = 9, max_cand: int = 2
 
 # ----------------------------------------------------------------------------------------------- driver
 def detect(cube: np.ndarray, n_carry: int, geom: Geometry, fluxscale: float, cfg_search: dict,
-           n_threads: int | None = None, inner_radius_deg: float | None = None) -> tuple[list[dict], dict]:
+           n_threads: int | None = None, inner_radius_deg: float | None = None,
+           test_kw: dict | None = None) -> tuple[list[dict], dict]:
     """Run every test on the cube. Returns (detections, noise) with noise = {w: {"sym": [median sigma per test],
     "step": [...]}} in image-unit Jy.
 
@@ -323,7 +343,7 @@ def detect(cube: np.ndarray, n_carry: int, geom: Geometry, fluxscale: float, cfg
     drift = SIDEREAL_DEG_PER_DAY * float(np.ptp(geom.mjd)) + 0.1
     reach = np.hypot(xx - float(cx), yy - float(cy)) * geom.pix_deg < rmax + drift
 
-    tests = test_list(T, n_carry, windows, stats)
+    tests = test_list(T, n_carry, windows, stats, **(test_kw or {}))   # first/lead/defer: overlapping windows
     S = {w: window_means(cube, w) for w in windows}
     noise = {w: {"sym": [], "step": []} for w in windows}
 

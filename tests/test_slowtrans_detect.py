@@ -55,6 +55,82 @@ def test_test_list_requires_new_data():
         assert (b - a) == (3 * w if st == "sym" else 2 * w)
 
 
+def _window_stream(modes, L=24, carry=11, edge=4, windows=(1, 2, 4)):
+    """Global (w, stat, t) tests evaluated by a chunk sequence; modes[c] in {"plain", "window"}; chunk 0 is plain
+    without carry. Returns {global test: times evaluated}."""
+    from dsart.slowtrans import worker as W
+    seen = {}
+    for c, m in enumerate(modes):
+        win = m == "window" and c > 0
+        n_carry = 0 if c == 0 else (carry + edge if win else carry)
+        T = L + n_carry
+        prev_def = c > 1 and modes[c - 1] == "window"
+        kw = W.window_tests(T, n_carry, edge, win, prev_def) if c > 0 else {}
+        g0 = c * L - n_carry
+        for w, st, t, a, b in DT.test_list(T, n_carry, windows, **kw):
+            k = (w, st, g0 + t)
+            seen[k] = seen.get(k, 0) + 1
+    return seen
+
+
+def test_window_tests_partition_exactly_once_off_the_edges():
+    """Overlapping windows (C = 11 + 4): every test of the stream is evaluated exactly once, none on a window's first
+    4 planes, and on its last 4 only the 12-plane sym w=4 tests that fit in no window's interior."""
+    from dsart.slowtrans import worker as W
+    L, edge, nch, windows = 24, 4, 6, (1, 2, 4)
+    full = {(w, st, t) for w, st, t, a, b in DT.test_list(L * nch, 0, windows)}
+    for modes in (["plain"] + ["window"] * (nch - 1),
+                  ["plain", "window", "plain", "window", "window", "plain"],      # fallbacks both ways
+                  ["plain", "plain", "window", "window", "plain", "plain"]):
+        seen = _window_stream(modes, L=L, edge=edge, windows=windows)
+        lost = set(full) - set(seen)
+        assert all(v == 1 for v in seen.values()), modes
+        assert set(seen) <= full
+        # only the last window's deferred tests are lost (no next chunk), and none if the stream ends plain
+        if modes[-1] == "plain":
+            assert not lost, (modes, sorted(lost)[:5])
+        else:
+            assert lost and all(t + {"sym": 2, "step": 1}[st] * w > L * nch - edge for w, st, t in lost)
+    # edge planes inside a window
+    C = 15; T = L + C
+    kw = W.window_tests(T, C, edge, True, True)
+    tl = DT.test_list(T, C, windows, **kw)
+    assert min(a for *_, a, b in tl) >= edge
+    tail = [(w, st) for w, st, t, a, b in tl if b > T - edge]
+    assert tail and set(tail) == {(4, "sym")}
+
+
+def test_window_tests_off_without_edges():
+    from dsart.slowtrans import worker as W
+    assert W.window_tests(39, 15, 0, True, True) == {}
+    assert W.window_tests(35, 11, 4, False, False) == {}
+    assert W.window_tests(35, 11, 4, False, True) == {"lead": 7}
+
+
+def test_detrend_fit_planes_ignores_window_edges():
+    """An excursion in the first 4 planes biases a full-window line; fitted without them it stays out of the
+    interior and is left whole in the edge planes."""
+    T, n = 39, 8
+    t = np.arange(T, dtype=np.float32)
+    cube = (0.3 + 0.01 * t)[:, None, None] * np.ones((T, n, n), np.float32)
+    cube[:4] += np.array([-13, -9, -6, -2], np.float32)[:, None, None]
+    full = DT.detrend_cube(cube, nclip=0)
+    fitp = np.zeros(T, bool); fitp[4:T - 4] = True
+    edge = DT.detrend_cube(cube, nclip=0, fit_planes=fitp)
+    assert np.max(np.abs(edge[4:])) < 1e-4
+    assert np.max(np.abs(full[4:])) > 0.1
+    assert edge[0, 0, 0] == pytest.approx(-13, abs=1e-3)
+
+
+def test_geometry_phase_mid_overrides_this_chunk_mid():
+    hdr = header()
+    mjd = 61381.0 + np.arange(39) * TINT / 86400
+    g0 = DT.Geometry(hdr, mjd, 15)
+    g1 = DT.Geometry(hdr, mjd, 15, phase_mjd_mid=float(np.mean(mjd)))
+    assert g0.mjd_mid == pytest.approx(0.5 * (mjd[15] + mjd[-1]))
+    assert g1.mjd_mid == pytest.approx(float(np.mean(mjd)))
+
+
 def test_window_means_nan_propagates():
     c = np.ones((5, 4, 4), np.float32)
     c[2, 1, 1] = np.nan

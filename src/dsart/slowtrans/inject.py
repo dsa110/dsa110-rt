@@ -39,7 +39,10 @@ def apparent_flux(inj: dict, ra0_deg: float, dec0_deg: float, mjd_t: float, mjd_
             * float(im["fluxscale_default"]))
 
 
-def inject_ms(ms: str, inj: dict, cfg: dict, column: str = "DATA", log=print) -> dict:
+def inject_ms(ms: str, inj: dict, cfg: dict, column: str = "DATA", log=print, offset: int = 0) -> dict:
+    """Add the injection to `column` of every integration it covers. offset = MS integration index of the chunk's
+    integration 0 (an overlapping window: + n_carry for this chunk's injection, n_carry - 24 for the previous chunk's,
+    whose earlier integrations then fall before the window and are skipped). Recorded ints keep chunk indices."""
     from casacore.tables import table
     f = table(ms + "/FIELD", ack=False); ra0, de0 = f.getcol("PHASE_DIR")[0, 0]; f.close()
     sw = table(ms + "/SPECTRAL_WINDOW", ack=False); freq = sw.getcol("CHAN_FREQ")[0]; sw.close()
@@ -54,8 +57,11 @@ def inject_ms(ms: str, inj: dict, cfg: dict, column: str = "DATA", log=print) ->
     try:
         tm = t.getcol("TIME"); ut = np.unique(tm)
         mjd = ut / 86400.0; mid = float(np.mean(mjd))
-        t0 = int(inj["t0"]); t1 = min(len(ut), t0 + int(inj["nint"]))
-        for it in range(max(0, t0), t1):
+        t0 = int(inj["t0"]); t1 = t0 + int(inj["nint"])
+        for k in range(max(0, t0), t1):
+            it = k + int(offset)
+            if it < 0 or it >= len(ut):
+                continue
             rows = np.where(tm == ut[it])[0]; r0, nr = int(rows[0]), int(rows.size)
             uvw = t.getcol("UVW", r0, nr); D = t.getcol(column, r0, nr); F = t.getcol("FLAG", r0, nr)
             S = apparent_flux(inj, ra0d, de0d, mjd[it], mid, freq, cfg)                 # (ch,)
@@ -63,7 +69,7 @@ def inject_ms(ms: str, inj: dict, cfg: dict, column: str = "DATA", log=print) ->
             V = (S[None, :] * np.exp(2j * np.pi * ph)).astype(np.complex64)
             D += np.where(F, 0, V[:, :, None])           # keep zeros under flags
             t.putcol(column, D, r0, nr)
-            done.append(dict(t=it, s_app_mjy_1405=round(float(np.interp(1.405e9, freq, S)) * 1e3, 3)))
+            done.append(dict(t=k, s_app_mjy_1405=round(float(np.interp(1.405e9, freq, S)) * 1e3, 3)))
     finally:
         t.close()
     log(f"injected {inj.get('id')} s_true {inj['s_true_mjy']} mJy at RA {inj['ra']:.4f} Dec {inj['dec']:.4f} "

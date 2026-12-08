@@ -184,6 +184,35 @@ def _products_run(ctx: dict) -> dict:
     return products.run(ctx) or {}
 
 
+def prev_window(cfg: dict, job: dict):
+    """Was the previous chunk imaged as an overlapping window (so it DEFERRED the tests touching its last edge_ints
+    planes to this chunk)? True/False from its saved cube metadata, None while it has none (still processing)."""
+    if not job.get("prev_stamp"):
+        return False
+    p = os.path.join(cfg["h20"]["cubes"], stamp_key(job["prev_stamp"]) + ".json")
+    try:
+        return bool(int(json.load(open(p)).get("window_n_carry") or 0))
+    except (OSError, ValueError):
+        return None
+
+
+def window_tests(n_planes: int, n_carry: int, edge: int, window: bool, prev_deferred: bool) -> dict:
+    """detect.test_list keywords for overlapping windows (search.window). A window of n_planes = n_carry (the previous
+    chunk's last carry_ints + edge_ints integrations) + this chunk: skip tests touching its first `edge` planes, DEFER
+    those touching its last `edge` planes that lie inside the next window's interior, and pick up the ones the previous
+    window deferred (prev_deferred) - every test is evaluated once, never on a window's edge planes. A joint-carry
+    chunk after a window (window False, prev_deferred) picks the deferred tests up from its carried planes."""
+    if edge <= 0:
+        return {}
+    kw = {}
+    if window:
+        L = n_planes - n_carry                    # this chunk's own planes; the next window starts at plane L
+        kw.update(first=edge, defer=(n_planes - edge, L + edge))
+    if prev_deferred:
+        kw["lead"] = max(0, n_carry - edge)
+    return kw
+
+
 def _flag_frac(ms: str, minuv: float) -> float:
     from casacore.tables import table
     import numpy as np
@@ -224,19 +253,48 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
     log(f"start: {len(job['files'])} sub-bands, bcal {job['bcal']}, template {job['template_sig']}, "
         f"prev {job.get('prev_stamp')}, injection {bool(job.get('injection'))}, degrade {degrade}")
     try:
+        # search.window.mode = overlap: image the chunk TOGETHER with the previous chunk's last carry_ints + edge_ints
+        # integrations (one model / peel / flux scale for every test that straddles the boundary); otherwise, or when
+        # that is impossible (no previous raw, Dec change, gap) or the worker is behind, the ordinary chunk + carry.
+        wcfg = cfg["search"].get("window") or {}
+        win = None; edge = 0
+        if wcfg.get("mode") == "overlap":
+            edge = int(wcfg.get("edge_ints", 4))
+            if degrade >= int(wcfg.get("max_degrade", 1)):
+                log(f"window: degrade {degrade} -> ordinary chunk (joint carry)")
+            else:
+                win, why = msprep.window_source(cfg, job, int(cfg["search"]["carry_ints"]) + edge)
+                if win is None:
+                    log(f"window: {why} -> ordinary chunk (joint carry)")
         with T("write"):
-            ms, info = msprep.prepare_chunk(cfg, job, "core", log)
+            try:
+                ms, info = msprep.prepare_chunk(cfg, job, "core", log, window=win)
+            except ValueError as e:
+                if win is None:
+                    raise
+                log(f"{e} -> ordinary chunk (joint carry)")
+                win = None
+                ms, info = msprep.prepare_chunk(cfg, job, "core", log)
+        ncw = int(info.get("n_carry") or 0)          # leading integrations of the previous chunk in this MS
+        if not win:
+            edge = 0
         ra0, dec0 = info["ra0_deg"], info["dec0_deg"]
         mjd = info["mjd"]; nt = info["ntimes"]
-        chunk.update(ntimes=nt, pointing=dict(dec_deg=round(info["pt_dec_deg"], 4), ra0_deg=round(ra0, 5),
-                                              dec0_deg=round(dec0, 5)),
-                     mjd_start=mjd[0] - 0.5 * TINT_S / 86400.0, mjd_mid=info["mjd_mid"],
+        chunk.update(ntimes=nt - ncw, pointing=dict(dec_deg=round(info["pt_dec_deg"], 4), ra0_deg=round(ra0, 5),
+                                                    dec0_deg=round(dec0, 5)),
+                     mjd_start=mjd[ncw] - 0.5 * TINT_S / 86400.0, mjd_mid=info["mjd_mid"],
                      dead_ants=info["dead_ants"], missing_chan_frac=info["missing_chan_frac"],
-                     writer=info["timings"])
+                     writer=info["timings"],
+                     window=dict(prev_key=win["prev_key"], n_carry=ncw, edge_ints=edge) if win else None)
         inj = job.get("injection")
         if inj:
             with T("inject"):
-                chunk["injection"] = dict(inj, **inject.inject_ms(ms, inj, cfg, "DATA", log))
+                chunk["injection"] = dict(inj, **inject.inject_ms(ms, inj, cfg, "DATA", log, offset=ncw))
+        if win and win.get("prev_injection"):
+            with T("inject_prev"):           # the previous chunk's injection where it falls inside the window
+                pinj = win["prev_injection"]
+                r = inject.inject_ms(ms, pinj, cfg, "DATA", log, offset=ncw - (nt - ncw))
+                chunk["window"]["prev_injection"] = dict(id=pinj.get("id"), ints=[d["t"] for d in r["ints"]])
         if cfg["imaging"].get("aoflagger", True):
             with T("aoflagger"):
                 imaging.aoflagger(ms, threads, "DATA", os.path.join(wdir, "aoflagger.log"))
@@ -332,24 +390,42 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
             if pm is None or not np.isfinite(pm) or pm > MAX_PLANE_MAD_MJY:   # garbage cube: no carry, no products
                 raise RuntimeError(f"residual cube plane MAD {pm} mJy > {MAX_PLANE_MAD_MJY} (model/calibration failure)")
             dtr = carry.detrend_mode(cfg)
-            if dtr == "linear":   # per-chunk line BEFORE saving: the next chunk carries detrended planes
-                cube = detect.detrend_cube(cube, **carry.detrend_kw(cfg))
-                meta["detrended"] = dtr
-            # 'joint': the cube is saved RAW; the next chunk fits one line + boundary step across both chunks
-            chunk["detrended"] = dtr
-            imaging.save_cube(cube, meta, os.path.join(h["cubes"], key + ".npy"), os.path.join(h["cubes"], key + ".json"))
+            if win:
+                # save this chunk's own 24 planes RAW (window-imaged), so a next chunk that cannot open a window can
+                # still carry them with the joint fit
+                imaging.save_cube(cube[ncw:], dict(meta, mjd=mjd[ncw:], shape=list(cube[ncw:].shape), window_n_carry=ncw),
+                                  os.path.join(h["cubes"], key + ".npy"), os.path.join(h["cubes"], key + ".json"))
+            else:
+                if dtr == "linear":   # per-chunk line BEFORE saving: the next chunk carries detrended planes
+                    cube = detect.detrend_cube(cube, **carry.detrend_kw(cfg))
+                    meta["detrended"] = dtr
+                # 'joint': the cube is saved RAW; the next chunk fits one line + boundary step across both chunks
+                chunk["detrended"] = dtr
+                imaging.save_cube(cube, meta, os.path.join(h["cubes"], key + ".npy"), os.path.join(h["cubes"], key + ".json"))
         log(f"cube: plane MAD {noise['plane_mad_mjy']:.2f} mJy, adjacent-diff {noise['adjdiff_mjy']:.2f} mJy, "
-            f"sym D {noise['sym_mad_mjy']}")
-        with T("carry"):
-            carried, cmjd, ctidx, cinfo = carry.load_prev(
-                cfg, job, hdr, mjd, info["pt_dec_deg"], wait_s=CARRY_WAIT_S, log=log,
-                on_wait=lambda: update_state(cfg, slot, step="carry-wait", key=key), all_planes=(dtr == "joint"))
-        if dtr == "joint":
-            with T("detrend"):
-                cube, carried, cmjd, ctidx, chunk["detrended"] = carry.detrend_for_search(
-                    cube, carried, cmjd, ctidx, cinfo, int(cfg["search"]["carry_ints"]), carry.detrend_kw(cfg), log=log)
-        big, bmjd, psrc, ncarry = carry.assemble(cube, mjd, carried, cmjd, ctidx)
-        del carried
+            f"sym D {noise['sym_mad_mjy']}" + (f"; window of {nt} = {ncw} carried + {nt - ncw}" if win else ""))
+        if win:
+            # one consistently processed window: a robust per-pixel line over all its planes; tests touching the first
+            # `edge` planes (the window's own start, where per-window model errors are largest) are not evaluated
+            with T("detrend"):      # the line is fitted without the edge planes, subtracted from all
+                fitp = np.zeros(nt, bool); fitp[edge:nt - edge] = True
+                cube = detect.detrend_cube(cube, **carry.detrend_kw(cfg), fit_planes=fitp)
+            chunk["detrended"] = "window"
+            big, bmjd, psrc, ncarry = cube, [float(x) for x in mjd], [("this", i) for i in range(nt)], ncw
+            cinfo = dict(mode="window", from_stamp=job.get("prev_stamp"), prev_key=win["prev_key"], n_ints=ncw,
+                         edge_ints=edge)
+        else:
+            with T("carry"):
+                carried, cmjd, ctidx, cinfo = carry.load_prev(
+                    cfg, job, hdr, mjd, info["pt_dec_deg"], wait_s=CARRY_WAIT_S, log=log,
+                    on_wait=lambda: update_state(cfg, slot, step="carry-wait", key=key), all_planes=(dtr == "joint"))
+            if dtr == "joint":
+                with T("detrend"):
+                    cube, carried, cmjd, ctidx, chunk["detrended"] = carry.detrend_for_search(
+                        cube, carried, cmjd, ctidx, cinfo, int(cfg["search"]["carry_ints"]), carry.detrend_kw(cfg),
+                        log=log)
+            big, bmjd, psrc, ncarry = carry.assemble(cube, mjd, carried, cmjd, ctidx)
+            del carried
         chunk["carry"] = dict(from_stamp=cinfo["from_stamp"], n_ints=ncarry) if ncarry else None
         chunk["carry_info"] = cinfo
         prevkey = stamp_key(job["prev_stamp"]) if job.get("prev_stamp") else None
@@ -362,8 +438,18 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
                 raise FileNotFoundError("no previous chunk")
             return msprep.make_all_ms(cfg, k, log)
 
+        # test partition between overlapping windows; prev_window is read now (the previous chunk has usually
+        # finished by the time this one is imaged); unknown -> it is assumed to have been a window like this one
+        wedge = int(wcfg.get("edge_ints", 4)) if wcfg.get("mode") == "overlap" else 0
+        pw = prev_window(cfg, job) if wedge else False
+        prev_def = bool(win) if pw is None else pw
+        if not win and ncarry != int(cfg["search"]["carry_ints"]):
+            prev_def = False                     # joint carry with a partial previous footprint: nothing to pick up
+        test_kw = window_tests(len(bmjd), ncarry, wedge, bool(win), prev_def)
+        chunk["tests"] = dict(test_kw, prev_window=pw) if test_kw else None
         ctx = dict(cfg=cfg, job=job, stamp=stamp, key=key, outdir=outdir, cube=big, n_carry=ncarry, mjd=bmjd,
-                   header=hdr, plane_src=psrc, ms={"this": ms, "prev": prev_ms}, data_column=column,
+                   test_kw=test_kw, phase_mjd_mid=info["mjd_mid"],
+                   header=hdr, plane_src=psrc, ms={"this": ms, "prev": None if win else prev_ms}, data_column=column,
                    fluxscale=fs["value"], bright_sources=chunk["bright_sources"],
                    psf_fits=os.path.join(imgdir, "deep-psf.fits"), make_all_ms=make_all_ms,
                    injection=chunk.get("injection") if inj else None,

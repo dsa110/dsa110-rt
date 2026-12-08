@@ -134,6 +134,29 @@ at planes 4–5 and 18–19 = the roots of P2), so adjacent chunks meet in a cus
 excess survives this, the fallback is overlapping imaging windows (each chunk imaged with the previous chunk's last
 11 integrations, ~1.46x imaging), so every boundary test sits inside one consistently modelled window.
 
+Overlapping imaging windows (`search.window.mode: overlap`, 2026-12-07 ~23:50). The drift beam did NOT remove the
+boundary excess: at a 4.5σ replay the boundary/interior blob rate was 1.82 before and 1.86 after. The artefacts are
+excursions in the first/last ~4 integrations of every IMAGED MS (e.g. −12.9, −8.9, −5.8, −2.2 mJy at a source-free
+position; N–S stripes and 1.52° grating-lobe blobs), whatever its model, at both ends. So each chunk is now imaged
+as ONE MS with the previous chunk's last carry_ints + edge_ints (11 + 4) integrations (39 in all; extended templates
+`core_w39.ms` / `all_w39.ms` built on first use from the 24-integration ones). Phase centre = the meridian at the
+WINDOW mid-time (`Geometry(phase_mjd_mid=...)`). One robust line per pixel is fitted on window planes 4..34 and
+subtracted from all. `worker.window_tests` partitions the tests between windows so that each is evaluated once and
+none on a window's first 4 planes; tests touching the last 4 are DEFERRED to the next window, which picks them up
+(`lead` = n_carry − edge) where they are interior. Only sym w=4 tests (12 planes, longer than the interior overlap)
+can still touch a trailing edge. The cube is saved as this chunk's 24 RAW planes (`window_n_carry` in its json), so
+a chunk that cannot open a window (no previous raw on h20, a Dec or template change, a gap, or degrade ≥ 1) falls
+back to the joint carry and, after a window, picks up the deferred tests from its carried planes. Injections: this
+chunk's at MS offset 15, the previous chunk's at 15 − 24 (its last integrations fall inside the window).
+Shadow test (h23, the 13 chunks 20:43–21:45, against the same chunks re-imaged in plain mode on h23 with the same
+toolchain): boundary/interior 4.5σ blob rate 2.15 [1.94, 2.51] → 0.94 [0.84, 1.03]; raw ≥ 7σ detections 434 → 138,
+of which at t −3..+2 284 → 19; interior ≥ 7σ 150 → 119. The injection in 21:19:17 was recovered at 13.2σ (production 13.3σ).
+Imaging stages cost 1.4–1.8x (window of 39 vs 24 integrations); the previous chunk is read for its last 15
+integrations only. Residual: small pile-ups of step w=4 blobs at the first/last allowed planes (window planes 4–8 and
+27–31; a slow wave peaks where its tests are cut off). h23's wsclean 2.6 / aoflagger 2.13 leave much more slow-wave
+structure than h20's 2.5 / 2.10 (plain mode ≥ 7σ detections 434 on h23 vs 31 in production on the same chunks), so the
+shadow is a relative test only.
+
 Within a chunk: (1) simultaneous detections within `sidelobe_merge_arcmin` → keep brightest (PSF sidelobes); (2)
 same position (< `same_pos_arcmin`) at any time/width/statistic → one EVENT whose members list every detection.
 Event flux & duration from the light curve at the peak pixel over the contiguous span ≥ 50 % of the in-window peak

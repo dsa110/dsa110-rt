@@ -188,14 +188,16 @@ def load_bcal(bcal: str, tmpl_freq: np.ndarray, nant: int, dead_frac: float = 0.
 
 
 # ----------------------------------------------------------------------------------------------- uvh5 read
-def read_uvh5(files, tl: dict, log=print) -> dict:
+def read_uvh5(files, tl: dict, log=print, last: int | None = None) -> dict:
     """Read the chunk's sub-band uvh5 files into the template layout.
     Returns vis (nt, nbl, nchan, 2) complex64 (uvh5 convention, NOT conj), flag (same, bool), mjd (nt,),
-    a1/a2 (template order), pt_dec (rad), sb_chan (list of channel-index arrays per file)."""
+    a1/a2 (template order), pt_dec (rad), sb_chan (list of channel-index arrays per file).
+    last: read only the last `last` integrations (the carry of an overlapping window); nt is then `last`."""
     import h5py
     nt, nbl, nch = tl["ntimes"], tl["nbl"], tl["freq"].size
-    vis = np.zeros((nt, nbl, nch, 2), np.complex64)
-    flag = np.ones((nt, nbl, nch, 2), bool)
+    n0 = nt - int(last) if last else 0              # first integration read (time-major: rows n0*nbl ...)
+    vis = np.zeros((nt - n0, nbl, nch, 2), np.complex64)
+    flag = np.ones((nt - n0, nbl, nch, 2), bool)
     ref = None; covered = np.zeros(nch, bool); sb_chan = []
     for k, f in enumerate(sorted(files)):
         with h5py.File(f, "r") as h:
@@ -222,8 +224,8 @@ def read_uvh5(files, tl: dict, log=print) -> dict:
             if covered[cidx].any():
                 raise ValueError(f"{os.path.basename(f)}: channels already filled by another file")
             covered[cidx] = True; sb_chan.append(cidx)
-            v = h["Data/visdata"][()].reshape(nt, nbl_f, fr.size, -1)
-            fl = h["Data/flags"][()].reshape(nt, nbl_f, fr.size, -1)
+            v = h["Data/visdata"][n0 * nbl_f:nt * nbl_f].reshape(nt - n0, nbl_f, fr.size, -1)
+            fl = h["Data/flags"][n0 * nbl_f:nt * nbl_f].reshape(nt - n0, nbl_f, fr.size, -1)
         if v.shape[-1] != 2:
             raise ValueError(f"{os.path.basename(f)}: expected 2 polarisations, got {v.shape[-1]}")
         # place: vis[:, :, cidx, :] = v[:, bidx]  (cidx is a contiguous run for one sub-band in practice)
@@ -236,16 +238,115 @@ def read_uvh5(files, tl: dict, log=print) -> dict:
             vis[:, :, cidx, :] = v[:, bidx]
             flag[:, :, cidx, :] = fl[:, bidx]
         del v, fl
-    mjd = ref["t"] - JD_MJD
+    mjd = ref["t"][n0:] - JD_MJD
     return dict(vis=vis, flag=flag, mjd=mjd, a1=tl["a1"], a2=tl["a2"], pt_dec=ref["pt_dec"], covered=covered,
                 sb_chan=sb_chan)
 
 
+def read_window(prev_files, files, tl: dict, n_carry: int, log=print) -> dict:
+    """An overlapping imaging window: the previous chunk's last n_carry integrations + this chunk's, in the layout
+    of an extended template (tl["ntimes"] = chunk Ntimes + n_carry). Raises ValueError if the two chunks cannot be
+    joined (pointing Dec, baseline layout or a time gap), so the caller falls back to an ordinary chunk."""
+    tlc = dict(tl, ntimes=int(tl["ntimes"]) - int(n_carry))
+    dp = read_uvh5(prev_files, tlc, log, last=int(n_carry))     # only the carried integrations
+    dt = read_uvh5(files, tlc, log)
+    if abs(dp["pt_dec"] - dt["pt_dec"]) > 1e-6:
+        raise ValueError("window: the pointing Dec changed between the chunks")
+    step = np.median(np.diff(dt["mjd"])) if len(dt["mjd"]) > 1 else 0.0
+    gap = (dt["mjd"][0] - dp["mjd"][-1]) / step if step else 0.0
+    if not 0.8 < gap < 1.2:
+        raise ValueError(f"window: the previous chunk ends {gap:.2f} integrations before this one (not contiguous)")
+    c = int(n_carry)
+    return dict(vis=np.concatenate([dp["vis"][-c:], dt["vis"]], 0), flag=np.concatenate([dp["flag"][-c:], dt["flag"]], 0),
+                mjd=np.concatenate([dp["mjd"][-c:], dt["mjd"]]), a1=dt["a1"], a2=dt["a2"], pt_dec=dt["pt_dec"],
+                covered=dt["covered"] & dp["covered"], sb_chan=dt["sb_chan"])
+
+
+def extend_template(src_ms: str, dst_ms: str, nt_out: int, log=print) -> str:
+    """A template with nt_out integrations made from src_ms (fewer) by appending copies of its first integrations
+    with later TIME stamps: write_ms overwrites DATA/FLAG/UVW/TIME per row, so only the row structure matters.
+    Built once per (template, nt_out) under a lock; dst_ms + '.ok' marks it complete."""
+    from casacore.tables import table
+    ok = dst_ms + ".ok"
+    if os.path.exists(ok):
+        return dst_ms
+    with open(dst_ms + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if os.path.exists(ok):
+            return dst_ms
+        tl = template_layout(src_ms)
+        nt, nbl = tl["ntimes"], tl["nbl"]
+        n_add = int(nt_out) - nt
+        if not 0 < n_add <= nt:
+            raise ValueError(f"extend_template: cannot go from {nt} to {nt_out} integrations")
+        tmp = dst_ms + ".building"
+        if os.path.exists(tmp):
+            shutil.rmtree(tmp)
+        shutil.copytree(src_ms, tmp)
+        t = table(tmp, readonly=False, ack=False)
+        try:
+            nr0 = t.nrows(); k = n_add * nbl
+            t.addrows(k)
+            for c in t.colnames():
+                try:
+                    v = t.getcol(c, 0, k)
+                except Exception:          # noqa: BLE001 - undefined / unreadable optional columns
+                    continue
+                t.putcol(c, v, nr0, k)
+            ut = np.unique(t.getcol("TIME", 0, nr0)); dt = float(np.median(np.diff(ut)))
+            tt = np.repeat(ut[-1] + dt * np.arange(1, n_add + 1), nbl)
+            t.putcol("TIME", tt, nr0, k)
+            if "TIME_CENTROID" in t.colnames():
+                t.putcol("TIME_CENTROID", tt, nr0, k)
+        finally:
+            t.close()
+        if template_layout(tmp)["ntimes"] != int(nt_out):
+            raise ValueError(f"extend_template: {tmp} does not have {nt_out} integrations")
+        if os.path.exists(dst_ms):
+            shutil.rmtree(dst_ms)
+        os.rename(tmp, dst_ms)
+        with open(ok, "w") as f:
+            json.dump(dict(src=src_ms, ntimes=int(nt_out)), f)
+        log(f"extended template {os.path.basename(src_ms)} {nt} -> {nt_out} integrations: {dst_ms}")
+    return dst_ms
+
+
+def window_source(cfg: dict, job: dict, n_carry: int) -> tuple[dict | None, str]:
+    """The previous chunk's raw files for an overlapping window: (dict(prev_key, prev_files, prev_injection,
+    n_carry), "") or (None, reason). Uses the previous chunk's job file in incoming/<prev>/ (job.json or a claim),
+    which exists from the moment it is queued, so the two chunks may be processed concurrently."""
+    import glob as _glob
+    from .common import stamp_key
+    if not job.get("prev_stamp") or int(n_carry) <= 0:
+        return None, "no previous chunk"
+    pk = stamp_key(job["prev_stamp"])
+    pdir = os.path.join(cfg["h20"]["incoming"], pk)
+    cands = [os.path.join(pdir, "job.json")] + sorted(_glob.glob(os.path.join(pdir, "job.claimed.*"))) \
+        + sorted(_glob.glob(os.path.join(pdir, "job.abandoned.*")))
+    pj = None
+    for c in cands:
+        try:
+            pj = json.load(open(c)); break
+        except (OSError, ValueError):
+            continue
+    if pj is None:
+        return None, f"no job file for the previous chunk {pk}"
+    if pj.get("template_sig") != job.get("template_sig"):
+        return None, f"previous chunk {pk} has another template ({pj.get('template_sig')})"
+    files = [os.path.join(pdir, f) for f in pj.get("files", [])]
+    if not files or not all(os.path.exists(f) for f in files):
+        return None, f"raw files of the previous chunk {pk} are not all on this host"
+    # sub-band sets may differ (a file missing in one chunk): read_uvh5 places channels per file, absent ones flagged
+    return dict(prev_key=pk, prev_files=files, prev_injection=pj.get("injection"), n_carry=int(n_carry)), ""
+
+
 # ----------------------------------------------------------------------------------------------- write
 def write_ms(files, template_ms: str, out_ms: str, bcal: str | None, antpos: np.ndarray, minuv_m: float = 50.0,
-             copy_template: bool = True, log=print, flag_freq_mhz=None) -> dict:
+             copy_template: bool = True, log=print, flag_freq_mhz=None, prev_files=None, n_carry: int = 0) -> dict:
     """Write one chunk into out_ms (a fresh copy of template_ms). bcal=None writes uncalibrated data (tests).
     flag_freq_mhz: [[lo, hi], ...] MHz ranges flagged in every row (permanent RFI masks).
+    prev_files + n_carry: an overlapping window (template_ms has n_carry extra integrations): the previous chunk's
+    last n_carry integrations first, then this chunk's; phase centre = meridian at the WINDOW mid-time.
     Returns an info dict (phase centre, times, flag statistics, timings)."""
     from casacore.tables import table
     T0 = time.time()
@@ -255,7 +356,7 @@ def write_ms(files, template_ms: str, out_ms: str, bcal: str | None, antpos: np.
         shutil.copytree(template_ms, out_ms)
     T1 = time.time()
     tl = template_layout(out_ms)
-    d = read_uvh5(files, tl, log)
+    d = read_window(prev_files, files, tl, n_carry, log) if prev_files else read_uvh5(files, tl, log)
     T2 = time.time()
     vis, flag, mjd = d["vis"], d["flag"], d["mjd"]
     nt, nbl, nch = vis.shape[:3]
@@ -320,7 +421,7 @@ def write_ms(files, template_ms: str, out_ms: str, bcal: str | None, antpos: np.
     info = dict(
         ra0_rad=ra0n, dec0_rad=float(dec0), ra0_deg=float(np.degrees(ra0n)), dec0_deg=float(np.degrees(dec0)),
         pt_dec_deg=float(np.degrees(d["pt_dec"])), mjd=[float(x) for x in mjd], mjd_mid=mid,
-        ntimes=int(nt), nbl=int(nbl), nchan=int(nch), n_files=len(files),
+        ntimes=int(nt), nbl=int(nbl), nchan=int(nch), n_files=len(files), n_carry=int(n_carry if prev_files else 0),
         missing_chan_frac=float(1.0 - d["covered"].mean()), dead_ants=dead,
         uvcut_row_frac=float(uvcut.mean()),
         freq_masked_chans=int(fmask.sum()), freq_mask_mhz=[list(map(float, r)) for r in (flag_freq_mhz or [])],
@@ -366,9 +467,16 @@ def msinfo_path(cfg: dict, key: str) -> str:
     return os.path.join(chunk_paths(cfg, key)["work"], "msinfo.json")
 
 
-def prepare_chunk(cfg: dict, job: dict, which: str = "core", log=print) -> tuple[str, dict]:
+def _window_template(tdir: str, which: str, n_carry: int, log=print) -> str:
+    src = os.path.join(tdir, f"{which}.ms")
+    nt = template_layout(src)["ntimes"]
+    return extend_template(src, os.path.join(tdir, f"{which}_w{nt + int(n_carry)}.ms"), nt + int(n_carry), log)
+
+
+def prepare_chunk(cfg: dict, job: dict, which: str = "core", log=print, window: dict | None = None) -> tuple[str, dict]:
     """Write work/<key>/<which>.ms for a job. Records msinfo.json (inputs + phase centre) so the all-antenna MS
-    can be made later with identical parameters. Returns (ms path, info)."""
+    can be made later with identical parameters. window (window_source): image the chunk together with the previous
+    chunk's last n_carry integrations (an extended template). Returns (ms path, info)."""
     key = job["key"]; p = chunk_paths(cfg, key)
     os.makedirs(p["work"], exist_ok=True)
     tdir = os.path.join(cfg["h20"]["templates"], job["template_sig"])
@@ -384,13 +492,17 @@ def prepare_chunk(cfg: dict, job: dict, which: str = "core", log=print) -> tuple
         raise FileNotFoundError(f"bcal table {bcal} not on h20")
     antpos = np.load(os.path.join(tdir, "antpos_itrf.npy"))
     out = os.path.join(p["work"], f"{which}.ms")
-    info = write_ms(files, os.path.join(tdir, f"{which}.ms"), out, bcal, antpos,
-                    float(cfg["imaging"]["minuv_m"]), log=log, flag_freq_mhz=cfg["imaging"].get("flag_freq_mhz"))
-    if int(sig.get("ntimes", info["ntimes"])) != info["ntimes"]:
-        raise ValueError(f"Ntimes {info['ntimes']} != template signature {sig.get('ntimes')}")
+    nc = int(window["n_carry"]) if window else 0
+    tmpl = _window_template(tdir, which, nc, log) if window else os.path.join(tdir, f"{which}.ms")
+    info = write_ms(files, tmpl, out, bcal, antpos, float(cfg["imaging"]["minuv_m"]), log=log,
+                    flag_freq_mhz=cfg["imaging"].get("flag_freq_mhz"),
+                    prev_files=window["prev_files"] if window else None, n_carry=nc)
+    if int(sig.get("ntimes", info["ntimes"] - nc)) + nc != info["ntimes"]:
+        raise ValueError(f"Ntimes {info['ntimes']} != template signature {sig.get('ntimes')} + carry {nc}")
     meta = dict(key=key, stamp=job["stamp"], files=files, bcal=bcal, template=tdir, injection=job.get("injection"),
                 flag_freq_mhz=cfg["imaging"].get("flag_freq_mhz"),
-                fluxscale_default=float(cfg["imaging"]["fluxscale_default"]))
+                fluxscale_default=float(cfg["imaging"]["fluxscale_default"]),
+                window=dict(window, prev_files=list(window["prev_files"])) if window else None)
     mi = msinfo_path(cfg, key)
     allinfo = json.load(open(mi)) if os.path.exists(mi) else {}
     allinfo.update(meta); allinfo[which] = info
@@ -417,12 +529,20 @@ def make_all_ms(cfg: dict, key: str, log=print) -> str:
         if os.path.exists(ok):
             return out
         antpos = np.load(os.path.join(meta["template"], "antpos_itrf.npy"))
-        info = write_ms(meta["files"], os.path.join(meta["template"], "all.ms"), out, meta["bcal"], antpos,
+        win = meta.get("window")
+        if win and not all(os.path.exists(f) for f in win["prev_files"]):
+            raise FileNotFoundError(f"raw files of {win['prev_key']} (the window's carry) no longer on h20")
+        nc = int(win["n_carry"]) if win else 0
+        tmpl = _window_template(meta["template"], "all", nc, log) if win else os.path.join(meta["template"], "all.ms")
+        info = write_ms(meta["files"], tmpl, out, meta["bcal"], antpos,
                         float(cfg["imaging"]["minuv_m"]), log=log,
-                        flag_freq_mhz=meta.get("flag_freq_mhz", cfg["imaging"].get("flag_freq_mhz")))
+                        flag_freq_mhz=meta.get("flag_freq_mhz", cfg["imaging"].get("flag_freq_mhz")),
+                        prev_files=win["prev_files"] if win else None, n_carry=nc)
+        from . import inject
         if meta.get("injection"):
-            from . import inject
-            inject.inject_ms(out, meta["injection"], cfg, column="DATA", log=log)
+            inject.inject_ms(out, meta["injection"], cfg, column="DATA", log=log, offset=nc)
+        if win and win.get("prev_injection"):
+            inject.inject_ms(out, win["prev_injection"], cfg, column="DATA", log=log, offset=nc - (info["ntimes"] - nc))
         with open(ok, "w") as f:
             json.dump(info, f)
     return out
