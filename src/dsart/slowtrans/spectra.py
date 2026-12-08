@@ -322,14 +322,17 @@ REJECT_DEFAULTS = dict(enabled=True,
                        narrowband=dict(ratio_min=2.0, snr_min=10.0, max_subbands=3),
                        moving=dict(enabled=True, min_n=4, tol_arcmin=6.0, v_deg_min=[0.05, 30.0], use_prev_chunk=True),
                        not_in_outriggers=dict(enabled=True, radius_px=10, eta=0.6, k=1.5, min_depth=4.0,
-                                              steady_frac=0.15, noise_rmin_px=20, core_rmin_px=6, promote=1))
+                                              steady_frac=0.15, noise_rmin_px=20, core_rmin_px=6, promote=1),
+                       structured_field=dict(enabled=True, c2m_min=2.0, c2m_radius_px=40, stripe_min=0.3,
+                                             core_line_min=0.4, core_line_offset_px=9, confirm_ratio=[0.6, 2.0],
+                                             confirm_snr=5.0, confirm_depth=3.0))
 
 
 def reject_cfg(cfg: dict | None) -> dict:
     """configs/slowtrans.yaml `reject` merged over REJECT_DEFAULTS."""
     r = (cfg or {}).get("reject") or {}
     out = dict(enabled=bool(r.get("enabled", REJECT_DEFAULTS["enabled"])))
-    for k in ("not_in_vis", "narrowband", "moving", "not_in_outriggers"):
+    for k in ("not_in_vis", "narrowband", "moving", "not_in_outriggers", "structured_field"):
         out[k] = dict(REJECT_DEFAULTS[k], **(r.get(k) or {}))
     return out
 
@@ -409,6 +412,60 @@ def outrigger_check(core: dict, outr: dict | None, oc: dict) -> dict:
                 verdict=outrigger_verdict(depth, float(oc["min_depth"])))
 
 
+def structure_check(core: dict, outr: dict | None, o_res: dict | None, sf: dict) -> dict:
+    """Is the event on bright steady structure that the outriggers do not confirm? (user decision 2026-12-08: a HARD
+    auto-reject.) The user classified 40 candidates of 12-07/08 as 'bright EW sidelobe' (17 events), 'bright NS
+    sidelobe' (14) and 'bright resolved / overlapping source' (10) in the core+outrigger images. Measured on the
+    steady outrigger image S = mean(before, after) - its median (3" pixels, unpeeled) and the core diff, all as
+    fractions of the event's core flux fc (outrigger_check core_mjy):
+      c2m       = max |S| within c2m_radius_px (2') / fc        (a bright source or ring at / near the position)
+      stripe    = max(std of S's row means, std of its column means) / fc   (EW / NS sidelobe bands)
+      core_line = 90th percentile of |core diff row mean (central 3 rows)| beyond core_line_offset_px / fc
+                  (an E-W line through the event in the core diff)
+    structured = c2m >= c2m_min OR stripe >= stripe_min OR core_line >= core_line_min;
+    confirmed  = the outriggers detect it: confirm_ratio[0] <= fo/fc <= confirm_ratio[1], outrigger S/N >=
+                 confirm_snr and test depth >= confirm_depth (outrigger_check).
+    Rejected iff structured AND NOT confirmed. On the 127 DB events of 12-07/08: 39/41 of the user's artefact events,
+    0/15 real (11 injection, 4 PSR B1133+16) at their actual flux; a 7-sigma transient planted in each real-event
+    field would be lost in 3/15 (~20 %, structured fields only). Needs the outrigger images (o_res tested) and at
+    least one steady side image; otherwise dict(tested=False) and never rejects."""
+    out = dict(tested=False)
+    if not (isinstance(o_res, dict) and o_res.get("tested")) or outr is None or core is None:
+        return out
+    fc = o_res.get("core_mjy")
+    cd = core.get("diff")
+    sides = [np.asarray(outr[k], float) for k in ("before", "after")
+             if outr.get(k) is not None and np.ndim(outr[k]) == 2 and np.isfinite(outr[k]).any()]
+    if not fc or fc <= 0 or cd is None or np.ndim(cd) != 2 or not sides or len({x.shape for x in sides}) != 1:
+        return out
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        S = np.nanmean(np.stack(sides), 0)
+        Sm = S - np.nanmedian(S)
+        n0, n1 = Sm.shape
+        yy, xx = np.mgrid[:n0, :n1]
+        r = np.hypot(yy - n0 // 2, xx - n1 // 2)
+        c2m = float(np.nanmax(np.abs(Sm[r <= float(sf["c2m_radius_px"])]))) * 1e3 / fc
+        ew = float(np.nanstd(np.nanmean(Sm, 1))) * 1e3
+        ns = float(np.nanstd(np.nanmean(Sm, 0))) * 1e3
+        cd = np.asarray(cd, float)
+        m = cd.shape[0] // 2
+        row = np.nanmean(cd[m - 1:m + 2], 0)
+        x = np.arange(cd.shape[1]) - cd.shape[1] // 2
+        far = np.abs(row[np.abs(x) >= int(sf["core_line_offset_px"])])
+        core_line = float(np.nanpercentile(far, 90)) * 1e3 / fc if np.isfinite(far).any() else float("nan")
+    stripe = max(ew, ns) / fc
+    why = [k for k, v, t in (("c2m", c2m, "c2m_min"), ("stripe", stripe, "stripe_min"),
+                             ("core_line", core_line, "core_line_min")) if np.isfinite(v) and v >= float(sf[t])]
+    lo, hi = (float(v) for v in sf["confirm_ratio"])
+    ratio, osnr, depth = o_res.get("ratio"), o_res.get("outr_snr"), o_res.get("depth")
+    confirmed = bool(ratio is not None and lo <= ratio <= hi and (osnr or 0) >= float(sf["confirm_snr"])
+                     and (depth or 0) >= float(sf["confirm_depth"]))
+    return dict(tested=True, fail=bool(why) and not confirmed, structured=bool(why), why=why, confirmed=confirmed,
+                c2m=_f(c2m, 2), stripe=_f(stripe, 2), stripe_axis="EW" if ew >= ns else "NS", core_line=_f(core_line, 2))
+
+
 OUTR_MARGINAL_DEPTH = 2.5
 
 
@@ -447,6 +504,80 @@ def outrigger_noise_text(o: dict | None, min_depth: float = 4.0) -> str | None:
             f"the event ({g('core_mjy', '.1f')} mJy) would be {'–' if exp is None else format(exp, '.1f')}σ in the "
             f"outriggers, measured {g('outr_mjy', '.1f')} mJy ({g('ratio', '.2f')}×, {g('outr_snr', '.1f')}σ); "
             f"test depth {g('depth', '.1f')}σ → {v}")
+
+
+FIELD_GAIN_DEFAULTS = dict(enabled=True, nvss_min_mjy=100, min_app_mjy=30.0, max_sources=40, exclude_arcmin=10.0,
+                           event_src_arcmin=1.0, n_random=300, min_sources=3, min_snr=5.0, min_frac=0.05,
+                           min_explain=0.5)
+
+
+def field_gain_cfg(cfg: dict | None) -> dict:
+    """configs/slowtrans.yaml `search.field_gain` merged over FIELD_GAIN_DEFAULTS."""
+    return dict(FIELD_GAIN_DEFAULTS, **(((cfg or {}).get("search") or {}).get("field_gain") or {}))
+
+
+def window_step(lc: np.ndarray, on: tuple, before: tuple, after: tuple):
+    """mean(on) - mean of the before / after means along the last axis: the panels' diff statistic. None if there are
+    no side planes."""
+    import warnings
+    lc = np.asarray(lc, float)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        d = np.nanmean(lc[..., on[0]:on[1]], -1)
+        sides = [np.nanmean(lc[..., a:b], -1) for a, b in (before, after) if b > a]
+    if not sides or on[1] <= on[0]:
+        return None
+    return d - sum(sides) / len(sides)
+
+
+def field_gain_check(lc_src, app_src, lc_ev, app_ev: float, lc_rand, on: tuple, before: tuple, after: tuple,
+                     fg: dict) -> dict:
+    """Is the event explained by a FIELD-WIDE gain (amplitude) excursion? (user request 2026-12-08, a LABEL only: never
+    hides or rejects.) Cand 358 (2026-12-07 23:34, on the 368 mJy NVSS J204844+145446): every unpeeled bright source
+    in the field brightened by the same ~30 % in the same three integrations (+ the plane noise doubled), so the
+    'event' was that source riding a gain glitch. A gain change g multiplies every source, so the residual step of
+    a source of apparent flux a is (g-1) a whatever the sky model subtracted.
+
+    lc_src (n, T): residual light curves at the field sources (unpeeled, > min_app_mjy apparent, > exclude_arcmin
+    from the event; peeled sources are useless: the peel solves their gains), app_src (n,) their apparent fluxes
+    (image units, Jy); lc_ev (T,) the event pixel; app_ev the apparent flux (Jy) of the NVSS source(s) at the event;
+    lc_rand (m, T) random pixels (the step noise). Window planes on / before / after as the panels.
+      frac = sum(step_i a_i) / sum(a_i^2) (weighted mean of step_i / a_i), its error sigma_step / sqrt(sum a_i^2)
+      inflated by sqrt(reduced chi^2) when the sources scatter more than the noise (model errors);
+      pred = frac x app_ev, the step the excursion alone makes at the event; explain = pred / observed step.
+    glitch iff n >= min_sources, |frac| >= min_frac, |frac / err| >= min_snr, and explain >= min_explain."""
+    out = dict(tested=False, glitch=False)
+    lc_src, app_src = np.asarray(lc_src, float), np.asarray(app_src, float)
+    if lc_src.ndim != 2 or lc_src.shape[0] < int(fg["min_sources"]):
+        out["n_src"] = int(lc_src.shape[0]) if lc_src.ndim == 2 else 0
+        return out
+    st = window_step(lc_src, on, before, after)
+    sr = window_step(np.asarray(lc_rand, float), on, before, after)
+    se = window_step(np.asarray(lc_ev, float), on, before, after)
+    if st is None or sr is None or se is None:
+        return out
+    ok = np.isfinite(st) & np.isfinite(app_src) & (app_src > 0)
+    st, a = st[ok], app_src[ok]
+    sr = sr[np.isfinite(sr)]
+    if st.size < int(fg["min_sources"]) or sr.size < 20 or not np.isfinite(se):
+        out["n_src"] = int(st.size)
+        return out
+    sig = float(1.4826 * np.median(np.abs(sr - np.median(sr))))
+    if not (sig > 0):
+        return out
+    w2 = float(np.sum(a * a))
+    frac = float(np.sum(st * a) / w2)
+    chi2 = float(np.sum(((st - frac * a) / sig) ** 2) / max(st.size - 1, 1))
+    err = sig / math.sqrt(w2) * max(1.0, math.sqrt(chi2))
+    pred = frac * float(app_ev or 0.0)
+    obs = float(se)
+    explain = pred / obs if obs != 0 else float("nan")
+    glitch = bool(abs(frac) >= float(fg["min_frac"]) and abs(frac) / err >= float(fg["min_snr"])
+                  and np.isfinite(explain) and explain >= float(fg["min_explain"]))
+    return dict(tested=True, glitch=glitch, n_src=int(st.size), frac=_f(frac), frac_err=_f(err), frac_snr=_f(frac / err, 2),
+                frac_median=_f(float(np.median(st / a))), chi2=_f(chi2, 2), sigma_step_mjy=_f(sig * 1e3, 2),
+                app_ev_mjy=_f(float(app_ev or 0.0) * 1e3, 1), obs_mjy=_f(obs * 1e3, 2), pred_mjy=_f(pred * 1e3, 2),
+                explain=_f(explain, 2))
 
 
 def fd_sigma(x: np.ndarray, excl=(), min_pairs: int = 6) -> float:

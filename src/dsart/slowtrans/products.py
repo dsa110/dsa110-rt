@@ -70,6 +70,50 @@ def side_windows(a0: int, b0: int, T: int, nb: int = NB_SIDE) -> tuple[tuple, tu
     return (max(a0 - nb, 0), a0), (b0, min(b0 + nb, T))
 
 
+def field_gain_points(geom, fluxscale: float, bright_sources, ra: float, dec: float, t_mjd: float, fg: dict,
+                      shape: tuple, seed: int = 0) -> dict:
+    """Pixels for spectra.field_gain_check: the field sources (NVSS >= nvss_min_mjy, apparent > min_app_mjy at t_mjd,
+    unpeeled, > exclude_arcmin from the event, at most max_sources brightest), the apparent flux of the NVSS (40 mJy
+    catalogue) sources within event_src_arcmin of the event, and n_random random pixels in the inner image.
+    Returns dict(src_xy (n, 2) int, src_app (n,) Jy, ev_app Jy, rand_xy (m, 2) int)."""
+    ny, nx = int(shape[-2]), int(shape[-1])
+    m = 8
+    br, bd = geom.beam_centre(t_mjd)
+    nv = G.nvss(int(fg.get("nvss_min_mjy", 100)))
+    sel = np.abs(nv["dec_deg"] - geom.dec0) < 4.0
+    idx = np.nonzero(sel)[0]
+    src_xy, src_app = np.zeros((0, 2), int), np.zeros(0)
+    if idx.size:
+        r = G.ang_sep_deg(nv["ra_deg"][idx], nv["dec_deg"][idx], float(br), float(bd))
+        app = nv["flux_mjy"][idx] / 1e3 * G.pb_gauss(r, 1.405e9, geom.fwhm) * fluxscale
+        sep_ev = G.ang_sep_deg(nv["ra_deg"][idx], nv["dec_deg"][idx], ra, dec) * 60.0
+        keep = (app * 1e3 >= float(fg["min_app_mjy"])) & (sep_ev > float(fg["exclude_arcmin"]))
+        peeled = [(float(b["ra"]), float(b["dec"])) for b in (bright_sources or [])
+                  if isinstance(b, dict) and b.get("peeled") and b.get("ra") is not None]
+        for pra, pdec in peeled:
+            keep &= G.ang_sep_deg(nv["ra_deg"][idx], nv["dec_deg"][idx], pra, pdec) * 60.0 > 1.0
+        k = idx[keep]
+        if k.size:
+            x, y = geom.world2pix(nv["ra_deg"][k], nv["dec_deg"][k])
+            xi, yi = np.round(x).astype(int), np.round(y).astype(int)
+            inside = (xi >= m) & (xi < nx - m) & (yi >= m) & (yi < ny - m) & np.isfinite(x) & np.isfinite(y)
+            a = app[keep][inside]
+            order = np.argsort(-a)[:int(fg["max_sources"])]
+            src_xy = np.stack([xi[inside][order], yi[inside][order]], 1)
+            src_app = a[order]
+    nv40 = G.nvss(40)
+    near = G.nvss_near(nv40, ra, dec, float(fg["event_src_arcmin"]) / 60.0)
+    ev_app = 0.0
+    if near["idx"].size:
+        i = near["idx"]
+        r = G.ang_sep_deg(nv40["ra_deg"][i], nv40["dec_deg"][i], float(br), float(bd))
+        ev_app = float(np.sum(nv40["flux_mjy"][i] / 1e3 * G.pb_gauss(r, 1.405e9, geom.fwhm) * fluxscale))
+    rng = np.random.default_rng(seed)
+    n = int(fg["n_random"])
+    rand_xy = np.stack([rng.integers(int(0.2 * nx), int(0.8 * nx), n), rng.integers(int(0.2 * ny), int(0.8 * ny), n)], 1)
+    return dict(src_xy=src_xy, src_app=src_app, ev_app=ev_app, rand_xy=rand_xy)
+
+
 def mean_planes(cube: np.ndarray, a: int, b: int, x: int, y: int, n: int = CUT_PX):
     if b <= a:
         return None
@@ -423,9 +467,11 @@ def run(ctx: dict) -> dict:
     do_outr = bool(cp.get("outriggers", True)) and not ctx.get("skip_outriggers") and bool(ctx.get("make_all_ms"))
     oc = rej.get("not_in_outriggers") or {}             # .get: a chunk that imported the old spectra mid-deploy
     test_outr = bool(rej["enabled"] and oc.get("enabled") and do_outr and max_outr > 0)
+    sf = rej.get("structured_field") or {}
+    test_struct = bool(rej["enabled"] and sf.get("enabled") and do_outr and max_outr > 0)
     # user request 2026-12-08: an event rejected by the outrigger test frees its slot for the next-brightest
     # (at most `promote` spares per chunk, each one more outrigger imaging run, ~50 s)
-    n_promote = int(oc.get("promote", 0) or 0) if test_outr else 0
+    n_promote = int(oc.get("promote", 0) or 0) if (test_outr or test_struct) else 0
     n_rank = 0
     if max_ev > 0 and len(evs) > max_ev:
         order = sorted(range(len(evs)), key=lambda k: -evs[k]["snr"])
@@ -447,6 +493,7 @@ def run(ctx: dict) -> dict:
 
     # ---- products
     T1 = time.time()
+    fg = SP.field_gain_cfg(cfg) if hasattr(SP, "field_gain_cfg") else dict(enabled=False)
     max_full = int(cp.get("max_full_events", 10))
     full = sorted(evs, key=lambda e: -e["snr"])[:max_full]
     full_ids = {e["event_id"] for e in full}
@@ -475,6 +522,18 @@ def run(ctx: dict) -> dict:
         core = dict(before=mean_planes(cube, ba, bb, x, y), during=mean_planes(cube, a0, b0, x, y),
                     after=mean_planes(cube, aa, ab, x, y))
         core["diff"] = _diff(core["during"], core["before"], core["after"])
+        if fg.get("enabled"):
+            # user request 2026-12-08: LABEL an event that a field-wide gain excursion explains (never rejects)
+            try:
+                pts = field_gain_points(geom, fluxscale, ctx.get("bright_sources"), e["ra"], e["dec"],
+                                        geom.window_mjd(a0, b0), fg, cube.shape)
+                sx, sy = pts["src_xy"][:, 0], pts["src_xy"][:, 1]
+                rx, ry = pts["rand_xy"][:, 0], pts["rand_xy"][:, 1]
+                e["field_gain"] = SP.field_gain_check(cube[:, sy, sx].T, pts["src_app"], cube[:, y, x], pts["ev_app"],
+                                                      cube[:, ry, rx].T, (a0, b0), (ba, bb), (aa, ab), fg)
+            except Exception as ex:                               # a label only: never fails the chunk
+                log.exception("%s: field gain test failed", eid)
+                e["field_gain"] = dict(tested=False, glitch=False, error=f"{type(ex).__name__}: {ex}")
         npz = dict(core_before=core["before"], core_during=core["during"], core_after=core["after"],
                    core_diff=core["diff"])
         outr = None
@@ -509,8 +568,16 @@ def run(ctx: dict) -> dict:
             ch = e.setdefault("checks", dict(tested=False, reasons=[]))
             ch.setdefault("reasons", [])
             ch["outriggers"] = o_res
-            if o_res.get("fail") and test_outr:
-                ch["reasons"].append("not_in_outriggers")
+            try:
+                s_res = SP.structure_check(core, outr, o_res, sf) if sf else dict(tested=False)
+            except Exception as ex:                               # a failed test never rejects
+                log.exception("%s: structured-field test failed", eid)
+                s_res = dict(tested=False, error=f"{type(ex).__name__}: {ex}")
+            ch["structure"] = s_res
+            fails = [r for r, f, on in (("not_in_outriggers", o_res.get("fail"), test_outr),
+                                        ("structured_field", s_res.get("fail"), test_struct)) if f and on]
+            if fails:
+                ch["reasons"].extend(fails)
                 if G.exempt_reason(e):
                     ch["exempt"] = G.exempt_reason(e)
                 else:
@@ -590,12 +657,13 @@ def run(ctx: dict) -> dict:
         evs = [e for e in evs if id(e) not in drop]
         recovered, inj_k = G.match_injection(evs, inj, n_carry)
     rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"])
-                  for r in ("narrowband", "not_in_vis", "moving", "not_in_outriggers", "rank")}
+                  for r in ("narrowband", "not_in_vis", "moving", "not_in_outriggers", "structured_field", "rank")}
     _write_rejected(outdir, rejected, rej, stamp)
     if rejected:
         _say(ctx, f"auto-reject: dropped {len(rejected) - n_rank} of {len(evs) + len(rejected)} events "
                   f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, moving "
-                  f"{rej_counts['moving']}, not_in_outriggers {rej_counts['not_in_outriggers']}); "
+                  f"{rej_counts['moving']}, not_in_outriggers {rej_counts['not_in_outriggers']}, structured_field "
+                  f"{rej_counts['structured_field']}); "
                   f"{n_rank} more beyond the brightest {max_ev}"
                   + ("; THE INJECTION WAS REJECTED" if any(e.get("injection") for e in rejected) else ""))
 

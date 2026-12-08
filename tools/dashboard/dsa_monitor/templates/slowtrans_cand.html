@@ -24,6 +24,7 @@
     {% if e.planet %}<span class="st-lab planet">planet: {{ e.planet }}</span>{% endif %}
     {% if e.pulsar %}<span class="st-lab pulsar">pulsar: {{ e.pulsar }}</span>{% endif %}
     {% if e.outr %}<span class="st-ann outr-{{ e.outr.cls }}">outriggers {{ e.outr.verdict }}</span>{% endif %}
+    {% if e.gain and e.gain.glitch %}<span class="st-lab glitch">gain glitch</span>{% endif %}
     {% if e.track %}<span class="st-ann bright">{{ e.track }}</span>{% endif %}
     {% if e.arm %}<span class="st-ann bright">{{ e.arm }}</span>{% endif %}
     {% if e.injection %}<span class="st-lab inj">injection</span>{% endif %}
@@ -48,7 +49,8 @@
         <tr><td>moving track</td><td>{{ e.track or 'none' }}</td></tr>
         <tr><td>planet / Moon (within 5′)</td><td>{{ e.planet or 'none' }}</td></tr>
         <tr><td>known pulsar (ATNF, within 3′)</td><td>{{ e.pulsar or 'none' }}</td></tr>
-        <tr><td>outrigger images (noise; can they judge it?)</td><td>{% if e.outr %}<span class="st-ann outr-{{ e.outr.cls }}">{{ e.outr.verdict }}</span> {{ e.outr.text }}{% else %}no outrigger images{% endif %}</td></tr>
+        <tr><td>outrigger images (noise; can they judge it?)</td><td>{% if e.outr %}<span class="st-ann outr-{{ e.outr.cls }}">{{ e.outr.verdict }}</span> {{ e.outr.text }}{% if e.outr.structure %}<br>{{ e.outr.structure }}{% endif %}{% else %}no outrigger images{% endif %}</td></tr>
+        <tr><td>field-wide gain step (label only)</td><td>{% if e.gain %}{% if e.gain.glitch %}<span class="st-lab glitch">gain glitch</span> {% endif %}{{ e.gain.text }}{% else %}not measured{% endif %}</td></tr>
         <tr><td>chunk</td><td><a href="{{ url_for('slowtrans.chunk_page', key=e.stamp_key) }}">{{ e.stamp }}</a></td></tr>
         {% if e.extra %}<tr><td>other products</td><td>{% for x in e.extra %}<a href="{{ x.url }}">{{ x.name }}</a> {% endfor %}</td></tr>{% endif %}
       </table>

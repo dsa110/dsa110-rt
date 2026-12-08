@@ -391,10 +391,12 @@ def test_reject_untested_without_visibilities():
 # ----------------------------------------------------------------------------------------------- end to end
 @pytest.fixture
 def no_nvss(monkeypatch):
-    G._NV_CACHE[40] = dict(name=np.array(["FAR"]), ra_deg=np.array([200.0]), dec_deg=np.array([-30.0]),
-                           flux_mjy=np.array([50.0]))
+    for m in (40, 100):
+        G._NV_CACHE[m] = dict(name=np.array(["FAR"]), ra_deg=np.array([200.0]), dec_deg=np.array([-30.0]),
+                              flux_mjy=np.array([150.0]))
     yield
-    G._NV_CACHE.pop(40, None)
+    for m in (40, 100):
+        G._NV_CACHE.pop(m, None)
 
 
 def _ctx(tmp_path, cube, n_carry, inj=None):
@@ -684,7 +686,7 @@ def test_run_drops_event_missing_in_visibilities(tmp_path, no_nvss, monkeypatch)
     rj = json.load(open(tmp_path / "rejected.json"))
     assert len(rj["events"]) == 1 and rj["events"][0]["checks"]["reasons"] == ["not_in_vis"]
     assert rj["events"][0]["injection"] and res["injection_recovered"] is False
-    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1, moving=0, not_in_outriggers=0, rank=0) and res["n_events"] == 0
+    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1, moving=0, not_in_outriggers=0, structured_field=0, rank=0) and res["n_events"] == 0
     assert rj["events"][0]["checks"].get("exempt") is None
 
 
@@ -870,3 +872,154 @@ def test_run_keeps_pulsar_event_failing_reject(tmp_path, no_nvss, monkeypatch):
     assert len(evs) == 1 and evs[0]["pulsar"]["name"] == "B1133+16"
     assert evs[0]["checks"]["reasons"] == ["not_in_vis"] and evs[0]["checks"]["exempt"] == "pulsar"
     assert res["n_vetoed"] == 0 and json.load(open(tmp_path / "rejected.json"))["events"] == []
+
+
+# ---- structured_field (user decision 2026-12-08: hard auto-reject)
+SF = SP.reject_cfg(None)["structured_field"]
+
+
+def _ew_band(rng, amp, sigma=0.002, n=160, rows=10):
+    im = rng.normal(0, sigma, (n, n))
+    im[n // 2 - rows // 2:n // 2 + rows // 2] += amp
+    return im
+
+
+def test_structure_check_rejects_an_unconfirmed_event_on_an_ew_band():
+    rng = np.random.default_rng(21)
+    core = _core(rng)
+    outr = dict(before=_ew_band(rng, 0.03), after=_ew_band(rng, 0.03), diff=_cut(160, 0, rng, 0.010))
+    o = SP.outrigger_check(core, outr, OC)
+    r = SP.structure_check(core, outr, o, SF)
+    assert r["tested"] and r["structured"] and "stripe" in r["why"] and r["stripe_axis"] == "EW"
+    assert not r["confirmed"] and r["fail"]
+
+
+def test_structure_check_keeps_a_structured_event_the_outriggers_confirm():
+    rng = np.random.default_rng(22)
+    core = _core(rng)
+    outr = dict(before=_ew_band(rng, 0.03), after=_ew_band(rng, 0.03), diff=_cut(160, 0.020, rng, 0.002))
+    o = SP.outrigger_check(core, outr, OC)
+    r = SP.structure_check(core, outr, o, SF)
+    assert r["structured"] and r["confirmed"] and not r["fail"], (o, r)
+
+
+def test_structure_check_clean_field_and_untestable():
+    rng = np.random.default_rng(23)
+    core = _core(rng)
+    outr = dict(before=_cut(160, 0, rng, 0.002), after=_cut(160, 0, rng, 0.002), diff=_cut(160, 0, rng, 0.010))
+    o = SP.outrigger_check(core, outr, OC)
+    r = SP.structure_check(core, outr, o, SF)
+    assert r["tested"] and not r["structured"] and not r["fail"] and r["c2m"] < 1 and r["stripe"] < 0.1
+    assert SP.structure_check(core, outr, dict(tested=False), SF) == dict(tested=False)
+    assert SP.structure_check(core, dict(before=None, after=None, diff=outr["diff"]), o, SF) == dict(tested=False)
+    assert SP.structure_check(core, None, o, SF) == dict(tested=False)
+
+
+def test_structure_check_bright_source_near_the_position():
+    """A bright steady (resolved) source 1' away in the outriggers, the event not confirmed: c2m."""
+    rng = np.random.default_rng(24)
+    core = _core(rng)
+    steady = _cut(160, 0.0, rng, 0.002) + blob(160, 80 + 20, 80, 0.08, s=4)
+    outr = dict(before=steady, after=steady + rng.normal(0, 0.002, steady.shape), diff=_cut(160, 0, rng, 0.010))
+    o = SP.outrigger_check(core, outr, OC)
+    r = SP.structure_check(core, outr, o, SF)
+    assert r["why"] == ["c2m"] and r["c2m"] > 3 and r["fail"]
+
+
+def test_run_drops_a_structured_unconfirmed_event(tmp_path, no_nvss, monkeypatch):
+    """The brightest event sits on an EW band in the (shallow) outrigger images: dropped with reason
+    structured_field (the not_in_outriggers test cannot judge it), its slot promoted to the third."""
+    def no_spectra(*a, **k):
+        raise RuntimeError("no MS in the test")
+    monkeypatch.setattr(P.SP, "cube_spectra", no_spectra)
+    n, n_carry, T = 256, 11, 35
+    cube = np.random.default_rng(12).normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    boxes = [((60, 225), 0.014, (14, 18)), ((200, 225), 0.011, (16, 20)), ((200, 50), 0.009, (20, 24))]
+    for (x, y), amp, (a, b) in boxes:
+        cube[a:b] += blob(n, x, y, amp)
+    ctx = _ctx(tmp_path, cube, n_carry)
+    ctx["cfg"]["products"].update(max_events_per_chunk=2, max_outrigger_events=2)
+    geom = DT.Geometry(ctx["header"], ctx["mjd"], n_carry)
+    band = geom.pix2world(60, 225)
+
+    def fake_outriggers(c, e, plane_src, before, during, after, cache, n_threads):
+        rng = np.random.default_rng(int(e["snr"] * 100))
+        on_band = G.ang_sep_deg(e["ra"], e["dec"], float(band[0]), float(band[1])) * 60 < 3
+        if on_band:
+            return dict(before=_ew_band(rng, 0.03, 1e-3), during=None, after=_ew_band(rng, 0.03, 1e-3),
+                        diff=_cut(160, 0, rng, 6e-3), _errors=None, _timing_s=0.0)
+        return dict(before=_cut(160, 0, rng, 1e-3), during=None, after=_cut(160, 0, rng, 1e-3),
+                    diff=_cut(160, 0.02, rng, 1e-3), _errors=None, _timing_s=0.0)
+    monkeypatch.setattr(P, "_outriggers", fake_outriggers)
+    ctx["make_all_ms"] = lambda which: "all.ms"
+    res = P.run(ctx)
+    evs = json.load(open(tmp_path / "events.json"))
+    rj = json.load(open(tmp_path / "rejected.json"))["events"]
+    assert res["rejected"]["structured_field"] == 1 and res["rejected"]["not_in_outriggers"] == 0 and res["n_events"] == 2
+    out = [r for r in rj if "structured_field" in r["checks"]["reasons"]]
+    assert len(out) == 1 and out[0]["checks"]["structure"]["fail"] and out[0]["checks"]["structure"]["stripe_axis"] == "EW"
+    assert all(e["checks"]["structure"]["tested"] and not e["checks"]["structure"]["fail"] for e in evs)
+    assert all("field_gain" in e for e in evs)
+
+
+def test_run_structured_field_disabled_keeps_it(tmp_path, no_nvss, monkeypatch):
+    def no_spectra(*a, **k):
+        raise RuntimeError("no MS in the test")
+    monkeypatch.setattr(P.SP, "cube_spectra", no_spectra)
+    n, n_carry, T = 256, 11, 35
+    cube = np.random.default_rng(12).normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    cube[14:18] += blob(n, 60, 225, 0.014)
+    ctx = _ctx(tmp_path, cube, n_carry)
+    ctx["cfg"]["reject"] = {"structured_field": {"enabled": False}}
+
+    def fake_outriggers(c, e, plane_src, before, during, after, cache, n_threads):
+        rng = np.random.default_rng(0)
+        return dict(before=_ew_band(rng, 0.03, 1e-3), during=None, after=_ew_band(rng, 0.03, 1e-3),
+                    diff=_cut(160, 0, rng, 6e-3), _errors=None, _timing_s=0.0)
+    monkeypatch.setattr(P, "_outriggers", fake_outriggers)
+    ctx["make_all_ms"] = lambda which: "all.ms"
+    res = P.run(ctx)
+    evs = json.load(open(tmp_path / "events.json"))
+    assert len(evs) == 1 and res["rejected"]["structured_field"] == 0 and evs[0]["checks"]["structure"]["fail"]
+
+
+# ---- field-wide gain label (user request 2026-12-08: label only)
+FG = SP.field_gain_cfg(None)
+
+
+def _gain_lcs(rng, frac, n_src=12, T=24, on=(10, 13), sigma=0.002, ev_extra=0.0, app_ev=0.10):
+    app = np.linspace(0.04, 0.2, n_src)
+    gain = np.ones(T)
+    gain[on[0]:on[1]] += frac
+    lc_src = (gain[None, :] - 1) * app[:, None] + rng.normal(0, sigma, (n_src, T))
+    lc_ev = (gain - 1) * app_ev + rng.normal(0, sigma, T)
+    lc_ev[on[0]:on[1]] += ev_extra
+    lc_rand = rng.normal(0, sigma, (300, T))
+    return lc_src, app, lc_ev, lc_rand
+
+
+def test_field_gain_labels_a_field_wide_excursion():
+    rng = np.random.default_rng(31)
+    lc_src, app, lc_ev, lc_rand = _gain_lcs(rng, 0.3)
+    r = SP.field_gain_check(lc_src, app, lc_ev, 0.10, lc_rand, (10, 13), (6, 10), (13, 17), FG)
+    assert r["tested"] and r["glitch"] and abs(r["frac"] - 0.3) < 0.03 and r["frac_snr"] > 10 and 0.8 < r["explain"] < 1.2
+
+
+def test_field_gain_does_not_label_a_transient_on_a_quiet_field():
+    rng = np.random.default_rng(32)
+    lc_src, app, lc_ev, lc_rand = _gain_lcs(rng, 0.0, ev_extra=0.03)
+    r = SP.field_gain_check(lc_src, app, lc_ev, 0.10, lc_rand, (10, 13), (6, 10), (13, 17), FG)
+    assert r["tested"] and not r["glitch"] and abs(r["frac_snr"]) < 4
+
+
+def test_field_gain_needs_a_source_at_the_event_and_enough_field_sources():
+    rng = np.random.default_rng(33)
+    lc_src, app, lc_ev, lc_rand = _gain_lcs(rng, 0.3, app_ev=0.0, ev_extra=0.03)
+    r = SP.field_gain_check(lc_src, app, lc_ev, 0.0, lc_rand, (10, 13), (6, 10), (13, 17), FG)
+    assert r["tested"] and r["frac_snr"] > 10 and not r["glitch"] and r["pred_mjy"] == 0
+    r = SP.field_gain_check(lc_src[:2], app[:2], lc_ev, 0.1, lc_rand, (10, 13), (6, 10), (13, 17), FG)
+    assert not r["tested"] and r["n_src"] == 2
+    lc_src, app, lc_ev, lc_rand = _gain_lcs(rng, 0.3, ev_extra=0.2)       # the gain explains only ~13 %
+    r = SP.field_gain_check(lc_src, app, lc_ev, 0.10, lc_rand, (10, 13), (6, 10), (13, 17), FG)
+    assert r["tested"] and r["explain"] < 0.5 and not r["glitch"]
+

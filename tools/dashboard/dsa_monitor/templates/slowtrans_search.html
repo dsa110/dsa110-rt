@@ -74,7 +74,7 @@
       <td class="num">{{ r.duration }}</td>
       <td>{% for w in r.wins %}<span class="st-chip win">{{ w }}</span> {% endfor %}</td>
       <td><span class="st-lab {{ r.label }}">{{ r.label_text }}</span></td>
-      <td>{% if r.planet %}<span class="st-lab planet">planet: {{ r.planet }}</span> {% endif %}{% if r.pulsar %}<span class="st-lab pulsar">pulsar: {{ r.pulsar }}</span> {% endif %}{% if r.injection %}<span class="st-lab inj">injection</span> {% endif %}{% if r.saved %}<span class="st-saved" style="padding:0 6px;font-size:11px">saved</span>{% endif %}</td>
+      <td>{% if r.planet %}<span class="st-lab planet">planet: {{ r.planet }}</span> {% endif %}{% if r.pulsar %}<span class="st-lab pulsar">pulsar: {{ r.pulsar }}</span> {% endif %}{% if r.glitch %}<span class="st-lab glitch">gain glitch</span> {% endif %}{% if r.injection %}<span class="st-lab inj">injection</span> {% endif %}{% if r.saved %}<span class="st-saved" style="padding:0 6px;font-size:11px">saved</span>{% endif %}</td>
     </tr>
     {% endfor %}
     </tbody>

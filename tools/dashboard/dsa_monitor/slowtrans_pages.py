@@ -463,11 +463,13 @@ _OUTR_CACHE: dict = {}
 
 
 def event_outriggers(e: dict, ev: dict) -> Optional[dict]:
-    """Core / outrigger noise of the event and whether the outrigger images can judge it (spectra.outrigger_check;
-    user request 2026-12-08). The h20 result when stored (events processed after 2026-12-08 14:11), else measured
-    here from the event's _diag.npz (cached per file)."""
-    o = ((ev or {}).get("checks") or {}).get("outriggers")
-    if not (isinstance(o, dict) and o.get("tested")):
+    """Core / outrigger noise of the event, whether the outrigger images can judge it (spectra.outrigger_check; user
+    request 2026-12-08) and its structured-field measurements (spectra.structure_check). The h20 results when stored
+    (outriggers: events processed after 2026-12-08 14:11; structure: after ~23:30), else measured here from the event's
+    _diag.npz (cached per file)."""
+    ch = (ev or {}).get("checks") or {}
+    o, st = ch.get("outriggers"), ch.get("structure")
+    if not (isinstance(o, dict) and o.get("tested") and isinstance(st, dict)):
         files = (ev or {}).get("files") or {}
         f, bd = files.get("npz"), e.get("bundle_dir")
         if not (files.get("outriggers") and isinstance(f, str) and bd and os.path.basename(f) == f):
@@ -485,19 +487,54 @@ def event_outriggers(e: dict, ev: dict) -> Optional[dict]:
                         return z[k] if k in z.files and np.ndim(z[k]) == 2 else None
                     core = {k: im(f"core_{k}") for k in ("before", "during", "after", "diff")}
                     outr = {k: im(f"outr_{k}") for k in ("before", "during", "after", "diff")}
-                _OUTR_CACHE[key] = spectra.outrigger_check(core, outr, spectra.reject_cfg(cfg())["not_in_outriggers"])
+                rj = spectra.reject_cfg(cfg())
+                o2 = spectra.outrigger_check(core, outr, rj["not_in_outriggers"])
+                _OUTR_CACHE[key] = (o2, spectra.structure_check(core, outr, o2, rj["structured_field"]))
             except Exception:                          # noqa: BLE001
                 LOG.exception("outrigger noise of %s", p)
-                _OUTR_CACHE[key] = None
+                _OUTR_CACHE[key] = (None, None)
             if len(_OUTR_CACHE) > 4000:
                 _OUTR_CACHE.clear()
-        o = _OUTR_CACHE[key]
+        o2, st2 = _OUTR_CACHE[key]
+        if not (isinstance(o, dict) and o.get("tested")):
+            o = o2
+        if not isinstance(st, dict):
+            st = st2
     if not (isinstance(o, dict) and o.get("tested")):
         return None
     md = float(spectra.reject_cfg(cfg())["not_in_outriggers"].get("min_depth", 4.0))
     v = o.get("verdict") or spectra.outrigger_verdict(o.get("depth"), md)
     return dict(verdict=v, cls=(v or "").replace(" ", "-"), text=spectra.outrigger_noise_text(o, md),
-                depth=fmt(o.get("depth"), ".1f"))
+                depth=fmt(o.get("depth"), ".1f"), structure=structure_text(st))
+
+
+def structure_text(st: Any) -> Optional[str]:
+    """'steady structure: c2m 2.4×, EW stripe 0.12×, core line 0.10× (of the event flux) → structured (c2m), confirmed
+    in the outriggers' (spectra.structure_check)."""
+    if not isinstance(st, dict) or not st.get("tested"):
+        return None
+    verdict = ((f"structured ({', '.join(st.get('why') or [])}), " +
+                ("confirmed in the outriggers: kept" if st.get("confirmed") else "NOT confirmed (would be auto-rejected)"))
+               if st.get("structured") else "not structured")
+    return (f"steady structure: within 2′ {fmt(st.get('c2m'), '.2f')}×, {st.get('stripe_axis') or ''} stripe "
+            f"{fmt(st.get('stripe'), '.2f')}×, core E–W line {fmt(st.get('core_line'), '.2f')}× the event flux → {verdict}")
+
+
+def gain_text(g: Any) -> Optional[dict]:
+    """The field-wide gain test (spectra.field_gain_check; a label only, user request 2026-12-08)."""
+    if not isinstance(g, dict) or not g.get("tested"):
+        return None
+    pct = lambda v: "–" if v is None else f"{100 * v:+.0f}"   # noqa: E731
+    err = "–" if g.get("frac_err") is None else f"{100 * g['frac_err']:.0f}"
+    txt = (f"{g.get('n_src')} unpeeled field sources stepped {pct(g.get('frac'))} ± {err} % "
+           f"({fmt(g.get('frac_snr'), '+.1f')}σ) in the event's planes")
+    if (g.get("app_ev_mjy") or 0) > 0:
+        txt += (f"; × the {fmt(g.get('app_ev_mjy'), '.0f')} mJy (app.) NVSS source at the event predicts "
+                f"{fmt(g.get('pred_mjy'), '+.1f')} of its {fmt(g.get('obs_mjy'), '+.1f')} mJy step "
+                f"({fmt(100 * g['explain'] if g.get('explain') is not None else None, '.0f')} %)")
+    else:
+        txt += "; no NVSS source at the event, so a gain change cannot make it"
+    return dict(glitch=bool(g.get("glitch")), text=txt, frac=pct(g.get("frac")))
 
 
 def arm_text(a: Any) -> Optional[str]:
@@ -536,6 +573,7 @@ def event_view(e: dict) -> dict:
                 track=track_text(chunk_tracks(e["stamp"]).get(e["event_id"])),
                 planet=planet_text(event_planet(ev, e["ra"], e["dec"], e["utc_peak"])),
                 pulsar=pulsar_text(event_pulsar(ev, e["ra"], e["dec"])), outr=event_outriggers(e, ev),
+                gain=gain_text(ev.get("field_gain")),
                 members=_member_rows(ev), imgs=imgs, extra=extra, snr_v=_num(e["snr"]))
 
 
@@ -578,7 +616,7 @@ def card_view(con, c: dict, cand: dict, idx: Optional[saving.CorrIndex], now: _d
         wins=wins, n_events=cand.get("n_events") or len(evs), n_det=n_det, stamps=stamps,
         stamp_keys=[(s, common.stamp_key(s)) for s in stamps],
         injection=bool(cand.get("injection")), planet=(best or {}).get("planet"),
-        pulsar=(best or {}).get("pulsar"),
+        pulsar=(best or {}).get("pulsar"), glitch=any((e.get("gain") or {}).get("glitch") for e in evs),
         best=best, events=evs, saved=saved, save_fail=last_fail,
         plan=dict(n_chunks=plan["n_chunks"], gb=fmt_gb(plan["bytes"]), n_files=len(plan["files"]),
                   missing=plan["missing_stamps"], before=plan["before"], after=plan["after"]),
@@ -679,6 +717,7 @@ def search():
                          planet=planet_text(event_planet(best_ev.get(r.get("best_event"), {}), r["ra"], r["dec"],
                                                          r["utc_peak"])),
                          pulsar=pulsar_text(event_pulsar(best_ev.get(r.get("best_event"), {}), r["ra"], r["dec"])),
+                         glitch=bool(((best_ev.get(r.get("best_event"), {}) or {}).get("field_gain") or {}).get("glitch")),
                          sep=(fmt(r["sep_deg"] * 60.0, ".2f") if "sep_deg" in r else None),
                          thumb=(url_for("slowtrans.ev_file", event_id=r["best_event"], kind="panels")
                                 if r.get("best_event") else None),
@@ -781,7 +820,9 @@ def chunk_page(key: str):
         ej = _jd(e.pop("event_json", None))
         pl = planet_text(event_planet(ej, e.get("ra"), e.get("dec"), e.get("utc_peak")))
         ps = pulsar_text(event_pulsar(ej, e.get("ra"), e.get("dec")))
+        gg = gain_text(ej.get("field_gain"))
         e["notes"] = "; ".join(x for x in ((f"planet: {pl}" if pl else None), (f"pulsar: {ps}" if ps else None),
+                                           ("GAIN GLITCH: " + gg["text"] if gg and gg["glitch"] else None),
                                            track_text(chunk_tracks(stamp).get(e["event_id"])),
                                            nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
                                            arm_text(event_arm(stamp, e.get("ra"), e.get("dec"), ej))) if x)

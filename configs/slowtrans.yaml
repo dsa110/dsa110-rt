@@ -143,6 +143,18 @@ search:
   pulsar_annotate_arcmin: 3.0  # events this close to a catalogue pulsar (src/dsart/slowtrans/data/atnf_pulsars.json: ATNF
                               # v1.59, S1400 >= 1 mJy or no S1400 and S400 >= 10 mJy; 571) are labelled 'pulsar' and
                               # never auto-rejected (user request 2026-12-08: like planets; B1133+16 = cands 442-444)
+  field_gain:                 # user request 2026-12-08: LABEL (never hide / reject) an event that a field-wide gain
+    enabled: true             #   excursion explains (spectra.field_gain_check): the unpeeled NVSS (>= nvss_min_mjy)
+    nvss_min_mjy: 100         #   field sources > min_app_mjy apparent, > exclude_arcmin from the event, step by the
+    min_app_mjy: 30.0         #   same fraction (weighted mean, >= min_snr and >= min_frac), and that fraction x the
+    max_sources: 40           #   NVSS flux at the event explains >= min_explain of its step. Cand 358 (12-07 23:34):
+    exclude_arcmin: 10.0      #   20 field sources +34 % (19 sigma), explains 83 %. 12-07/08: 4/126 events labelled
+    event_src_arcmin: 1.0     #   (358, 454, 455, 456), 0/11 injections; random windows reach 5 sigma 1 % of the time.
+    n_random: 300
+    min_sources: 3
+    min_snr: 5.0
+    min_frac: 0.05
+    min_explain: 0.5
   # No astrophysical vetoes (user decision 2026-12-07: keep variable known sources; the instrumental auto-reject is
   # in reject: below). Informational annotations:
   nvss_annotate_arcmin: 3     # nearest NVSS source within this is reported on the event
@@ -177,6 +189,16 @@ reject:                       # auto-reject (user decision 2026-12-07): events f
     core_rmin_px: 6           #   'Must be DETECTED' (S/N >= 4) was rejected: 101/113 but 49 % of real sources (the
     promote: 1                #   images are 2-5 sigma deep at the core flux). promote: a rejected event's slot goes to
                               #   the next-brightest (<= 1 per chunk, one more outrigger run ~50 s)
+  structured_field:           # user decision 2026-12-08 (HARD reject): the event sits on bright steady structure in the
+    enabled: true             #   core+outrigger images that the outriggers do not confirm (spectra.structure_check).
+    c2m_min: 2.0              #   structured: max |steady outrigger| within 2' >= 2 fc (bright / resolved source, ring),
+    c2m_radius_px: 40         #   OR EW/NS stripe (std of the steady image's row / column means) >= 0.3 fc, OR an E-W
+    stripe_min: 0.3           #   line in the core diff (90th pct |row mean| beyond 9 px) >= 0.4 fc. confirmed: outrigger
+    core_line_min: 0.4        #   fo/fc in confirm_ratio, outrigger S/N >= confirm_snr, test depth >= confirm_depth.
+    core_line_offset_px: 9    #   12-07/08: 39/41 of the user's EW-sidelobe / NS-sidelobe / resolved-source events, 0/15
+    confirm_ratio: [0.6, 2.0] #   real (11 injection, 4 B1133+16); a 7-sigma transient planted in each real-event field
+    confirm_snr: 5.0          #   would be lost in 3/15 (~20 %, structured fields only). Same slot promotion as above.
+    confirm_depth: 3.0
 
 products:
   max_events_per_chunk: 2     # user decision 2026-12-07: only the brightest 2 (by S/N) events after the auto-reject are

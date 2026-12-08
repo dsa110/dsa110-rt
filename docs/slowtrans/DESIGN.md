@@ -220,7 +220,30 @@ image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `rej
   nothing), `not useful` below (`spectra.outrigger_verdict`). The panels give sigma and the centre S/N in both diff
   panels plus a title line, and the web shows "core sigma, core+outr. sigma, the event would be N sigma in the
   outriggers, measured M sigma, depth -> verdict" (measured from the event npz for events processed before this).
+* `structured_field` (user decision 2026-12-08, hard reject; `spectra.structure_check`): the event sits on bright
+  steady structure that the outriggers do not confirm. The user classified 40 candidates of 12-07/08 (41 events) as
+  bright EW sidelobe (17), bright NS sidelobe (14) and bright resolved / overlapping source (10) in the core+outrigger
+  cutouts. With S = mean(outrigger before, after) - its median and fc the core flux: structured iff max |S| within 2'
+  >= 2 fc (c2m) OR max(std of S's row means, std of its column means) >= 0.3 fc (stripe) OR the 90th percentile of
+  |core diff row mean| (central 3 rows, beyond 9 px) >= 0.4 fc (core_line); confirmed iff outrigger fo/fc 0.6-2,
+  outrigger S/N >= 5 and test depth >= 3. Rejected iff structured AND NOT confirmed: 39/41 of the user's artefact
+  events (misses 350, 471), 0/15 real (11 injection, 4 PSR B1133+16) at their actual flux; a 7-sigma transient
+  planted in each real-event field would be lost in 3/15 (~20 %, structured fields only), accepted by the user. Shares
+  the outrigger test's slot promotion. Candidates of 12-07/08 failing it were deleted from the DB (backup
+  `slowtrans-20261208-predelete8.db` + `-files.tar.gz` in /dataz/dsa110/database_human_annotations_backups).
 A failed or impossible test (no visibilities for the planes, too few off planes, no outrigger cutouts) never rejects.
+
+Field-wide gain label (user request 2026-12-08: a LABEL only, never hides or rejects; `spectra.field_gain_check`,
+`products.field_gain_points`, `search.field_gain`): cand 358 (12-07 23:34, on the 368 mJy NVSS J204844+145446) was
+that source riding a gain excursion: all 20 unpeeled NVSS sources > 30 mJy apparent in the field stepped +34 % (19
+sigma) in the same three integrations, and the plane noise doubled. For every presented event: step (the panels'
+during - mean(before, after)) at the unpeeled field sources (NVSS >= 100 mJy, > 30 mJy apparent, > 10' from the event,
+at most 40), frac = sum(step a)/sum(a^2), its error sigma_step/sqrt(sum a^2) (sigma_step from 300 random pixels)
+inflated by sqrt(reduced chi^2); pred = frac x the apparent flux of NVSS (40 mJy) sources within 1' of the event.
+Labelled `field_gain.glitch` iff >= 3 sources, |frac| >= 0.05, >= 5 sigma and pred / observed >= 0.5. Prototype on the
+saved raw cubes of 12-07/08 (`scratch/slowtrans/field_gain/`): 4/126 events (358, 454, 455, 456 - 456 also in the
+user's 'resolved source' class), 0/11 injections; at random times in the same chunks |frac| reaches 5 sigma in 1 % of
+windows. The outrigger tests cannot catch these (the outriggers see the same gain change).
 
 Known sources that the tests must keep (user decisions): planets / the Moon within `search.planet_annotate_arcmin`
 (5′, `group.planet_near`, 2026-12-07) and known pulsars within `search.pulsar_annotate_arcmin` (3′,
