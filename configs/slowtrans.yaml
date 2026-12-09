@@ -225,3 +225,11 @@ injection:
   s_true_mjy: [20, 100]
   nint: [1, 12]
   r_max_deg: 2.5
+  campaign:                   # user request 2026-12-09: 48-h completeness-vs-flux campaign. For chunks with stamps in
+    name: c48h-20261209       #   [start_utc, until_utc) the feeder injects into EVERY chunk (every_n_chunks), nint drawn
+    start_utc: "2026-12-09T05:00:00"  # from `nint` (13/26/52/103 s), the BEAM-ATTENUATED flux s_true x pb(r) log-uniform
+    until_utc: "2026-12-11T05:00:00"  # in s_pb_mjy, r uniform in area <= r_max_deg; s_true = s_pb / pb(r). Afterwards
+    every_n_chunks: 1         #   the settings above apply again with no change needed. Analysis:
+    nint: [1, 2, 4, 8]        #   scratch/slowtrans/completeness/completeness.py
+    s_pb_mjy: [10, 300]
+    r_max_deg: 2.5

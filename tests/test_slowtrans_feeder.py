@@ -389,6 +389,30 @@ def test_make_injection_bounds():
         assert 1 <= i["nint"] <= 12 and 0 <= i["t0"] <= 24 - i["nint"] and 20 <= i["s_true_mjy"] <= 100
 
 
+CAMP = dict(s_true_mjy=[20, 100], nint=[1, 12], r_max_deg=2.5,
+            campaign=dict(name="c48", start_utc="2026-12-09T05:00:00", until_utc="2026-12-11T05:00:00",
+                          every_n_chunks=1, nint=[1, 2, 4, 8], s_pb_mjy=[10, 300], r_max_deg=2.5))
+
+
+def test_make_injection_campaign_window_and_draws():
+    rng = np.random.default_rng(2)
+    assert feeder.active_campaign(CAMP, "2026-12-09T04:59:59") is None
+    assert feeder.active_campaign(CAMP, "2026-12-09T050000")["name"] == "c48"
+    assert feeder.active_campaign(CAMP, "2026-12-11T05:00:00") is None
+    assert feeder.active_campaign(dict(CAMP, campaign=dict(CAMP["campaign"], enabled=False)), "2026-12-10T00:00:00") is None
+    seen = set()
+    for _ in range(300):
+        i = feeder.make_injection("2026-12-10T010101", 90.0, 16.2, 24, CAMP, rng)
+        assert i["campaign"] == "c48" and i["nint"] in (1, 2, 4, 8) and 0 <= i["t0"] <= 24 - i["nint"]
+        assert 10 <= i["s_pb_mjy"] <= 300 and i["s_true_mjy"] == pytest.approx(i["s_pb_mjy"] / i["pb"], rel=1e-3)
+        assert i["pb"] == pytest.approx(float(common.pb_gauss(i["r_deg"], 1.405e9, 3.4)), abs=5e-4)
+        assert common.ang_sep_deg(90.0, 16.2, i["ra"], i["dec"]) <= 2.5 + 1e-6
+        seen.add(i["nint"])
+    assert seen == {1, 2, 4, 8}
+    i = feeder.make_injection("2026-12-12T010101", 90.0, 16.2, 24, CAMP, rng)     # after the campaign: as before
+    assert "campaign" not in i and 20 <= i["s_true_mjy"] <= 100
+
+
 # ----------------------------------------------------------------------------------------------- real calibration dir
 @pytest.mark.skipif(not os.path.isdir(CAL_DIR), reason="h23 calibration dir not present")
 def test_calsel_real_calibration_dir():

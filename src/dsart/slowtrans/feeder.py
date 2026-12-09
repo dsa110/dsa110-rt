@@ -53,7 +53,7 @@ from . import common, db
 from .common import CHUNK_S, TINT_S, UTC, parse_utc, stamp_iso, stamp_key
 
 LOG = logging.getLogger("slowtrans.feeder")
-VERSION = "feeder 2026-12-07b"
+VERSION = "feeder 2026-12-09"
 
 FINAL = {"sent", "done", "failed", "failed_send", "skipped_sun", "skipped_ateam", "skipped_slew", "skipped_lag", "incomplete"}
 SENT_LIKE = ("sent", "done", "failed")
@@ -124,15 +124,45 @@ def chunk_complete(n_sb: int, newest_age_s: float, waited_s: float, fcfg: dict, 
     return "ok", f"{n_sb}/{nsb} sub-bands"
 
 
-def make_injection(key: str, ra0: float, dec0: float, ntimes: int, icfg: dict, rng=None) -> dict:
+def active_campaign(icfg: dict, stamp) -> dict | None:
+    """injection.campaign when the chunk `stamp` (UTC) lies in [start_utc, until_utc), else None. User request
+    2026-12-09: a 48-h completeness campaign (an injection in every chunk, widths cycled, flux log-uniform)."""
+    c = (icfg or {}).get("campaign") or {}
+    if not c or not c.get("enabled", True) or not c.get("until_utc") or stamp is None:
+        return None
+    try:
+        t = parse_utc(str(stamp))
+        if c.get("start_utc") and t < parse_utc(str(c["start_utc"])):
+            return None
+        return c if t < parse_utc(str(c["until_utc"])) else None
+    except ValueError:
+        return None
+
+
+def make_injection(key: str, ra0: float, dec0: float, ntimes: int, icfg: dict, rng=None,
+                   fwhm_deg: float = 3.4) -> dict:
     """Random injection spec: position uniform in area within r_max_deg of the phase centre (J2000 deg),
-    s_true_mjy and nint uniform in the configured ranges, t0 so that [t0, t0+nint) fits in the chunk."""
+    s_true_mjy and nint uniform in the configured ranges, t0 so that [t0, t0+nint) fits in the chunk.
+    During an injection campaign (active_campaign(key)): nint drawn from campaign.nint (a list of widths), and the
+    BEAM-ATTENUATED flux s_pb = s_true x pb(r) log-uniform in campaign.s_pb_mjy (so every radius samples the
+    detection threshold equally); s_true = s_pb / pb(r) (common.pb_gauss at 1405 MHz, the detect convention)."""
     import astropy.units as u
     from astropy.coordinates import SkyCoord
+    from .common import pb_gauss
     rng = rng or np.random.default_rng()
-    r = float(icfg.get("r_max_deg", 2.5)) * math.sqrt(rng.uniform())
+    camp = active_campaign(icfg, key)
+    r = float((camp or icfg).get("r_max_deg", icfg.get("r_max_deg", 2.5))) * math.sqrt(rng.uniform())
     pa = rng.uniform(0.0, 360.0)
     c = SkyCoord(ra0 * u.deg, dec0 * u.deg).directional_offset_by(pa * u.deg, r * u.deg)
+    if camp:
+        nint = min(int(rng.choice([int(x) for x in camp["nint"]])), ntimes)
+        t0 = int(rng.integers(0, ntimes - nint + 1))
+        lo, hi = (float(x) for x in camp["s_pb_mjy"])
+        s_pb = float(math.exp(rng.uniform(math.log(lo), math.log(hi))))
+        pb = float(pb_gauss(r, 1.405e9, fwhm_deg))
+        return {"id": f"inj_{key}", "ra": round(float(c.ra.deg), 5), "dec": round(float(c.dec.deg), 5),
+                "s_true_mjy": round(s_pb / pb, 2), "t0": t0, "nint": nint, "r_deg": round(r, 3),
+                "s_pb_mjy": round(s_pb, 2), "pb": round(pb, 4), "campaign": str(camp.get("name", "campaign"))}
     s_lo, s_hi = icfg.get("s_true_mjy", [20, 100])
     n_lo, n_hi = icfg.get("nint", [1, 12])
     nint = int(rng.integers(int(n_lo), min(int(n_hi), ntimes) + 1))
@@ -648,10 +678,13 @@ class Feeder:
         r = db.get_chunk(self.con, ps)
         return ps if r and r["status"] in SENT_LIKE else None
 
-    def injection_due(self) -> bool:
+    def injection_due(self, stamp=None) -> bool:
         icfg = self.cfg.get("injection") or {}
         if not icfg.get("enabled"):
             return False
+        camp = active_campaign(icfg, stamp)
+        if camp:
+            icfg = dict(icfg, every_n_chunks=camp.get("every_n_chunks", 1))
         n = self.con.execute(f"SELECT count(*) FROM chunk WHERE status IN ({','.join('?' * len(SENT_LIKE))})",
                              SENT_LIKE).fetchone()[0]
         every = max(1, int(icfg.get("every_n_chunks", 12)))
@@ -661,10 +694,11 @@ class Feeder:
         """rsync + job.json. Returns True when the job is on h20. Raises on failure."""
         prev = self.prev_sent_stamp(d["stamp"], chunks, dbrows)
         if inject is None:
-            inject = self.injection_due()
+            inject = self.injection_due(d["stamp"])
         inj = None
         if inject:
-            inj = make_injection(d["key"], d["ra0"], d["dec0"], int(d.get("ntimes") or 24), self.cfg.get("injection") or {})
+            inj = make_injection(d["key"], d["ra0"], d["dec0"], int(d.get("ntimes") or 24), self.cfg.get("injection") or {},
+                                 fwhm_deg=float((self.cfg.get("imaging") or {}).get("pb_fwhm_deg_at_1405", 3.4)))
         job = build_job(d, self.cfg, prev, inj)
         if self.dry:
             LOG.info("DRY-RUN would send %s: %s", d["stamp"], json.dumps({k: job[k] for k in JOB_KEYS if k != "files"}))
