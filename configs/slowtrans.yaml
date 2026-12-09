@@ -231,8 +231,11 @@ injection:
     until_utc: "2026-12-11T06:30:00"  # in s_pb_mjy, r uniform in area <= r_max_deg; s_true = s_pb / pb(r). Afterwards
     every_n_chunks: 1         #   the settings above apply again with no change needed. Analysis:
     nint: [1, 2, 4, 8]        #   scratch/slowtrans/completeness/completeness.py
-    s_pb_mjy: [5, 300]        # lower bound raised to s_true_min x pb(r_max) = 8.9 mJy by the next line
-    s_true_min_mjy: 40.0      # user decision 2026-12-09: keep s_true clear of search.min_true_mjy (30) so every
+    s_pb_mjy: [5, 300]        # lower bound raised to s_true_min x pb(r_max) = 13.4 mJy by the next line
+    s_true_min_mjy: 60.0      # user decision 2026-12-09: keep s_true clear of search.min_true_mjy (30) so every
                               #   injection measures the S/N limit (before: faint ones near the centre only met the
-                              #   floor); r is drawn where pb(r) <= s_pb/40. Live from the feeder restart 16:49 UTC 12-09.
+                              #   floor); r is drawn where pb(r) <= s_pb/s_true_min. 40 from 16:49 UTC 12-09; 60 from
+                              #   ~21:40: inject_ms scales by fluxscale_default 0.46 but the chunk's bootstrapped
+                              #   fluxscale is ~0.63 (0.44-0.67), so to the pipeline an injection is x0.46/fs (~0.73)
+                              #   as bright as labelled; 60 nominal >= 41 effective up to fs 0.67.
     r_max_deg: 2.5
