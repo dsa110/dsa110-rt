@@ -145,24 +145,37 @@ def make_injection(key: str, ra0: float, dec0: float, ntimes: int, icfg: dict, r
     s_true_mjy and nint uniform in the configured ranges, t0 so that [t0, t0+nint) fits in the chunk.
     During an injection campaign (active_campaign(key)): nint drawn from campaign.nint (a list of widths), and the
     BEAM-ATTENUATED flux s_pb = s_true x pb(r) log-uniform in campaign.s_pb_mjy (so every radius samples the
-    detection threshold equally); s_true = s_pb / pb(r) (common.pb_gauss at 1405 MHz, the detect convention)."""
+    detection threshold equally); s_true = s_pb / pb(r) (common.pb_gauss at 1405 MHz, the detect convention).
+    campaign.s_true_min_mjy (user decision 2026-12-09): keep s_true >= this, clear of search.min_true_mjy, so every
+    injection measures the S/N-limited completeness: s_pb is drawn first (lower bound raised to s_true_min x
+    pb(r_max) if needed) and r uniform in area over the radii where pb(r) <= s_pb / s_true_min."""
     import astropy.units as u
     from astropy.coordinates import SkyCoord
     from .common import pb_gauss
     rng = rng or np.random.default_rng()
     camp = active_campaign(icfg, key)
-    r = float((camp or icfg).get("r_max_deg", icfg.get("r_max_deg", 2.5))) * math.sqrt(rng.uniform())
-    pa = rng.uniform(0.0, 360.0)
-    c = SkyCoord(ra0 * u.deg, dec0 * u.deg).directional_offset_by(pa * u.deg, r * u.deg)
     if camp:
+        rmax = float(camp.get("r_max_deg", icfg.get("r_max_deg", 2.5)))
         nint = min(int(rng.choice([int(x) for x in camp["nint"]])), ntimes)
         t0 = int(rng.integers(0, ntimes - nint + 1))
         lo, hi = (float(x) for x in camp["s_pb_mjy"])
+        smin = float(camp.get("s_true_min_mjy") or 0.0)
+        if smin > 0:
+            lo = min(max(lo, smin * float(pb_gauss(rmax, 1.405e9, fwhm_deg)) * 1.001), hi)
         s_pb = float(math.exp(rng.uniform(math.log(lo), math.log(hi))))
+        rmin = 0.0
+        if smin > 0 and s_pb < smin:         # pb(r) <= s_pb / smin  <=>  r >= fwhm sqrt(ln(smin/s_pb) / (4 ln 2))
+            rmin = min(fwhm_deg * math.sqrt(math.log(smin / s_pb) / (4.0 * math.log(2.0))), rmax)
+        r = math.sqrt(rmin ** 2 + (rmax ** 2 - rmin ** 2) * rng.uniform())
+        pa = rng.uniform(0.0, 360.0)
+        c = SkyCoord(ra0 * u.deg, dec0 * u.deg).directional_offset_by(pa * u.deg, r * u.deg)
         pb = float(pb_gauss(r, 1.405e9, fwhm_deg))
         return {"id": f"inj_{key}", "ra": round(float(c.ra.deg), 5), "dec": round(float(c.dec.deg), 5),
                 "s_true_mjy": round(s_pb / pb, 2), "t0": t0, "nint": nint, "r_deg": round(r, 3),
                 "s_pb_mjy": round(s_pb, 2), "pb": round(pb, 4), "campaign": str(camp.get("name", "campaign"))}
+    r = float(icfg.get("r_max_deg", 2.5)) * math.sqrt(rng.uniform())
+    pa = rng.uniform(0.0, 360.0)
+    c = SkyCoord(ra0 * u.deg, dec0 * u.deg).directional_offset_by(pa * u.deg, r * u.deg)
     s_lo, s_hi = icfg.get("s_true_mjy", [20, 100])
     n_lo, n_hi = icfg.get("nint", [1, 12])
     nint = int(rng.integers(int(n_lo), min(int(n_hi), ntimes) + 1))

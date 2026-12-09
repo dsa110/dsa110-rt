@@ -112,6 +112,7 @@ def env(tmp_path, monkeypatch):
     cfg["h23"] = dict(cfg["h23"], corr_dir=str(corr), root=str(root), db=str(root / "st.sqlite"),
                       products=str(root / "products"), templates=str(root / "templates"), cal_dir=str(tmp_path / "cal"))
     cfg["injection"] = dict(cfg["injection"], enabled=True, every_n_chunks=3)
+    cfg["injection"].pop("campaign", None)          # the live campaign window would inject into every chunk
     con = db.connect(cfg["h23"]["db"])
     fd = Feeder(cfg, con)
     fake = FakeH20(tmp_path / "h20")
@@ -411,6 +412,25 @@ def test_make_injection_campaign_window_and_draws():
     assert seen == {1, 2, 4, 8}
     i = feeder.make_injection("2026-12-12T010101", 90.0, 16.2, 24, CAMP, rng)     # after the campaign: as before
     assert "campaign" not in i and 20 <= i["s_true_mjy"] <= 100
+
+
+def test_make_injection_campaign_s_true_min():
+    """s_true_min_mjy (2026-12-09): every injection clear of the min_true floor, s_pb still log-uniform down to
+    s_true_min x pb(r_max) (~8.9 mJy at 40 mJy, 2.5 deg), faint ones at the radii where that is possible."""
+    rng = np.random.default_rng(5)
+    C = dict(CAMP, campaign=dict(CAMP["campaign"], s_pb_mjy=[5, 300], s_true_min_mjy=40.0))
+    lo = 40.0 * float(common.pb_gauss(2.5, 1.405e9, 3.4))
+    S = []
+    for _ in range(2000):
+        i = feeder.make_injection("2026-12-10T010101", 90.0, 16.2, 24, C, rng)
+        assert i["s_true_mjy"] >= 40.0 * (1 - 1e-3) and lo * 0.999 <= i["s_pb_mjy"] <= 300
+        assert i["r_deg"] <= 2.5 + 1e-6 and common.ang_sep_deg(90.0, 16.2, i["ra"], i["dec"]) <= 2.5 + 1e-6
+        S.append((i["s_pb_mjy"], i["r_deg"]))
+    s = np.log([x for x, _ in S])
+    h, _ = np.histogram(s, bins=4, range=(math.log(lo), math.log(300)))
+    assert h.min() > 0.8 * h.mean()                                     # log-uniform in s_pb, faint end kept
+    bright_r = np.array([r for x, r in S if x > 40.0])
+    assert abs(np.mean(bright_r ** 2) / 2.5 ** 2 - 0.5) < 0.05          # bright ones: uniform in area
 
 
 # ----------------------------------------------------------------------------------------------- real calibration dir
