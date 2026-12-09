@@ -99,7 +99,9 @@ with no change. Analysis (read-only on the DB/bundles): `scratch/slowtrans/compl
 per injection = presented (own chunk `injection.recovered` or the NEXT chunk's `prev_injection.recovered`) /
 rejected:<reasons> (rejected.json) / missed; per width a logistic in ln s_pb with a plateau, fitted on s_true ≥ 40
 mJy (clear of `min_true_mjy`), and the survey curve vs intrinsic flux = 1[S ≥ min_true] × ⟨C(S pb(r))⟩ over the area.
-First campaign: c48h-20261209, 2026-12-09 06:30 → 12-11 06:30 UTC.
+First campaign: c48h-20261209, 2026-12-09 06:30 → 12-11 06:30 UTC. From 16:49 UTC 12-09 (user decision) `s_true_min_mjy`
+40 keeps every injection clear of the 30 mJy floor: s_pb is drawn first (lower bound → 40 × pb(r_max) = 8.9 mJy) and
+r uniform in area where pb(r) ≤ s_pb/40 (before, 32 % of draws only met the floor; ~3.5× more usable below 25 mJy).
 
 The previous chunk's injection in this chunk's leading planes (re-injected into an overlapping window by
 inject_prev; present in joint-carry planes, the injection being saved in the cube json) is matched too
