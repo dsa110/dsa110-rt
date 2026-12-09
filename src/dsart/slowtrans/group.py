@@ -513,24 +513,47 @@ def exempt_reason(e: dict) -> str | None:
     return None
 
 
-def match_injection(evs: list[dict], inj: dict | None, n_carry: int, radius_arcmin: float = 3.0):
-    """Flag events matching the injection (within radius and overlapping its planes). Returns (recovered, event
-    index of the best match or None). inj t0/nint are integration indices within THIS chunk."""
-    for e in evs:
-        e["injection"] = False
-    if not inj:
-        return None, None
+def _injection_hit(e: dict, inj: dict, n_carry: int, radius_arcmin: float) -> bool:
     a = n_carry + int(inj.get("t0", 0))
     b = a + int(inj.get("nint", 1))
+    near = ang_sep_deg(e["ra"], e["dec"], float(inj["ra"]), float(inj["dec"])) * 60.0 < radius_arcmin
+    planes = [(d["t"], d["t"] + d["w"]) for d in e["_members"]] + [(e["_a0"], e["_b0"])]
+    return near and any(p0 < b and a < p1 for p0, p1 in planes)
+
+
+def match_injection(evs: list[dict], inj: dict | None, n_carry: int, radius_arcmin: float = 3.0,
+                    extra: list | None = None):
+    """Flag events matching the injection (within radius and overlapping its planes). Returns (recovered, event
+    index of the best match or None). inj t0/nint are integration indices within THIS chunk. `extra`: further
+    injections to FLAG only (the previous chunk's injection where it lies in this chunk's carried / overlapping-
+    window planes, t0 relative to this chunk so usually negative): without it a test the previous window deferred
+    turns that injection into an ordinary event (2026-12-08 19:44, 12-09 00:53)."""
+    for e in evs:
+        e["injection"] = False
+    for x in extra or []:
+        for e in evs:
+            if x and _injection_hit(e, x, n_carry, radius_arcmin):
+                e["injection"] = True
+    if not inj:
+        return None, None
     best = None
     for k, e in enumerate(evs):
-        near = ang_sep_deg(e["ra"], e["dec"], float(inj["ra"]), float(inj["dec"])) * 60.0 < radius_arcmin
-        planes = [(d["t"], d["t"] + d["w"]) for d in e["_members"]] + [(e["_a0"], e["_b0"])]
-        overlap = any(p0 < b and a < p1 for p0, p1 in planes)
-        if near and overlap:
+        if _injection_hit(e, inj, n_carry, radius_arcmin):
             e["injection"] = True
             if best is None or e["snr"] > evs[best]["snr"]:
                 best = k
+    return best is not None, best
+
+
+def match_prev_injection(evs: list[dict], pinj: dict | None, n_carry: int, radius_arcmin: float = 3.0):
+    """(recovered, best event index) for the previous chunk's injection in this chunk's planes (see match_injection;
+    flags are set by match_injection(extra=[pinj]))."""
+    if not pinj:
+        return None, None
+    best = None
+    for k, e in enumerate(evs):
+        if _injection_hit(e, pinj, n_carry, radius_arcmin) and (best is None or e["snr"] > evs[best]["snr"]):
+            best = k
     return best is not None, best
 
 

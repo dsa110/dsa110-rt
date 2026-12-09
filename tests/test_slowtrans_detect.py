@@ -249,6 +249,38 @@ def test_match_injection():
     assert ok is None and k is None
 
 
+def test_match_injection_flags_previous_chunks_injection():
+    """2026-12-09: the previous chunk's injection in the carried / window planes (t0 < 0) is FLAGGED, never an
+    ordinary event, and match_prev_injection reports its recovery; this chunk's own recovery is unaffected."""
+    evs = [dict(ra=10.0, dec=0.0, snr=9.0, _a0=14, _b0=16, _members=[dict(t=14, w=2)]),
+           dict(ra=12.0, dec=0.0, snr=8.0, _a0=8, _b0=10, _members=[dict(t=8, w=2)]),
+           dict(ra=12.0, dec=0.0, snr=7.5, _a0=12, _b0=13, _members=[dict(t=12, w=1)])]
+    pinj = dict(id="inj_prev", ra=12.0, dec=0.0, t0=-4, nint=3)          # planes 7..9 of an 11-plane carry
+    ok, k = G.match_injection(evs, dict(ra=10.0, dec=0.0, t0=3, nint=2), 11, extra=[pinj])
+    assert ok and k == 0 and [e["injection"] for e in evs] == [True, True, False]
+    assert G.match_prev_injection(evs, pinj, 11) == (True, 1)
+    ok, k = G.match_injection(evs, None, 11, extra=[pinj])
+    assert ok is None and k is None and [e["injection"] for e in evs] == [False, True, False]
+    assert G.match_prev_injection(evs, None, 11) == (None, None)
+    assert G.match_prev_injection(evs[2:], pinj, 11) == (False, None)
+
+
+def test_prev_injection_in_cube():
+    from dsart.slowtrans.worker import prev_injection_in_cube as F
+    pinj = dict(id="inj_p", ra=1.0, dec=2.0, t0=20, nint=3)
+    # overlapping window: 15 leading planes = previous integrations 9..23
+    r = F(pinj, [9 + p for p in range(15)])
+    assert r == dict(id="inj_p", ra=1.0, dec=2.0, t0=11 - 15, nint=3, prev_t0=20, prev_nint=3)
+    # partly before the window (previous 7..10 -> planes 0..1 only)
+    r = F(dict(pinj, t0=7, nint=4), [9 + p for p in range(15)])
+    assert (r["t0"], r["nint"]) == (-15, 2)
+    assert F(dict(pinj, t0=2, nint=4), [9 + p for p in range(15)]) is None          # entirely before it
+    # joint carry: plane -> previous index (None = not a previous plane)
+    r = F(pinj, [13 + p for p in range(11)])
+    assert (r["t0"], r["nint"]) == (7 - 11, 3)
+    assert F(None, [1, 2]) is None and F(dict(pinj, ra=None), [20, 21]) is None
+
+
 # ----------------------------------------------------------------------------------------------- spectra
 def test_rotate_sum_recovers_injected_flux():
     """A source added with the inject_corr.py convention exp(+2 pi i (ul+vm+w(n-1))/lambda) is recovered at its
@@ -470,6 +502,34 @@ def test_run_synthetic_carry_straddle(tmp_path, no_nvss):
     assert sum(1 for v in evs if not v["injection"]) == 0
     assert e["vetoes"] == [] and res["n_vetoed"] == 0 and "near_bright" in e and "nvss" in e
     assert set(res["sigma_mjy"]) == {"1", "2", "4"} and res["sigma_mjy"]["1"] > 0
+
+
+def test_run_previous_chunks_injection_is_flagged_and_recovered(tmp_path, no_nvss):
+    """The previous chunk's injection lying in this chunk's carried planes: its event is an injection (hidden in the
+    DB, never an ordinary candidate) and chunk.json prev_injection records the recovery (2026-12-08 19:44 leak)."""
+    n, n_carry, T = 256, 11, 35
+    rng = np.random.default_rng(17)
+    cube = rng.normal(0, 1e-3, (T, n, n)).astype(np.float32)
+    x, y = 150, 90
+    for i in range(7, 10):                                              # carried planes only
+        cube[i] += blob(n, x, y, 0.012)
+    ctx = _ctx(tmp_path, cube, n_carry)
+    geom = DT.Geometry(ctx["header"], ctx["mjd"], n_carry)
+    ra, dec = geom.pix2world(x, y)
+    ctx["prev_injection"] = dict(id="inj_prev", ra=float(ra), dec=float(dec), t0=7 - n_carry, nint=3)
+    res = P.run(ctx)
+    evs = json.load(open(tmp_path / "events.json"))
+    assert len(evs) >= 1 and all(e["injection"] for e in evs)
+    assert res["injection_recovered"] is None and res["injection_event"] is None
+    pr = res["prev_injection"]
+    assert pr["id"] == "inj_prev" and pr["recovered"] is True and pr["event_id"] == evs[0]["event_id"]
+    assert pr["rejected_match"] is False and pr["snr"] >= 7
+    # without the previous injection the same transient is an ordinary event
+    tmp2 = tmp_path / "plain"; tmp2.mkdir()
+    ctx2 = _ctx(tmp2, cube, n_carry)
+    res2 = P.run(ctx2)
+    assert res2.get("prev_injection") is None
+    assert any(not e["injection"] for e in json.load(open(tmp2 / "events.json")))
 
 
 def test_run_no_detection_in_nan_region(tmp_path, no_nvss):

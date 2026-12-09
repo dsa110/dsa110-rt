@@ -160,6 +160,19 @@ def _bundle_events(d: str | None) -> list:
     return out
 
 
+def _prev_injection_result(evs: list, rejected: list, pinj: dict | None, n_carry: int) -> dict | None:
+    """The previous chunk's injection as seen in this chunk: recovered (a presented event), its event_id, and whether
+    a REJECTED event matched it (the completeness campaign counts a detection in either chunk)."""
+    if not pinj:
+        return None
+    rec, k = G.match_prev_injection(evs, pinj, n_carry)
+    rrec, rk = G.match_prev_injection(rejected, pinj, n_carry)
+    return dict(id=pinj.get("id"), t0=pinj.get("t0"), nint=pinj.get("nint"), recovered=bool(rec),
+                event_id=evs[k].get("event_id") if k is not None else None,
+                snr=evs[k].get("snr") if k is not None else None, rejected_match=bool(rrec),
+                rejected_reasons=((rejected[rk].get("checks") or {}).get("reasons") if rk is not None else None))
+
+
 def _write_rejected(outdir: str, rejected: list, rej: dict, stamp: str) -> None:
     """<bundle>/rejected.json: the events dropped by the auto-reject tests (never loaded into the DB), so a
     rejection can be audited. Written for every chunk (possibly empty) so its absence means 'tests not run'."""
@@ -405,6 +418,10 @@ def run(ctx: dict) -> dict:
     groups = G.same_position_groups(dets1, float(cs.get("same_pos_arcmin", 3)))
     evs = G.build_events(groups, cube, geom, n_carry, fluxscale, tint)
     inj = ctx.get("injection")
+    # the previous chunk's injection where it lies in this chunk's carried / window planes (worker.prev_injection_
+    # in_cube): its events are injections too, and a test the previous window deferred can only recover it here
+    pinj = ctx.get("prev_injection")
+    pext = [pinj] if pinj else None
     sigma_mjy, sigma_true = noise_summary(noise, fluxscale)
     t_detect = time.time() - T_start
     _say(ctx, f"detect: {len(dets)} raw detections -> {len(dets1)} after sidelobe merge -> {len(evs)} events "
@@ -453,13 +470,13 @@ def run(ctx: dict) -> dict:
                 ch = evs[k].setdefault("checks", dict(tested=False, reasons=[]))
                 ch.setdefault("reasons", []).append("moving")
                 ch["track"] = t
-        G.match_injection(evs, inj, n_carry)                        # flags only: shows a rejected injection
+        G.match_injection(evs, inj, n_carry, extra=pext)            # flags only: shows a rejected injection
         for e in evs:                                   # user 2026-12-07/08: keep planets and pulsars, label them
             if G.exempt_reason(e) and (e.get("checks") or {}).get("reasons"):
                 e["checks"]["exempt"] = G.exempt_reason(e)
         rejected = [e for e in evs if (e.get("checks") or {}).get("reasons") and not G.exempt_reason(e)]
         evs = [e for e in evs if not ((e.get("checks") or {}).get("reasons") and not G.exempt_reason(e))]
-    recovered, inj_k = G.match_injection(evs, inj, n_carry)
+    recovered, inj_k = G.match_injection(evs, inj, n_carry, extra=pext)
     # user decision 2026-12-07: present only the brightest products.max_events_per_chunk events of a chunk (the
     # ones that get outrigger cutouts); the test injection is always kept so its recovery is still measured
     max_ev = int(cp.get("max_events_per_chunk", 0) or 0)
@@ -475,9 +492,12 @@ def run(ctx: dict) -> dict:
     n_rank = 0
     if max_ev > 0 and len(evs) > max_ev:
         order = sorted(range(len(evs)), key=lambda k: -evs[k]["snr"])
-        keep = set(order[:max_ev]) | ({inj_k} if inj_k is not None else set())
-        if inj_k is not None and inj_k not in order[:max_ev]:
-            evs[inj_k]["_extra"] = True                     # kept beyond the slots: takes none
+        _, pinj_k = G.match_prev_injection(evs, pinj, n_carry)
+        injs = {k for k in (inj_k, pinj_k) if k is not None}
+        keep = set(order[:max_ev]) | injs
+        for k in injs:
+            if k not in order[:max_ev]:
+                evs[k]["_extra"] = True                     # kept beyond the slots: takes none
         for k in [k for k in order if k not in keep][:n_promote]:
             evs[k]["_spare"] = True                         # presented only if a slot is freed
             keep.add(k)
@@ -487,7 +507,7 @@ def run(ctx: dict) -> dict:
                 rejected.append(evs[k])
                 n_rank += 1
         evs = [evs[k] for k in sorted(keep)]
-        recovered, inj_k = G.match_injection(evs, inj, n_carry)
+        recovered, inj_k = G.match_injection(evs, inj, n_carry, extra=pext)
     G.name_events(evs, key, stamp)
     G.annotate(evs, cube, geom, fluxscale, psf, ctx.get("bright_sources"))
 
@@ -655,7 +675,7 @@ def run(ctx: dict) -> dict:
         drop = {id(e) for e in outr_rejected + unpromoted}
         rejected += outr_rejected + unpromoted
         evs = [e for e in evs if id(e) not in drop]
-        recovered, inj_k = G.match_injection(evs, inj, n_carry)
+        recovered, inj_k = G.match_injection(evs, inj, n_carry, extra=pext)
     rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"])
                   for r in ("narrowband", "not_in_vis", "moving", "not_in_outriggers", "structured_field", "rank")}
     _write_rejected(outdir, rejected, rej, stamp)
@@ -677,6 +697,7 @@ def run(ctx: dict) -> dict:
                sigma_true_centre_mjy=sigma_true,
                injection_recovered=(None if not inj else bool(recovered)),
                injection_event=(evs[inj_k]["event_id"] if inj_k is not None else None),
+               prev_injection=_prev_injection_result(evs, rejected, pinj, n_carry),
                timings=dict(detect=round(t_detect, 1), products=round(t_products, 1), spectra=round(t_spec, 1),
                             outriggers=round(t_outr, 1)))
     if inj and inj_k is not None:

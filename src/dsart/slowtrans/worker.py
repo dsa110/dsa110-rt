@@ -213,6 +213,22 @@ def window_tests(n_planes: int, n_carry: int, edge: int, window: bool, prev_defe
     return kw
 
 
+def prev_injection_in_cube(pinj: dict | None, prev_idx: list) -> dict | None:
+    """The previous chunk's injection (t0/nint in ITS integrations) in this chunk's cube: prev_idx[p] = the previous
+    chunk's integration index of leading plane p (p < n_carry, the window's or the joint carry's planes). Returns
+    the injection with t0 relative to THIS chunk's first plane (negative) and nint clipped to the planes present -
+    the coordinates group.match_injection uses - or None when none of its integrations is in the cube."""
+    if not pinj or pinj.get("ra") is None:
+        return None
+    t0, n = int(pinj.get("t0", 0)), int(pinj.get("nint", 1))
+    ps = [p for p, t in enumerate(prev_idx) if t is not None and t0 <= int(t) < t0 + n]
+    if not ps:
+        return None
+    nc = len(prev_idx)
+    return dict(id=pinj.get("id"), ra=float(pinj["ra"]), dec=float(pinj["dec"]), t0=min(ps) - nc,
+                nint=max(ps) - min(ps) + 1, prev_t0=t0, prev_nint=n)
+
+
 def _flag_frac(ms: str, minuv: float) -> float:
     from casacore.tables import table
     import numpy as np
@@ -379,7 +395,7 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
             cube, hdr = imaging.build_cube(imgdir, mjd, nt)
             meta = dict(key=key, stamp=stamp, header=hdr, mjd=mjd, pointing_dec_deg=info["pt_dec_deg"],
                         ra0_deg=ra0, dec0_deg=dec0, data_column=column, fluxscale=fs["value"],
-                        shape=list(cube.shape))
+                        shape=list(cube.shape), injection=job.get("injection"))   # for the next chunk's match
             noise = imaging.cube_noise(cube, hdr, cfg)
             for f in imaging.residual_files(imgdir):
                 os.remove(f)
@@ -426,6 +442,19 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
                         log=log)
             big, bmjd, psrc, ncarry = carry.assemble(cube, mjd, carried, cmjd, ctidx)
             del carried
+        # the previous chunk's injection in this cube's leading planes: flagged as an injection (not an ordinary
+        # event) and, for tests the previous window deferred, recovered here (chunk.json prev_injection)
+        pinj_cube = None
+        try:
+            if win and ncarry:
+                off = ncw - (nt - ncw)                     # as inject_prev: MS index = previous index + off
+                pinj_cube = prev_injection_in_cube(win.get("prev_injection"), [p - off for p in range(ncarry)])
+            elif ncarry and job.get("prev_stamp"):
+                pm = json.load(open(os.path.join(h["cubes"], stamp_key(job["prev_stamp"]) + ".json")))
+                pinj_cube = prev_injection_in_cube(pm.get("injection"),
+                                                   [t if w == "prev" else None for w, t in psrc[:ncarry]])
+        except Exception as e:                             # never fails a chunk
+            log(f"prev injection: {type(e).__name__}: {e}")
         chunk["carry"] = dict(from_stamp=cinfo["from_stamp"], n_ints=ncarry) if ncarry else None
         chunk["carry_info"] = cinfo
         prevkey = stamp_key(job["prev_stamp"]) if job.get("prev_stamp") else None
@@ -452,7 +481,7 @@ def run_chunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
                    header=hdr, plane_src=psrc, ms={"this": ms, "prev": None if win else prev_ms}, data_column=column,
                    fluxscale=fs["value"], bright_sources=chunk["bright_sources"],
                    psf_fits=os.path.join(imgdir, "deep-psf.fits"), make_all_ms=make_all_ms,
-                   injection=chunk.get("injection") if inj else None,
+                   injection=chunk.get("injection") if inj else None, prev_injection=pinj_cube,
                    prev_outdir=bundle_dir(cfg, job["prev_stamp"], prevkey) if prevkey else None,
                    skip_outriggers=degrade >= 2, log=log)
         with T("products_total"):
