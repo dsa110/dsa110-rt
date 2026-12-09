@@ -101,7 +101,12 @@ rejected:<reasons> (rejected.json) / missed; per width a logistic in ln s_pb wit
 mJy (clear of `min_true_mjy`), and the survey curve vs intrinsic flux = 1[S ≥ min_true] × ⟨C(S pb(r))⟩ over the area.
 First campaign: c48h-20261209, 2026-12-09 06:30 → 12-11 06:30 UTC. From 16:49 UTC 12-09 (user decision) `s_true_min_mjy`
 40 keeps every injection clear of the 30 mJy floor: s_pb is drawn first (lower bound → 40 × pb(r_max) = 8.9 mJy) and
-r uniform in area where pb(r) ≤ s_pb/40 (before, 32 % of draws only met the floor; ~3.5× more usable below 25 mJy).
+r uniform in area where pb(r) ≤ s_pb/40 (before, 32 % of draws only met the floor; ~3.5× more usable below 25 mJy). From
+21:21 UTC 12-09 60: **injections are fainter than labelled** - inject_ms scales by `fluxscale_default` 0.46 but the
+chunk's NVSS-bootstrapped fluxscale is ~0.63 (0.44-0.67), so to the pipeline an injection of s looks like a real
+s × 0.46/fs (~0.73 s); recovered 13-52 s injections measure 0.72 of the label, 0.95 after that correction. Every
+injection statistic quoted against the label (here and above) is ~27 % pessimistic; completeness.py uses the
+effective flux. 60 nominal ≥ 41 effective up to fs 0.67.
 
 The previous chunk's injection in this chunk's leading planes (re-injected into an overlapping window by
 inject_prev; present in joint-carry planes, the injection being saved in the cube json) is matched too
