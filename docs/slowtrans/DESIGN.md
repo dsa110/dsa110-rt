@@ -91,6 +91,24 @@ a ≥ 0, so every window position is tested exactly once across the chunk bounda
 Injection (job.injection non-null): after writing the MS and before flagging, add a point source of apparent flux
 `s_true_mjy/1e3 × pb(r) × fluxscale_default` to DATA for integrations [t0, t0+nint) (raw files untouched).
 
+Injection campaign (`injection.campaign`, user request 2026-12-09): for chunk stamps in [start_utc, until_utc) the
+feeder injects into every chunk, nint from a list (1/2/4/8 = 13/26/52/103 s), the BEAM-ATTENUATED flux s_pb =
+s_true × pb(r) log-uniform in `s_pb_mjy` (5-300 mJy; every radius samples the threshold equally), r uniform in area
+≤ 2.5°; job.injection then also carries s_pb_mjy, pb, campaign. Outside the window the hourly settings apply again
+with no change. Analysis (read-only on the DB/bundles): `scratch/slowtrans/completeness/completeness.py` - outcome
+per injection = presented (own chunk `injection.recovered` or the NEXT chunk's `prev_injection.recovered`) /
+rejected:<reasons> (rejected.json) / missed; per width a logistic in ln s_pb with a plateau, fitted on s_true ≥ 40
+mJy (clear of `min_true_mjy`), and the survey curve vs intrinsic flux = 1[S ≥ min_true] × ⟨C(S pb(r))⟩ over the area.
+First campaign: c48h-20261209, 2026-12-09 06:30 → 12-11 06:30 UTC.
+
+The previous chunk's injection in this chunk's leading planes (re-injected into an overlapping window by
+inject_prev; present in joint-carry planes, the injection being saved in the cube json) is matched too
+(`worker.prev_injection_in_cube` → `group.match_injection(extra=…)`, 2026-12-09): its events are flagged
+`injection: true` and kept beyond the event slots, and chunk.json `prev_injection` = {id, t0, nint (in this chunk's
+planes), recovered, event_id, snr, rejected_match, rejected_reasons}. Before this, a test the previous window
+deferred turned that injection into an ordinary event (12-08 19:44 from the 19:39 injection, missed in its own
+chunk; 12-09 00:53 duplicating the recovered 00:48 one, merged into an injection candidate).
+
 ## Detection, grouping, vetoes (detect agent)
 
 Statistics per window w ∈ {1,2,4}: `sym` D = S_w(t) − ½[S_w(t−w) + S_w(t+w)]; `step` = S_w(t) − S_w(t−w), both signs
@@ -274,6 +292,8 @@ Chunks with the Sun < 15° from the pointing centre are not processed (feeder: s
  "sigma_mjy": {"1": 1.17, "2": 0.83, "4": 0.64}, "sigma_true_centre_mjy": {"1": 2.5, "2": 1.8, "4": 1.35},
  "carry": {"from_stamp": "...", "n_ints": 11} | null, "n_detections": 3, "n_events": 1, "n_vetoed": 0,
  "injection": null | {... job.injection ..., "recovered": true, "event_id": "..."},
+ "prev_injection": null | {"id": "inj_<prev key>", "t0": -4, "nint": 3, "recovered": true, "event_id": "...", "snr": 9.4,
+                           "rejected_match": false, "rejected_reasons": null},
  "timings": {"write": 34, "aoflagger": 12, "deep": 107, "selfcal": 0, "peel": 50, "residual": 35, "detect": 8,
              "products": 20, "total": 270}}
 ```
