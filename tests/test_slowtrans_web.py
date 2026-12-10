@@ -199,7 +199,7 @@ def test_search_filters(env):
         r = env.client.get("/slowtrans/search" + qs)
         assert r.status_code == 200
         h = r.get_data(as_text=True)
-        return {cid for cid in (env.A, env.B, env.C, env.D) if f'href="/slowtrans/cand/{cid}"' in h}, h
+        return {cid for cid in (env.A, env.B, env.C, env.D) if f'data-cand="{cid}"' in h}, h
 
     assert names("")[0] == {env.A, env.B, env.C}
     assert names("?inj=1")[0] == {env.A, env.B, env.C, env.D}
@@ -271,6 +271,50 @@ def test_control_start_stop(env):
     c.post("/slowtrans/control", json={"state": "stopped"})
     with db.connect(env.db) as con:
         assert db.pipeline_state(con)["state"] == "stopped"
+
+
+def _row(h: str, cid: int) -> str:
+    a = h.index(f'<tr data-cand="{cid}"')
+    return h[a:h.index("</tr>", a)]
+
+
+def test_list_review_buttons_earlier_and_nav(env):
+    """User request 2026-12-10: label buttons on every list row, earlier candidates within 2' listed per row, and
+    previous / next through the list on the candidate page (keeping the list's filters)."""
+    from urllib.parse import quote
+    c = env.client
+    _bundle(env, env.t0 + _dt.timedelta(days=1), [dict(ra=90.9, dec=16.2605, snr=8.0, windows=[12.9])])  # repeat of A
+    with db.connect(env.db) as con:
+        E = [r["id"] for r in db.rows(con, "SELECT id FROM candidate ORDER BY utc_peak DESC")][0]
+    h = c.get("/slowtrans/search").get_data(as_text=True)
+    # review buttons on every row, posting to the candidate's own label URL (the card JS)
+    for cid in (env.A, env.B, env.C, E):
+        r = _row(h, cid)
+        assert f'data-url="/slowtrans/cand/{cid}"' in r and r.count('data-st-action="label"') == 6
+    assert 'post(base + "/label"' in h
+    # earlier within 2': E lists A; A (earlier) lists nothing; a tiny radius lists nothing
+    assert f'href="/slowtrans/cand/{env.A}"' in _row(h, E) and f"#{env.A} " in _row(h, E)
+    assert "#" not in _row(h, env.A).split('class="st-earlier"')[1].split("</td>")[0]
+    h2 = c.get("/slowtrans/search?prev_r=0.001").get_data(as_text=True)
+    assert f"#{env.A} " not in _row(h2, E)
+    # a row label button works in place (same endpoint as the cards)
+    assert c.post(f"/slowtrans/cand/{env.B}/label", json={"label": "rfi"}).get_json()["label"] == "rfi"
+    assert 'class="on">RFI' in _row(c.get("/slowtrans/search").get_data(as_text=True), env.B)
+    # navigation, default list = newest first: E, C, B, A
+    h = c.get(f"/slowtrans/cand/{env.C}").get_data(as_text=True)
+    assert "2 of 4 in" in h and f'href="/slowtrans/cand/{E}"' in h and f'href="/slowtrans/cand/{env.B}"' in h
+    assert 'data-st-nav="next"' in h and "ArrowRight" in h
+    h = c.get(f"/slowtrans/cand/{E}").get_data(as_text=True)
+    assert "1 of 4 in" in h and 'class="dis" data-st-nav="prev"' in h
+    # a filtered list keeps its filter through the links: 13-s only = B, E, A (newest first)
+    h = c.get("/slowtrans/search?w=13").get_data(as_text=True)
+    q = quote("w=13", safe="")
+    assert f'href="/slowtrans/cand/{env.B}?q={q}"' in h
+    h = c.get(f"/slowtrans/cand/{env.B}?q={q}").get_data(as_text=True)
+    assert "2 of 3 in" in h and "this search" in h
+    assert f'href="/slowtrans/cand/{env.A}?q={q}"' in h and f'href="/slowtrans/cand/{E}?q={q}"' in h
+    # a candidate outside the list (the injection, hidden by default) gets no navigation
+    assert 'data-st-nav="next"' not in c.get(f"/slowtrans/cand/{env.D}").get_data(as_text=True)
 
 
 def test_cand_chunk_pages(env):

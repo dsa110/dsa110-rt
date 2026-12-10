@@ -3,16 +3,27 @@
 {% block title %}{{ c.name }} – Slow transients{% endblock %}
 {% block head_extra %}{% include "slowtrans_style.html" %}{% endblock %}
 
+
+
 {% block content %}
+{% macro navlinks(nav) -%}
+{% if nav %}<span class="st-nav">
+  <a href="{{ nav.prev or '#' }}" class="{{ '' if nav.prev else 'dis' }}" data-st-nav="prev" title="{{ nav.prev_name or 'first in the list' }} (&larr; key)">&#9664; previous</a>
+  <span class="pos">{{ nav.pos }} of {{ nav.n }} in <a href="{{ nav.list }}">{{ 'this search' if nav.filtered else 'all candidates' }}</a></span>
+  <a href="{{ nav.next or '#' }}" class="{{ '' if nav.next else 'dis' }}" data-st-nav="next" title="{{ nav.next_name or 'last in the list' }} (&rarr; key)">next &#9654;</a>
+</span>{% endif %}
+{%- endmacro %}
 <div class="st-bar">
   <a href="{{ url_for('slowtrans.index') }}">&larr; latest candidates</a>
   <a href="{{ url_for('slowtrans.search') }}">search</a>
+  {{ navlinks(nav) }}
   <span>candidate #{{ c.id }} &middot; {{ c.n_events }} event{{ '' if c.n_events == 1 else 's' }} in {{ c.stamps|length }} chunk{{ '' if c.stamps|length == 1 else 's' }}</span>
   <a href="{{ url_for('slowtrans.search', ra=c.ra_deg, dec=c.dec_deg, radius=3, inj=1) }}">cone search here</a>
   <span class="right">{{ now }}</span>
 </div>
 
 {{ card(c, labels, show_detail_link=False) }}
+{% if nav %}<div class="st-bar" style="margin-top:-6px">{{ navlinks(nav) }}</div>{% endif %}
 
 {% for e in c.events %}
 <div class="card" id="ev-{{ e.event_id }}">
@@ -121,4 +132,15 @@
 </div>
 
 {% include "slowtrans_js.html" %}
+<script>
+/* previous / next through the list this candidate was opened from: arrow keys (not while typing a note) */
+document.addEventListener("keydown", function (ev) {
+  var t = ev.target;
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))) { return; }
+  var which = ev.key === "ArrowRight" ? "next" : (ev.key === "ArrowLeft" ? "prev" : null);
+  if (!which) { return; }
+  var a = document.querySelector("[data-st-nav=" + which + "]");
+  if (a && !a.classList.contains("dis")) { ev.preventDefault(); location.href = a.href; }
+});
+</script>
 {% endblock %}

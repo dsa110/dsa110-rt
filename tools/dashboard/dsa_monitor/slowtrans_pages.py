@@ -46,7 +46,11 @@ import os
 import statistics
 from typing import Any, Optional
 
+from urllib.parse import parse_qsl
+
+import numpy as np
 from flask import Blueprint, abort, jsonify, render_template, request, send_file, url_for
+from werkzeug.datastructures import MultiDict
 
 from dsart.slowtrans import common, db, group, saving, spectra
 
@@ -688,14 +692,84 @@ def _search_args(a) -> tuple[dict, list]:
     return kw, errs
 
 
+PREV_R_ARCMIN = 2.0                 # default radius of the list's "earlier within" column (user request 2026-12-10)
+LIST_LIMIT = 500
+
+
+def _list(con, a) -> tuple[list, dict, list, str]:
+    """The candidate list a search URL's arguments select, in display order: (rows, kw, errs, sort). Shared by the
+    list page and the candidate page's previous / next navigation, so both walk the same list."""
+    kw, errs = _search_args(a)
+    sort = a.get("sort", "time")
+    res = [] if errs else db.search_candidates(con, limit=LIST_LIMIT, **kw)
+    if sort == "snr":
+        res.sort(key=lambda r: -(r["snr"] or 0.0))
+    return res, kw, errs, sort
+
+
+def _prev_r(a) -> float:
+    try:
+        r = float((a.get("prev_r") or "").strip() or PREV_R_ARCMIN)
+        return r if 0 < r <= 60 else PREV_R_ARCMIN
+    except ValueError:
+        return PREV_R_ARCMIN
+
+
+def earlier_within(con, res: list, radius_arcmin: float, include_injections: bool) -> dict:
+    """{cand id: [earlier candidates within radius_arcmin of it, nearest first]} for the listed candidates, over
+    the WHOLE database (any label; injections only when the list includes them)."""
+    allc = db.rows(con, "SELECT id, name, ra, dec, utc_peak, label, injection, snr FROM candidate"
+                   + ("" if include_injections else " WHERE injection=0"))
+    if not allc or not res:
+        return {}
+    ra = np.array([c["ra"] for c in allc], float)
+    dec = np.array([c["dec"] for c in allc], float)
+    t = np.array([c["utc_peak"] or "" for c in allc])
+    out = {}
+    for r in res:
+        if r.get("ra") is None or r.get("dec") is None:
+            continue
+        near = np.abs(dec - r["dec"]) <= radius_arcmin / 60.0
+        if not near.any():
+            continue
+        idx = np.nonzero(near & (t < (r["utc_peak"] or "")))[0]
+        if not idx.size:
+            continue
+        sep = np.atleast_1d(common.ang_sep_deg(r["ra"], r["dec"], ra[idx], dec[idx])) * 60.0
+        hits = sorted(((float(s), allc[i]) for s, i in zip(sep, idx) if s <= radius_arcmin and allc[i]["id"] != r["id"]),
+                      key=lambda x: x[0])
+        if hits:
+            out[r["id"]] = [dict(id=c["id"], name=c["name"], utc=fmt_utc(c["utc_peak"], seconds=False),
+                                 sep=fmt(s, ".2f"), snr=fmt(c["snr"]), label=c["label"],
+                                 label_text=LABEL_TEXT.get(c["label"], c["label"]), injection=bool(c["injection"]),
+                                 url=url_for("slowtrans.cand_page", ref=str(c["id"]))) for s, c in hits]
+    return out
+
+
+def list_nav(con, cand_id: int, q: str) -> Optional[dict]:
+    """Previous / next candidate in the list the candidate was opened from (q = that list's query string; empty =
+    the default list), or None when the candidate is not in it."""
+    a = MultiDict(parse_qsl(q or "", keep_blank_values=True))
+    res, _kw, errs, _sort = _list(con, a)
+    ids = [r["id"] for r in res]
+    if errs or cand_id not in ids:
+        return None
+    i = ids.index(cand_id)
+    link = lambda j: url_for("slowtrans.cand_page", ref=str(ids[j]), q=q) if q else \
+        url_for("slowtrans.cand_page", ref=str(ids[j]))
+    return dict(pos=i + 1, n=len(ids), prev=link(i - 1) if i > 0 else None,
+                next=link(i + 1) if i + 1 < len(ids) else None,
+                prev_name=res[i - 1]["name"] if i > 0 else None, next_name=res[i + 1]["name"] if i + 1 < len(ids) else None,
+                list=url_for("slowtrans.search") + ("?" + q if q else ""), filtered=bool(q))
+
+
 @bp.route("/slowtrans/search")
 def search():
-    kw, errs = _search_args(request.args)
-    sort = request.args.get("sort", "time")
-    res = []
+    q = request.query_string.decode("utf-8", "replace")
+    prev_r = _prev_r(request.args)
     with _db() as con:
-        if not errs:
-            res = db.search_candidates(con, limit=500, **kw)
+        res, kw, errs, sort = _list(con, request.args)
+        earlier = earlier_within(con, res, prev_r, bool(kw.get("include_injections"))) if not errs else {}
         saved_ids = {r[0] for r in con.execute("SELECT DISTINCT cand_id FROM save WHERE status='done'")}
         best_ids = [r["best_event"] for r in res if r.get("best_event")]
         best_ev = {}
@@ -704,8 +778,6 @@ def search():
             for eid, ej in con.execute(f"SELECT event_id, event_json FROM event WHERE event_id IN "
                                        f"({','.join('?' * len(chunk_ids))})", chunk_ids):
                 best_ev[eid] = _jd(ej)
-    if sort == "snr":
-        res.sort(key=lambda r: -(r["snr"] or 0.0))
     rows = []
     for r in res:
         rows.append(dict(id=r["id"], name=r["name"], utc=fmt_utc(r["utc_peak"]), ra=fmt_ra(r["ra"]),
@@ -721,15 +793,19 @@ def search():
                          sep=(fmt(r["sep_deg"] * 60.0, ".2f") if "sep_deg" in r else None),
                          thumb=(url_for("slowtrans.ev_file", event_id=r["best_event"], kind="panels")
                                 if r.get("best_event") else None),
-                         url=url_for("slowtrans.cand_page", ref=str(r["id"]))))
+                         earlier=earlier.get(r["id"], []),
+                         base=url_for("slowtrans.cand_page", ref=str(r["id"])),
+                         url=(url_for("slowtrans.cand_page", ref=str(r["id"]), q=q) if q
+                              else url_for("slowtrans.cand_page", ref=str(r["id"])))))
     a = request.args
     form = dict(frm=a.get("from", ""), to=a.get("to", ""), snr_min=a.get("snr_min", ""), snr_max=a.get("snr_max", ""),
                 w=[int(w) for w in a.getlist("w") if w.isdigit()], ra=a.get("ra", ""), dec=a.get("dec", ""),
                 radius=a.get("radius", ""), labels=a.getlist("label"),
-                inj=a.get("inj") == "1", sort=sort)
+                inj=a.get("inj") == "1", sort=sort, prev_r=a.get("prev_r", ""))
     return render_template("slowtrans_search.html", active_tab="slowtrans", rows=rows, errs=errs, form=form,
                            all_labels=[(k, LABEL_TEXT[k]) for k in db.LABELS], windows=WINDOWS,
-                           searched=bool(request.args), n=len(rows), cone=("ra" in kw))
+                           searched=bool(request.args), n=len(rows), cone=("ra" in kw), labels=LABEL_BUTTONS,
+                           prev_r=fmt(prev_r, "g"), limit=LIST_LIMIT)
 
 
 def _cand_or_404(con, ref: str) -> dict:
@@ -749,6 +825,7 @@ def cand_page(ref: str):
         hist = db.rows(con, "SELECT * FROM label_log WHERE cand_id=? ORDER BY id DESC", (cand["id"],))
         also = db.also_seen(con, cand, float((c.get("search") or {}).get("same_pos_arcmin", 3)))
         saves = db.rows(con, "SELECT * FROM save WHERE cand_id=? ORDER BY id DESC", (cand["id"],))
+        nav = list_nav(con, cand["id"], request.args.get("q", ""))
         chunks = {r["stamp"]: r for r in db.rows(
             con, f"SELECT stamp, status, bcal, sigma13, sigma26, sigma52, n_events FROM chunk WHERE stamp IN "
                  f"({','.join('?' * len(card['stamps']))})", card["stamps"])} if card["stamps"] else {}
@@ -765,7 +842,7 @@ def cand_page(ref: str):
         s["gb"] = fmt_gb(s["bytes"])
     chunk_rows = [dict(stamp=s, key=k, row=chunks.get(s)) for s, k in card["stamp_keys"]]
     return render_template("slowtrans_cand.html", active_tab="slowtrans", c=card, hist=hist, also=also_v, saves=saves,
-                           chunk_rows=chunk_rows, labels=LABEL_BUTTONS, fmt=fmt, label_text=LABEL_TEXT,
+                           chunk_rows=chunk_rows, labels=LABEL_BUTTONS, fmt=fmt, label_text=LABEL_TEXT, nav=nav,
                            now=now.strftime("%Y-%m-%d %H:%M:%S UTC"))
 
 
