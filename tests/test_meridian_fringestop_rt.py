@@ -294,3 +294,387 @@ def test_heartbeat_payload_backcompat_without_fstable_path(tmp_path):
     hb._publish(ready=True)
     _, payload = hb._store.puts[-1]
     assert "fstable_staged" not in payload
+
+
+# ---- --xpol: cross-hand ring reader (Stokes V search, 2026-12) -------------
+
+
+def test_xpol_products_spec():
+    assert mfs.xpol_products_spec("XY,YX") == ([-7, -8], "_xy")
+    assert mfs.xpol_products_spec(" xx, yy ") == ([-5, -6], "_xypar")
+    for bad in ("XX,YY,XY", "", None, "YX,XY"):
+        with pytest.raises(ValueError):
+            mfs.xpol_products_spec(bad)
+
+
+def test_xpol_host_selected():
+    assert mfs.xpol_host_selected(None, "lxd110h04")
+    assert mfs.xpol_host_selected("lxd110h03", "lxd110h03")
+    assert mfs.xpol_host_selected("lxd110h03", "lxd110h03.sas.pvt")
+    assert mfs.xpol_host_selected("LXD110H05, lxd110h03.sas.pvt", "lxd110h03")
+    assert not mfs.xpol_host_selected("lxd110h03", "lxd110h04")
+    assert not mfs.xpol_host_selected("lxd110h03", "lxd110h033")
+    assert not mfs.xpol_host_selected("", "lxd110h03")
+
+
+def test_suffixed_subband_formats_only_after_the_header():
+    st = mfs.XpolState()
+    sb = mfs.SuffixedSubband(3, st)
+    assert sb == 3 and int(sb) == 3
+    with pytest.raises(RuntimeError):
+        f"{sb:02d}"
+    st.set_products("XY,YX")
+    assert f"2026-12-12T00:00:00_sb{sb:02d}" == "2026-12-12T00:00:00_sb03_xy"
+    st.set_products("XX,YY")
+    assert f"_sb{sb:02d}" == "_sb03_xypar"
+
+
+class _RecStore:
+    def __init__(self):
+        self.puts = []
+
+    def put_dict(self, key, val):
+        self.puts.append((key, val))
+
+    def get_dict(self, key):
+        return {"key": key}
+
+
+def test_nocalstore_drops_only_cmd_cal():
+    inner = _RecStore()
+    st = mfs.NoCalStore(inner)
+    st.put_dict("/cmd/cal", {"cmd": "rsync"})
+    st.put_dict("/cmd/cal/", {"cmd": "rsync"})
+    st.put_dict("/mon/fringe/x", {"a": 1})
+    assert inner.puts == [("/mon/fringe/x", {"a": 1})]
+    assert st.n_dropped == 2
+    assert st.get_dict("/cnf/corr") == {"key": "/cnf/corr"}
+
+
+_FAKE_IO = """
+    etcd = ds.DsaStore()
+    fout = f"{now.strftime('%Y-%m-%dT%H:%M:%S')}_sb{subband:02d}"
+    initialize_uvh5_file(fhdf5, nchan, npol, pt_dec, antenna_order,
+    os.rename(f"{fout}_incomplete.hdf5", f"{fout}.hdf5")
+    etcd.put_dict('/cmd/cal', {})
+    header["polarization_array"] = np.array([-5, -6])
+"""
+_FAKE_ROUTINES = """
+    reader = Reader(key)
+    ... = pu.parse_params(param_file=param_file,nsfrb=nsfrb,spl=spl)
+    key = int(f"0x{key_string}", 16)
+"""
+
+
+def test_missing_dsamfs_patterns():
+    assert mfs.missing_dsamfs_patterns(
+        {"io": _FAKE_IO, "routines": _FAKE_ROUTINES}) == []
+    miss = mfs.missing_dsamfs_patterns(
+        {"io": _FAKE_IO.replace("'/cmd/cal'", "'/cmd/cal2'"),
+         "routines": _FAKE_ROUTINES})
+    assert miss == ["io: '/cmd/cal'"]
+    assert len(mfs.missing_dsamfs_patterns({})) == sum(
+        len(v) for v in mfs.DSAMFS_XPOL_REQUIRED.values())
+
+
+def _casa38_dsamfs_dir():
+    for d in (Path("/home/ubuntu/anaconda3/envs/casa38/lib/python3.8/site-packages/dsamfs"),):
+        if (d / "io.py").is_file() and (d / "routines.py").is_file():
+            return d
+    return None
+
+
+@pytest.mark.skipif(_casa38_dsamfs_dir() is None, reason="casa38 dsamfs not installed here")
+def test_missing_dsamfs_patterns_against_installed_dsamfs():
+    d = _casa38_dsamfs_dir()
+    srcs = {m: (d / f"{m}.py").read_text() for m in ("io", "routines")}
+    assert mfs.missing_dsamfs_patterns(srcs) == []
+
+
+class _FakeReaderObj:
+    def __init__(self, key, header):
+        self.key, self._header = key, header
+        self.disconnected = False
+
+    def getHeader(self):
+        return dict(self._header)
+
+    def disconnect(self):
+        self.disconnected = True
+
+
+def _fake_dsamfs(header):
+    import types
+
+    made = []
+
+    def reader_cls(key):
+        r = _FakeReaderObj(key, header)
+        made.append(r)
+        return r
+
+    utils = types.SimpleNamespace(
+        parse_params=lambda param_file=None, nsfrb=False, spl=False: tuple(
+            ["p0", "bada"] + [f"p{i}" for i in range(2, 17)] + [3, "p18"]))
+    routines = types.SimpleNamespace(Reader=reader_cls)
+    inner_store = _RecStore()
+    real_ds = types.SimpleNamespace(DsaStore=lambda: inner_store, OTHER=42)
+
+    def init(fhdf, nfreq, npol, *a, **kw):
+        fhdf["Header"] = {"polarization_array": np.array([-5, -6]),
+                          "extra_keywords": {}}
+
+    io = types.SimpleNamespace(initialize_uvh5_file=init, ds=real_ds)
+    return utils, routines, io, reader_cls, made, inner_store
+
+
+def test_install_xpol_patches_with_fakes():
+    utils, routines, io, reader_cls, made, inner = _fake_dsamfs(
+        {"DSART_XPOL_PRODUCTS": "XY,YX", "UTC_START": "x"})
+    st = mfs.XpolState()
+    mfs.install_xpol_patches(io, routines, utils, reader_cls,
+                             key_string="cada", state=st)
+    res = utils.parse_params(param_file=None, nsfrb=False, spl=False)
+    assert res[1] == "cada" and res[17] == 3 and len(res) == 19
+    with pytest.raises(RuntimeError):            # no name before the header
+        f"{res[17]:02d}"
+    r = routines.Reader(int("0xcada", 16))
+    assert r is made[-1] and r.key == 0xCADA
+    assert st.pols == [-7, -8] and f"{res[17]:02d}" == "03_xy"
+    fhdf = {}
+    io.initialize_uvh5_file(fhdf, 48, 2, "dec", [1, 2])
+    assert list(fhdf["Header"]["polarization_array"]) == [-7, -8]
+    assert fhdf["Header"]["extra_keywords"]["dsart_xpol_products"] == b"XY,YX"
+    with pytest.raises(RuntimeError):
+        io.initialize_uvh5_file({}, 48, 4)
+    store = io.ds.DsaStore()
+    store.put_dict("/cmd/cal", {"cmd": "rsync"})
+    store.put_dict("/mon/fringe/delays", {"d": 1})
+    assert inner.puts == [("/mon/fringe/delays", {"d": 1})]
+    assert io.ds.OTHER == 42
+
+
+def test_install_xpol_patches_refuses_a_ring_without_the_marker():
+    utils, routines, io, reader_cls, made, _ = _fake_dsamfs({"UTC_START": "x"})
+    st = mfs.XpolState()
+    mfs.install_xpol_patches(io, routines, utils, reader_cls,
+                             key_string="cada", state=st)
+    with pytest.raises(ValueError):
+        routines.Reader(0xCADA)
+    assert made[-1].disconnected and st.pols is None
+
+
+def test_heartbeat_xpol_key_glob_and_payload(tmp_path):
+    with pytest.raises(ValueError):
+        mfs.Heartbeat(cn_id=6, working_dir=tmp_path, subband=3, dec_deg=25.25,
+                      spl=True, xpol=True)
+    for name in ("2026-12-12T00:00:00_sb03.hdf5", "2026-12-12T00:00:00_sb03_spl.hdf5",
+                 "2026-12-12T00:00:00_sb03_xy.hdf5",
+                 "2026-12-12T00:10:00_sb03_xy_incomplete.hdf5"):
+        (tmp_path / name).write_bytes(b"x")
+    st = mfs.XpolState()
+    sentinel = tmp_path / "fused"
+    hb = mfs.Heartbeat(cn_id=6, working_dir=tmp_path, subband=3, dec_deg=25.25,
+                       xpol=True, xpol_state=st, fuse_sentinel=sentinel)
+    assert hb._key == "/mon/corr_rt/6/meridian_xpol_ready"
+    assert hb._newest_hdf5() == ("2026-12-12T00:00:00_sb03_xy.hdf5", 1)
+    prod = mfs.Heartbeat(cn_id=6, working_dir=tmp_path, subband=3, dec_deg=25.25)
+    assert prod._newest_hdf5() == ("2026-12-12T00:00:00_sb03.hdf5", 1)
+    hb._store = _RecStore()
+    hb._publish(ready=True)
+    _, p = hb._store.puts[-1]
+    assert p["xpol_products"] is None and p["xada_fused"] is False
+    st.set_products("XY,YX")
+    sentinel.write_text("{}")
+    hb._publish(ready=True)
+    _, p = hb._store.puts[-1]
+    assert p["xpol_products"] == "XY,YX" and p["xada_fused"] is True
+    prod._store = _RecStore()
+    prod._publish(ready=True)
+    assert "xpol_products" not in prod._store.puts[-1][1]
+
+
+def test_prune_xpol_files_keeps_newest_completed_within_cap(tmp_path):
+    import types
+
+    names = ["2026-12-12T00:00:00_sb03_xy.hdf5", "2026-12-12T00:05:00_sb03_xy.hdf5",
+             "2026-12-12T00:10:00_sb03_xypar.hdf5", "2026-12-12T00:15:00_sb03_xy.hdf5"]
+    for n in names:
+        (tmp_path / n).write_bytes(b"x" * 100)
+    others = ["2026-12-12T00:20:00_sb03_xy_incomplete.hdf5",
+              "2026-12-12T00:00:00_sb03.hdf5", "2026-12-12T00:00:00_sb04_xy.hdf5",
+              "fringestopping_table_dec25.2deg_96ant.npz"]
+    for n in others:
+        (tmp_path / n).write_bytes(b"y" * 1000)
+    roomy = lambda _p: types.SimpleNamespace(free=10**12)
+    assert mfs.prune_xpol_files(tmp_path, 3, keep_bytes=1000, min_free_bytes=0,
+                                disk_usage=roomy) == []
+    removed = mfs.prune_xpol_files(tmp_path, 3, keep_bytes=250, min_free_bytes=0,
+                                   disk_usage=roomy)
+    assert removed == names[:2]
+    left = {f.name for f in tmp_path.iterdir()}
+    assert left == set(names[2:]) | set(others)
+    # low disk: everything completed goes, nothing else is touched
+    removed = mfs.prune_xpol_files(tmp_path, 3, keep_bytes=10**9, min_free_bytes=10**13,
+                                   disk_usage=roomy)
+    assert removed == names[2:]
+    assert {f.name for f in tmp_path.iterdir()} == set(others)
+
+
+def test_heartbeat_runs_prune_before_each_beat(tmp_path):
+    calls = []
+    hb = mfs.Heartbeat(cn_id=6, working_dir=tmp_path, subband=3, dec_deg=25.25,
+                       xpol=True, xpol_state=mfs.XpolState(), interval_s=0.01,
+                       prune=lambda: calls.append(1) or 1 / 0)   # failures are logged
+    hb._store = _RecStore()
+    hb._thread.start()
+    import time
+    time.sleep(0.1)
+    hb._stop.set()
+    hb._thread.join(1.0)
+    assert len(calls) >= 2 and len(hb._store.puts) >= 2
+
+
+_XPOL_OK = ("--cn-id 3 --pt-dec-deg 25.25 --xpol --xpol-key cada "
+            "--working-dir /home/ubuntu/data/xpol --output-dir /home/ubuntu/data/xpol "
+            "--prepare-only")
+
+
+@pytest.mark.parametrize("extra, swap", [
+    ("--spl", None),
+    ("", ("--xpol-key cada", "--xpol-key bada")),
+    ("", ("--xpol-key cada", "--xpol-key zzzz")),
+    ("", ("--xpol-key cada", "--xpol-key cadab")),
+    ("", ("/home/ubuntu/data/xpol --output-dir /home/ubuntu/data/xpol",
+          "/home/ubuntu/data --output-dir /home/ubuntu/data")),
+])
+def test_main_xpol_validation_rc2(monkeypatch, extra, swap):
+    import shlex
+
+    monkeypatch.setattr(mfs, "_prepare", lambda a: pytest.fail("_prepare called"))
+    argv = _XPOL_OK if swap is None else _XPOL_OK.replace(*swap)
+    assert mfs.main(shlex.split(f"{argv} {extra}")) == 2
+
+
+@pytest.mark.parametrize("host, only, prepared", [
+    ("lxd110h04", "lxd110h03", False),
+    ("lxd110h03", "lxd110h03", True),
+    ("lxd110h04", None, True),
+])
+def test_main_xpol_only_hosts(monkeypatch, host, only, prepared):
+    import shlex
+
+    called = []
+
+    def _fake_prepare(args):
+        called.append(args)
+        return {"subband": 0, "dec_grid": 25.25, "working_dir": args.working_dir,
+                "cache_ok": True, "eff_nint": 96, "override_nfreq_int": None,
+                "nant": 96, "xpol_state": None}
+
+    monkeypatch.setattr(mfs, "_prepare", _fake_prepare)
+    monkeypatch.setattr(mfs.socket, "gethostname", lambda: host)
+    argv = _XPOL_OK + (f" --xpol-only-hosts {only}" if only else "")
+    assert mfs.main(shlex.split(argv)) == 0
+    assert bool(called) is prepared
+    if prepared:
+        assert called[0].xpol and called[0].xpol_key == "cada"
+
+
+def test_main_xpol_only_hosts_is_ignored_without_xpol(monkeypatch):
+    """It must never take a bada reader away: without --xpol it is a no-op."""
+    import shlex
+
+    called = []
+    monkeypatch.setattr(mfs, "_prepare", lambda a: called.append(a) or {
+        "subband": 0, "dec_grid": 25.25, "working_dir": a.working_dir,
+        "cache_ok": True, "eff_nint": 96, "override_nfreq_int": None, "nant": 96})
+    monkeypatch.setattr(mfs.socket, "gethostname", lambda: "lxd110h04")
+    assert mfs.main(shlex.split(
+        "--cn-id 3 --pt-dec-deg 25.25 --xpol-only-hosts lxd110h03 --prepare-only")) == 0
+    assert called and not called[0].xpol
+
+
+# ---- casa38 only: the REAL dsamfs.io.dada_to_uvh5 under the --xpol patches --
+
+
+def test_dada_to_uvh5_xpol_end_to_end_with_real_dsamfs(tmp_path, monkeypatch):
+    """Runs dsamfs's own writer loop (fake ring, fake etcd, fake syslog) with
+    the --xpol patches: the final file is <UTC>_sbNN_xy.hdf5 with
+    polarization_array [-7, -8], no /cmd/cal is posted, and the data are the
+    ring's (averaged) cross-hand blocks."""
+    dio = pytest.importorskip("dsamfs.io")
+    h5py = pytest.importorskip("h5py")
+    import types
+
+    import dsamfs.routines as droutines
+    import dsamfs.utils as dutils
+
+    # Restore every dsamfs global the patches replace when the test ends,
+    # and never let the real ds / dsl reach etcd or syslog.
+    inner = _RecStore()
+    monkeypatch.setattr(dio, "ds", types.SimpleNamespace(DsaStore=lambda: inner))
+    monkeypatch.setattr(dio, "dsl", types.SimpleNamespace(
+        DsaSyslogger=lambda: types.SimpleNamespace(
+            subsystem=lambda *a: None, app=lambda *a: None, info=lambda *a: None,
+            error=lambda *a: None)))
+    monkeypatch.setattr(dio, "initialize_uvh5_file", dio.initialize_uvh5_file)
+    monkeypatch.setattr(droutines, "Reader", droutines.Reader)
+    monkeypatch.setattr(dutils, "parse_params", lambda param_file=None, nsfrb=False,
+                        spl=False: tuple(["p0", "bada"] + [None] * 15 + [3]))
+
+    nbls, nchan_in, npol, nint, nfreq_int = 3, 8, 2, 2, 2
+    rng = np.random.default_rng(1)
+    pages = [(rng.normal(size=(nbls, nchan_in, npol))
+              + 1j * rng.normal(size=(nbls, nchan_in, npol))).astype(np.complex64)
+             for _ in range(4)]
+
+    class _Stop(Exception):
+        pass
+
+    class _Ring:
+        isConnected = True
+
+        def __init__(self, key):
+            self.key, self._i = key, 0
+
+        def getHeader(self):
+            return {"DSART_XPOL_PRODUCTS": "XY,YX", "UTC_START": "x"}
+
+        def getNextPage(self):
+            if self._i >= len(pages):
+                raise _Stop()                  # end the legacy loop after file 1
+            self._i += 1
+            return memoryview(pages[self._i - 1].view(np.uint8).reshape(-1))
+
+        def markCleared(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+    st = mfs.XpolState()
+    mfs.install_xpol_patches(dio, droutines, dutils, _Ring, key_string="cada", state=st)
+    res = dutils.parse_params()
+    assert res[1] == "cada"
+    reader = droutines.Reader(int(f"0x{res[1]}", 16))
+    fobs = np.linspace(1.30, 1.50, nchan_in)
+    with pytest.raises(_Stop):
+        dio.dada_to_uvh5(
+            reader, os.fspath(tmp_path), os.fspath(tmp_path), nbls, nchan_in, npol,
+            nint, nfreq_int, 1, 1.0, 0.5, [1, 2], "fs.npz", 0.134, ["1-1", "1-2", "2-2"],
+            np.zeros((1, nbls, 3)), fobs, 1.0, True, 2.0 / 60.0, res[17],
+            np.zeros(2), np.zeros((2, 3)), 2, False, False)
+    finals = sorted(p.name for p in tmp_path.glob("*.hdf5")
+                    if not p.name.endswith("_incomplete.hdf5"))
+    assert len(finals) == 1 and finals[0].endswith("_sb03_xy.hdf5"), finals
+    assert not list(tmp_path.glob("*_sb03.hdf5"))
+    with h5py.File(tmp_path / finals[0], "r") as f:
+        assert list(f["Header/polarization_array"][()]) == [-7, -8]
+        assert f["Header/extra_keywords/dsart_xpol_products"][()] == b"XY,YX"
+        vis = f["Data/visdata"][()]
+    assert vis.shape == (2 * nbls, 1, nchan_in // nfreq_int, npol)
+    want = np.stack(pages).reshape(2, nint, nbls, nchan_in // nfreq_int, nfreq_int, npol)
+    want = want.mean(axis=(1, 4)).reshape(2 * nbls, nchan_in // nfreq_int, npol)
+    np.testing.assert_allclose(vis[:, 0], want, rtol=1e-5, atol=1e-6)
+    assert not any(k == "/cmd/cal" for k, _ in inner.puts)

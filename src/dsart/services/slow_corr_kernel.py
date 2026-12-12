@@ -743,6 +743,200 @@ class SlowCorrKernel:
         vis_imag = vis_imag.permute(2, 0, 1).contiguous()
         return torch.complex(vis_real, vis_imag)                # (4656, 384, 2)
 
+    def compute_cross_split(
+        self,
+        real_v: torch.Tensor,
+        imag_v: torch.Tensor,
+    ) -> torch.Tensor:
+        """Cross-hand visibilities ``[XY, YX]`` for the ``xada`` ring.
+
+        Same inputs as :meth:`compute_split` (which this does NOT touch:
+        call it first, on the same tensors, for the parallel hands; the
+        inputs are only read here). Returns complex64
+        ``(NBASE=4656, NCHAN=384, 2)``, the same shape, baseline order and
+        byte size as a ``bada`` block, with pol 0 = XY and pol 1 = YX.
+
+        Convention (the parallel hands fix the antenna roles). For
+        baseline ``k = a*(a+1)/2 + b`` (``b <= a``), :meth:`compute_split`
+        emits ``XX_k = sum_t x_a conj(x_b)`` (the dsamfs ``conj(E_ant1)
+        E_ant2`` with ant_1 = b, ant_2 = a), i.e. "first" = a, "second"
+        = b. The cross hands keep those roles::
+
+            XY_k = sum_t x_a conj(y_b)        YX_k = sum_t y_a conj(x_b)
+
+        Voltage pol index 0 is X, 1 is Y (production files label pol 0
+        as XX = -5). Both come from ONE matrix per (ch, t_sub),
+        ``M[i, j] = sum_t conj(X_i) Y_j``, built with the same 4 real
+        fp16 GEMMs and fp16 t_sub sum as the parallel hands:
+
+            YX_k = M[b, a]                    XY_k = conj(M[a, b])
+
+        (for autos a == b, so XY = conj(YX), as it must). See
+        :func:`correlate_reference_numpy` for the definition in plain
+        numpy and ``tests/test_slow_corr_xpol.py`` for the proof on
+        random data.
+
+        Cost: 4 GEMMs at batch NCHAN * 2t = 768 (half the parallel
+        hands' 1536); the pol-0 / pol-1 halves are strided views of the
+        voltage tensors (no copy at ``half_fac == 1``).
+        """
+        for name, t in (("real_v", real_v), ("imag_v", imag_v)):
+            if t.device != self.device:
+                raise ValueError(f"{name} on {t.device}, kernel on {self.device}")
+            if t.shape != _GEMM_LAYOUT_SHAPE:
+                raise ValueError(
+                    f"{name} shape {tuple(t.shape)}, expected {_GEMM_LAYOUT_SHAPE}"
+                )
+        if real_v.dtype != imag_v.dtype:
+            raise ValueError(
+                f"real_v dtype {real_v.dtype} != imag_v dtype {imag_v.dtype}"
+            )
+        if self.nvolt_pol != 2:
+            raise ValueError(f"cross hands need 2 voltage pols, have {self.nvolt_pol}")
+        return cross_hands_split(
+            real_v, imag_v, self._a_idx, self._b_idx,
+            half_fac=self.half_fac, accum_dtype=self.accum_dtype,
+        )
+
+
+def cross_hands_split(
+    real_v: torch.Tensor,
+    imag_v: torch.Tensor,
+    a_idx: torch.Tensor,
+    b_idx: torch.Tensor,
+    *,
+    half_fac: int = 1,
+    accum_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Shape-generic core of :meth:`SlowCorrKernel.compute_cross_split`.
+
+    ``real_v`` / ``imag_v``: ``(nchan, n_tsub, 2, npkt, nants)`` in the
+    GEMM layout of :func:`unpack_int4_split` (pol axis 2: 0 = X, 1 = Y).
+    ``a_idx`` / ``b_idx``: the upper-triangle gather (``b <= a``) from
+    :func:`upper_tri_indices`. Returns complex ``(nbase, nchan, 2)`` =
+    ``[XY, YX]`` (see the method docstring for the convention).
+    """
+    nchan, n_tsub, npol, npkt, nants = real_v.shape
+    if npol != 2:
+        raise ValueError(f"pol axis has {npol} entries, need 2")
+    if npkt % half_fac != 0:
+        raise ValueError(f"npkt {npkt} not divisible by half_fac {half_fac}")
+    k = npkt // half_fac
+    # (nchan, t, pol, half_fac, K, nants): splitting the packet axis of a
+    # C-contiguous tensor is a free view. Selecting a pol leaves batch dims
+    # (nchan, t, half_fac); at half_fac == 1 these fold into one batch
+    # stride, so torch.matmul runs a strided batched GEMM with no copy.
+    r6 = real_v.reshape(nchan, n_tsub, npol, half_fac, k, nants)
+    i6 = imag_v.reshape(nchan, n_tsub, npol, half_fac, k, nants)
+    rx = r6[:, :, 0].reshape(-1, k, nants)                       # (B, K, nants)
+    ry = r6[:, :, 1].reshape(-1, k, nants)
+    ix = i6[:, :, 0].reshape(-1, k, nants)
+    iy = i6[:, :, 1].reshape(-1, k, nants)
+    rx_t = rx.transpose(-1, -2)
+    ix_t = ix.transpose(-1, -2)
+    # M[i, j] = sum_t conj(X_i) Y_j = (Rx Ry + Ix Iy) + j (Rx Iy - Ix Ry):
+    # the parallel-hand formula with the conjugated side on X.
+    m_real = torch.matmul(rx_t, ry)
+    m_real = m_real.add_(torch.matmul(ix_t, iy))
+    m_imag = torch.matmul(rx_t, iy)
+    m_imag = m_imag.sub_(torch.matmul(ix_t, ry))
+    del rx, ry, ix, iy, rx_t, ix_t
+    # Sum t_sub and half_fac in the GEMM dtype (as the parallel hands do),
+    # then cast once.
+    m_real = m_real.view(nchan, n_tsub, half_fac, nants, nants).sum(dim=(1, 2))
+    m_imag = m_imag.view(nchan, n_tsub, half_fac, nants, nants).sum(dim=(1, 2))
+    m_real = m_real.to(accum_dtype)                              # (nchan, nants, nants)
+    m_imag = m_imag.to(accum_dtype)
+    xy_r = m_real[:, a_idx, b_idx]                               # (nchan, nbase)
+    xy_i = -m_imag[:, a_idx, b_idx]
+    yx_r = m_real[:, b_idx, a_idx]
+    yx_i = m_imag[:, b_idx, a_idx]
+    vis_r = torch.stack((xy_r, yx_r), dim=-1).permute(1, 0, 2).contiguous()
+    vis_i = torch.stack((xy_i, yx_i), dim=-1).permute(1, 0, 2).contiguous()
+    return torch.complex(vis_r, vis_i)                           # (nbase, nchan, 2)
+
+
+# --- numpy reference (tests + on-node check) -------------------------------
+
+
+def fluff_int4_numpy(
+    raw: np.ndarray | bytes | memoryview,
+    *,
+    shape: tuple[int, ...] = _FADA_VOLT_SHAPE,
+    scale: float = LEGACY_FLUFF_SCALE,
+) -> np.ndarray:
+    """Packed int4 bytes -> complex64 voltages in the on-wire layout.
+
+    Low nibble = real, high nibble = imag, both sign-extended (bfCorr
+    ``corr_input_copy``), times ``scale``. A multi-dimensional uint8
+    array keeps its shape (so a caller can slice channels out of a
+    ``(NPACKETS, NANTS, NCHAN, 2t, 2p)`` page before fluffing); flat
+    input is reshaped to ``shape`` (default: the fada layout).
+    """
+    if isinstance(raw, np.ndarray) and raw.ndim > 1:
+        b = np.ascontiguousarray(raw).view(np.uint8)
+        out_shape = b.shape
+    else:
+        b = np.frombuffer(raw, dtype=np.uint8) if not isinstance(raw, np.ndarray) \
+            else raw.view(np.uint8)
+        out_shape = shape
+    s = b.view(np.int8)
+    re = (np.left_shift(s, 4) >> 4).astype(np.float32)        # int8 ASR: bits 0-3
+    im = (s >> 4).astype(np.float32)                          # int8 ASR: bits 4-7
+    out = np.empty(s.shape, dtype=np.complex64)
+    out.real = re * np.float32(scale)
+    out.imag = im * np.float32(scale)
+    return out.reshape(out_shape)
+
+
+def correlate_reference_numpy(
+    volts: np.ndarray,
+    *,
+    channels: "np.ndarray | list[int] | None" = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Plain-numpy definition of the bada / xada products (complex128).
+
+    ``volts``: complex ``(npkt, nants, nchan, n_tsub, 2)`` (the fada
+    layout, pol 0 = X, 1 = Y). ``channels``: optional subset of channel
+    indices (the reference is O(nchan * nants^2 * T)).
+
+    Returns ``(parallel, cross)``, each ``(nbase, len(channels), 2)``
+    with baseline ``k = a*(a+1)/2 + b`` (``b <= a``):
+
+        parallel[k, c] = [sum_t x_a conj(x_b), sum_t y_a conj(y_b)]   # XX, YY
+        cross[k, c]    = [sum_t x_a conj(y_b), sum_t y_a conj(x_b)]   # XY, YX
+
+    ``parallel`` is what :meth:`SlowCorrKernel.compute_split` writes to
+    ``bada`` (= dsamfs's ``conj(E_ant1) E_ant2``, ant_1 = b < ant_2 = a);
+    ``cross`` is what :meth:`SlowCorrKernel.compute_cross_split` writes
+    to ``xada``: the same antenna roles, X taken from the "first"
+    antenna a and Y from the conjugated "second" antenna b (and vice
+    versa for YX).
+    """
+    npkt, nants, nchan, n_tsub, npol = volts.shape
+    if npol != 2:
+        raise ValueError(f"need 2 pols, got {npol}")
+    chans = np.arange(nchan) if channels is None else np.asarray(channels)
+    a_idx, b_idx = upper_tri_indices(nants)
+    nbase = a_idx.size
+    par = np.empty((nbase, chans.size, 2), dtype=np.complex128)
+    crs = np.empty((nbase, chans.size, 2), dtype=np.complex128)
+    for ci, c in enumerate(chans):
+        # (T, nants) per pol, T = npkt * n_tsub
+        e = volts[:, :, c, :, :].astype(np.complex128)           # (npkt, nants, t, pol)
+        x = e[..., 0].transpose(0, 2, 1).reshape(-1, nants)
+        y = e[..., 1].transpose(0, 2, 1).reshape(-1, nants)
+        # G_pq[i, j] = sum_t p_i conj(q_j)
+        g_xx = x.T @ x.conj()
+        g_yy = y.T @ y.conj()
+        g_xy = x.T @ y.conj()
+        g_yx = y.T @ x.conj()
+        par[:, ci, 0] = g_xx[a_idx, b_idx]
+        par[:, ci, 1] = g_yy[a_idx, b_idx]
+        crs[:, ci, 0] = g_xy[a_idx, b_idx]
+        crs[:, ci, 1] = g_yx[a_idx, b_idx]
+    return par, crs
+
 
 # --- pack: complex64 tensor → bada page bytes -----------------------------
 

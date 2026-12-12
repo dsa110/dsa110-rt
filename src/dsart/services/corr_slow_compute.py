@@ -38,10 +38,17 @@ per-block, to avoid filling the bada header ring if downstream
 `meridian_fringestop` does not drain headers from the bada ring. The
 data-block timing is propagated implicitly via `markFilled()` ordering.
 
+Optional cross-hand ring (Stokes V search, 2026-12): ``--xada-key cada``
+also writes [XY, YX] (``--xada-products cross``) or a copy of [XX, YY]
+(``parallel``) into a second ring, one block per bada block, behind a
+one-way fuse that cannot stall this process (see :class:`XadaOutput`).
+Without ``--xada-key`` nothing changes.
+
 CLI:
 
     python -m dsart.services.corr_slow_compute \\
         [--fada-key fada] [--bada-key bada] [--device auto] [--max-blocks N]
+        [--xada-key cada [--xada-products cross|parallel]]
 
 `--max-blocks` is for benching / smoke-tests; production uses the
 default of unlimited (run until fada EOD).
@@ -476,6 +483,428 @@ def apply_hi_guard_time_(
     return time_mask
 
 
+# ---------------------------------------------------------------------------
+# Optional cross-hand ring (xada) with a one-way fuse (Stokes V search)
+# ---------------------------------------------------------------------------
+#
+# --xada-key writes a second visibility ring, one block per bada block, of
+# the same size: [XY, YX] (``--xada-products cross``, the default) or a
+# copy of [XX, YY] (``parallel``, for the one-off consistency test against
+# the production file). Its reader is a second, casa38, dsamfs
+# fringe-stopper (tools/ops/meridian_fringestop_rt.py --xpol).
+#
+# The xada reader must NEVER be able to stall this process: corr_slow is
+# one of fada's three readers, so a stall here back-pressures merge and
+# drops SNAP packets. psrdada-python's Writer.getNextPage() can block in
+# ipcbuf_get_next_write and the Cython call does not release the GIL, so
+# neither a blocking call on the main thread nor one on a helper thread
+# is acceptable. Instead, before every call that could wait, the writer
+# evaluates psrdada's own wait condition without waiting
+# (:class:`DadaRingProbe`). From psrdada src/ipcbuf.c:
+#
+#   * ipcbuf_get_next_write: bufnum = w_buf_next % nbufs; while
+#     count[bufnum] > 0: semop(CLEAR[r], -1) for every reader r (BLOCKS
+#     while CLEAR[r] == 0); count[bufnum]--. count[] lives in the ring's
+#     sync shm segment right after ipcsync_t and is raised by
+#     mark_filled; CLEAR[r] is raised by reader r's mark_cleared. So the
+#     first nbufs writes never wait and later ones need one CLEAR per
+#     reader.
+#   * the first get_next_write after lock_write calls enable_sod:
+#     semop(SODACK[r], -1) for every reader (8 on a fresh ring).
+#   * mark_filled with nbytes < bufsz (a header, or EOD) does
+#     semop(EODACK[r], -1) for every reader (8 on a fresh ring).
+#   * lock_write: semop(connect WRITE, -1) (1 = free).
+#
+# The probe reads count[] / w_buf_next from the sync segment (attached
+# read-only) and the semaphores with semctl(GETVAL): pure reads that
+# cannot block. This process is the ring's only writer (the only one
+# that decrements those semaphores or advances w_buf_next), so a "would
+# not wait" answer obtained just before the call stays true through it.
+#
+# The first time a write WOULD wait the writer FUSES: it stops writing
+# xada for the rest of the run, logs one ERROR and touches a sentinel
+# file. It never resumes, because dsamfs derives every data timestamp
+# from the start time plus a frame counter, so a skipped block would
+# silently shift every later timestamp. Any exception on the xada path
+# fuses it the same way; the bada / fada path is never touched.
+
+#: psrdada ipcbuf semaphore indices (ipcbuf.h) and Linux IPC constants.
+_IPCBUF_WRITE = 0          # connect set: writer lock (1 = free)
+_IPCBUF_SODACK = 0         # per-reader data set
+_IPCBUF_EODACK = 1
+_IPCBUF_CLEAR = 3
+_IPCBUF_READERS_MAX = 8
+_IPCBUF_XFERS = 8
+_IPCBUF_KEY_INCREMENT = 0x10000    # ipcbuf.c key_increment
+_SEM_GETVAL = 12           # <linux/sem.h>
+_SHM_RDONLY = 0o10000      # <sys/shm.h>
+
+
+class DadaRingProbe:
+    """Non-blocking, read-only view of one psrdada ``ipcbuf`` (a data or
+    a header block) for its WRITER.
+
+    Attaches the ring's sync segment (shm key ``key``) read-only for
+    its lifetime and resolves the semaphore sets; every query is a
+    plain memory read or ``semctl(GETVAL)``: nothing here can block or
+    modify the ring. Linux / glibc only (ctypes).
+
+    The ``ipcsync_t`` layout (psrdada ipcbuf.h) is validated on
+    construction against values psrdada derives from the key (the
+    semaphore keys, ``shmkey[0]`` stored after ``count[]``) and, when
+    given, ``expected_bufsz``; any mismatch raises, so a psrdada build
+    with a different layout makes the caller fuse rather than trust the
+    numbers.
+    """
+
+    def __init__(self, key: int, *, expected_bufsz: int | None = None,
+                 libc: Any = None) -> None:
+        import ctypes
+        import ctypes.util
+
+        self._ct = ctypes
+        if libc is None:
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6",
+                               use_errno=True)
+        self._libc = libc
+        libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+        libc.shmget.restype = ctypes.c_int
+        libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        libc.shmat.restype = ctypes.c_void_p
+        libc.shmdt.argtypes = [ctypes.c_void_p]
+        libc.shmdt.restype = ctypes.c_int
+        libc.semget.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        libc.semget.restype = ctypes.c_int
+        libc.semctl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        libc.semctl.restype = ctypes.c_int
+
+        R, X = _IPCBUF_READERS_MAX, _IPCBUF_XFERS
+
+        class _IpcSync(ctypes.Structure):
+            # psrdada ipcbuf.h ipcsync_t, natural (gcc) alignment.
+            _fields_ = [
+                ("semkey_connect", ctypes.c_int),
+                ("semkey_data", ctypes.c_int * R),
+                ("nbufs", ctypes.c_uint64),
+                ("bufsz", ctypes.c_uint64),
+                ("w_buf_next", ctypes.c_uint64),
+                ("w_buf_curr", ctypes.c_uint64),
+                ("w_state", ctypes.c_int),
+                ("w_xfer", ctypes.c_uint64),
+                ("r_bufs", ctypes.c_uint64 * R),
+                ("r_states", ctypes.c_int * R),
+                ("r_xfers", ctypes.c_uint64 * R),
+                ("n_readers", ctypes.c_uint),
+                ("s_buf", ctypes.c_uint64 * X),
+                ("s_byte", ctypes.c_uint64 * X),
+                ("eod", ctypes.c_char * X),
+                ("e_buf", ctypes.c_uint64 * X),
+                ("e_byte", ctypes.c_uint64 * X),
+                ("on_device_id", ctypes.c_int),
+            ]
+
+        self.key = int(key)
+        self._addr: int | None = None
+        shmid = libc.shmget(self.key, 0, 0)
+        if shmid < 0:
+            raise OSError(ctypes.get_errno(),
+                          f"shmget(0x{self.key:x}): no such psrdada ring")
+        addr = libc.shmat(shmid, None, _SHM_RDONLY)
+        if addr is None or addr == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_errno(), f"shmat(0x{self.key:x}) failed")
+        self._addr = int(addr)
+        try:
+            self._sync = _IpcSync.from_address(self._addr)
+            self.nbufs = int(self._sync.nbufs)
+            self.bufsz = int(self._sync.bufsz)
+            self.n_readers = int(self._sync.n_readers)
+            self._count_off = ctypes.sizeof(_IpcSync)       # char count[nbufs]
+            self._validate(expected_bufsz)
+            self._semid_connect = self._semget(int(self._sync.semkey_connect))
+            self._semid_data = [self._semget(int(self._sync.semkey_data[i]))
+                                for i in range(self.n_readers)]
+        except Exception:
+            self.close()
+            raise
+
+    def _validate(self, expected_bufsz: int | None) -> None:
+        ct, k, inc = self._ct, self.key, _IPCBUF_KEY_INCREMENT
+        if not 1 <= self.n_readers <= _IPCBUF_READERS_MAX:
+            raise ValueError(f"ring 0x{k:x}: n_readers={self.n_readers} "
+                             "(ipcsync_t layout mismatch?)")
+        if not 1 <= self.nbufs <= 1_000_000:
+            raise ValueError(f"ring 0x{k:x}: nbufs={self.nbufs} "
+                             "(ipcsync_t layout mismatch?)")
+        if expected_bufsz is not None and self.bufsz != int(expected_bufsz):
+            raise ValueError(f"ring 0x{k:x}: bufsz={self.bufsz} != "
+                             f"expected {expected_bufsz}")
+        want = [k + inc] + [k + (2 + i) * inc for i in range(_IPCBUF_READERS_MAX)]
+        got = [int(self._sync.semkey_connect)] + list(self._sync.semkey_data)
+        # shmkey[] follows count[nbufs]: checking shmkey[0] pins the count[]
+        # offset that the wait condition reads.
+        shmkey0 = ct.c_int.from_address(
+            self._addr + self._count_off + self.nbufs).value
+        want.append(k + (2 + _IPCBUF_READERS_MAX) * inc)
+        got.append(int(shmkey0))
+        if got != want:
+            raise ValueError(f"ring 0x{k:x}: ipcsync_t key fields {got} != "
+                             f"psrdada's {want} (layout mismatch?)")
+
+    def _semget(self, semkey: int) -> int:
+        sid = self._libc.semget(semkey, 0, 0)
+        if sid < 0:
+            raise OSError(self._ct.get_errno(),
+                          f"semget(0x{semkey:x}) for ring 0x{self.key:x}")
+        return int(sid)
+
+    def _getval(self, semid: int, semnum: int) -> int:
+        v = self._libc.semctl(semid, semnum, _SEM_GETVAL)
+        if v < 0:
+            raise OSError(self._ct.get_errno(),
+                          f"semctl(GETVAL) on ring 0x{self.key:x}")
+        return int(v)
+
+    # -- queries ------------------------------------------------------------
+
+    def sem_counts(self, semnum: int) -> list[int]:
+        """Per-reader value of data semaphore ``semnum``."""
+        return [self._getval(s, semnum) for s in self._semid_data]
+
+    def clear_counts(self) -> list[int]:
+        return self.sem_counts(_IPCBUF_CLEAR)
+
+    @property
+    def w_buf_next(self) -> int:
+        return int(self._sync.w_buf_next)
+
+    def next_write_need(self) -> int:
+        """CLEARs per reader that the next get_next_write consumes
+        (``count[w_buf_next % nbufs]``)."""
+        bufnum = self.w_buf_next % self.nbufs
+        return int(self._ct.c_ubyte.from_address(
+            self._addr + self._count_off + bufnum).value)
+
+    def writer_lock_free(self) -> bool:
+        return self._getval(self._semid_connect, _IPCBUF_WRITE) >= 1
+
+    def write_would_block(self, *, first: bool = False,
+                          short: bool = False) -> str | None:
+        """``None`` if get_next_write (+ mark_filled) would return without
+        waiting, else the reason. ``first``: the first write after
+        lock_write (enable_sod: SODACK); ``short``: mark_filled with
+        nbytes < bufsz (a header page, or EOD: EODACK)."""
+        need = self.next_write_need()
+        if need > 0:
+            clear = self.clear_counts()
+            if min(clear) < need:
+                return (f"no free page (w_buf_next={self.w_buf_next}, "
+                        f"nbufs={self.nbufs}, need={need}, CLEAR={clear})")
+        if first and min(self.sem_counts(_IPCBUF_SODACK)) < 1:
+            return f"SODACK exhausted {self.sem_counts(_IPCBUF_SODACK)}"
+        if short and min(self.sem_counts(_IPCBUF_EODACK)) < 1:
+            return f"EODACK exhausted {self.sem_counts(_IPCBUF_EODACK)}"
+        return None
+
+    def close(self) -> None:
+        if self._addr is not None:
+            self._sync = None
+            self._libc.shmdt(self._ct.c_void_p(self._addr))
+            self._addr = None
+
+
+#: Header key stamped into the xada header so the reader can tell the
+#: products apart (meridian_fringestop_rt.py --xpol maps it to the UVH5
+#: polarization_array and refuses a ring without it).
+XPOL_HEADER_KEY = "DSART_XPOL_PRODUCTS"
+XPOL_PRODUCTS = {"cross": "XY,YX", "parallel": "XX,YY"}
+
+
+def default_xada_fuse_sentinel(xada_key: int) -> Path:
+    return Path(f"/tmp/dsart-corr-slow-xpol-fused-{xada_key:x}")
+
+
+class XadaOutput:
+    """The optional xada writer: one block per bada block, or nothing.
+
+    States: open -> writing -> (fused | closed). Fused is terminal for
+    the run. Every public method swallows its own exceptions (fusing),
+    so the caller's bada / fada path cannot be affected.
+    """
+
+    def __init__(
+        self,
+        key: int,
+        *,
+        products: str,
+        expected_bytes: int,
+        sentinel_path: Path,
+        writer_factory: Any = None,
+        probe_factory: Any = None,
+    ) -> None:
+        if products not in XPOL_PRODUCTS:
+            raise ValueError(f"xada products must be one of {sorted(XPOL_PRODUCTS)}")
+        self.key = int(key)
+        self.products = products
+        self.expected_bytes = int(expected_bytes)
+        self.sentinel_path = Path(sentinel_path)
+        self._writer_factory = writer_factory
+        self._probe_factory = probe_factory or DadaRingProbe
+        self._writer: Any = None
+        self._probe: Any = None
+        self.fused = False
+        self.fuse_reason: str | None = None
+        self.n_out = 0
+        self.eod_marked = False
+
+    # -- lifecycle --------------------------------------------------------
+
+    def open(self, header: dict[str, str]) -> None:
+        """Probe the ring, take the writer lock, write the header once.
+        Any problem fuses (the run continues without xada)."""
+        try:
+            if self.sentinel_path.exists():
+                self.sentinel_path.unlink()
+        except OSError:
+            LOG.warning("xada: could not remove stale fuse sentinel %s",
+                        self.sentinel_path)
+        try:
+            self._probe = self._probe_factory(
+                self.key, expected_bufsz=self.expected_bytes,
+            )
+            hdr_probe = self._probe_factory(self.key + 1)
+            try:
+                # dada_hdu_lock_write waits on both writer locks, and
+                # setHeader is a first write (SODACK) of a short page
+                # (EODACK) on the header block: never wait for any of it.
+                if not (self._probe.writer_lock_free()
+                        and hdr_probe.writer_lock_free()):
+                    self._fuse("writer lock already held by another process")
+                    return
+                why = hdr_probe.write_would_block(first=True, short=True)
+                if why is not None:
+                    self._fuse(f"header block: {why}")
+                    return
+            finally:
+                hdr_probe.close()
+            if self._writer_factory is None:
+                from psrdada import Writer
+                self._writer = Writer(self.key)
+            else:
+                self._writer = self._writer_factory(self.key)
+            hdr = dict(header)
+            hdr[XPOL_HEADER_KEY] = XPOL_PRODUCTS[self.products]
+            self._writer.setHeader(hdr)
+            LOG.info(
+                "xada 0x%x: header written (%s=%s), %d readers, %d bufs of %d B; "
+                "fuse sentinel %s",
+                self.key, XPOL_HEADER_KEY, hdr[XPOL_HEADER_KEY],
+                self._probe.n_readers, self._probe.nbufs, self._probe.bufsz,
+                self.sentinel_path,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._fuse(f"open failed: {exc!r}")
+
+    def write(self, vis: torch.Tensor) -> bool:
+        """Write one block (complex64 ``(NBASE, NCHAN, 2)``, any device).
+        Returns True when written; False when fused (now or before)."""
+        if self.fused:
+            return False
+        try:
+            why = self._probe.write_would_block(first=(self.n_out == 0))
+            if why is not None:
+                self._fuse(f"after {self.n_out} blocks the next write would "
+                           f"wait (reader stalled or absent): {why}")
+                return False
+            page = self._writer.getNextPage()
+            arr = np.asarray(page)
+            if arr.nbytes != self.expected_bytes:
+                # Holding a page we will never fill: fused is terminal.
+                self._fuse(f"page size {arr.nbytes} != {self.expected_bytes}")
+                return False
+            dst = torch.from_numpy(arr.view(np.complex64).reshape(tuple(vis.shape)))
+            dst.copy_(vis)
+            self._writer.markFilled()
+            self.n_out += 1
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._fuse(f"write failed after {self.n_out} blocks: {exc!r}")
+            return False
+
+    def close(self) -> None:
+        """Normal stop: mark EOD so the reader closes its file. Skipped
+        (and the writer left for process exit to release) when fused or
+        when no page is free, so this cannot block either."""
+        if self._writer is None or self.fused:
+            if self.fused:
+                # Deliberately no disconnect(): psrdada's unlock_write on a
+                # writer still in the WRITING state marks EOD on a zero-byte
+                # page, which calls get_next_write and can wait. Process
+                # exit releases the writer lock (SEM_UNDO) instead.
+                LOG.info("xada 0x%x: fused (%s); no EOD",
+                         self.key, self.fuse_reason)
+            if self._probe is not None:
+                try:
+                    self._probe.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        try:
+            if self.n_out > 0:
+                # EOD = one more get_next_write + a short mark_filled.
+                why = self._probe.write_would_block(short=True)
+                if why is None:
+                    self._writer.getNextPage()
+                    self._writer.markEndOfData()
+                    self.eod_marked = True
+                    LOG.info("xada 0x%x: marked EOD after %d blocks",
+                             self.key, self.n_out)
+                    self._writer.disconnect()
+                else:
+                    # As for the fused case: no disconnect() (could wait).
+                    LOG.warning("xada 0x%x: EOD not marked (%s)", self.key, why)
+        except Exception:  # noqa: BLE001
+            LOG.exception("xada 0x%x: close failed (non-fatal)", self.key)
+        finally:
+            try:
+                self._probe.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # -- fuse -------------------------------------------------------------
+
+    def _fuse(self, reason: str) -> None:
+        if self.fused:
+            return
+        self.fused = True
+        self.fuse_reason = reason
+        LOG.error(
+            "xada 0x%x FUSED: %s. No more xada blocks this run (resuming "
+            "would corrupt the reader's frame-counter timestamps); bada and "
+            "corr_fast are unaffected. Sentinel: %s",
+            self.key, reason, self.sentinel_path,
+        )
+        try:
+            import json
+            self.sentinel_path.parent.mkdir(parents=True, exist_ok=True)
+            self.sentinel_path.write_text(json.dumps({
+                "key": f"{self.key:x}", "reason": reason,
+                "n_written": self.n_out, "products": self.products,
+                "time_unix": time.time(), "pid": os.getpid(),
+            }) + "\n")
+        except Exception:  # noqa: BLE001
+            LOG.warning("xada: could not write fuse sentinel %s",
+                        self.sentinel_path)
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "xada_products": self.products,
+            "xada_n_out": self.n_out,
+            "xada_fused": self.fused,
+            "xada_fuse_reason": self.fuse_reason,
+            "xada_eod_marked": self.eod_marked,
+        }
+
+
 def run(
     fada_key: int,
     bada_key: int,
@@ -495,11 +924,21 @@ def run(
     rfi_flagants_path: Path | None = None,
     rfi_antpos_cal: Path | None = None,
     rfi_etcd_toggle: bool = True,
+    xada_key: int | None = None,
+    xada_products: str = "cross",
+    xada_fuse_sentinel: Path | None = None,
 ) -> dict[str, Any]:
     """Connect to PSRDADA, run the corr loop, return summary stats.
 
     Returns a dict with at minimum:
         {n_blocks_in, n_blocks_out, n_dropped, elapsed_s, ms_per_block_p50}
+    (plus ``xada_*`` keys when ``xada_key`` is given).
+
+    ``xada_key``: optional second output ring (see :class:`XadaOutput`):
+    one block per bada block, ``xada_products`` = ``cross`` ([XY, YX])
+    or ``parallel`` (a copy of the bada [XX, YY] block), behind a
+    one-way fuse that can never stall this loop. ``None`` (default) =
+    exactly the historical behaviour.
     """
     from psrdada import Reader, Writer  # imported lazily so the module loads
                                         # in environments without psrdada.
@@ -519,6 +958,7 @@ def run(
     n_in = 0
     n_out = 0
     n_drop = 0
+    xada: XadaOutput | None = None
 
     try:
         # 1. Header pass-through (R12: ONCE, not per-block).
@@ -536,6 +976,18 @@ def run(
             bada_header["DSART_CAL_POL_SWAP"] = "1" if cal_pol_swap else "0"
         writer.setHeader(bada_header)
         LOG.info("bada header: %d keys written", len(bada_header))
+
+        # 1b. Optional xada ring (cross hands): header once, after bada's.
+        # Opening never raises and never blocks; any problem fuses it.
+        if xada_key is not None:
+            xada = XadaOutput(
+                xada_key,
+                products=xada_products,
+                expected_bytes=expected_bada_bytes,
+                sentinel_path=(xada_fuse_sentinel
+                               or default_xada_fuse_sentinel(xada_key)),
+            )
+            xada.open(bada_header)
 
         # 2. Construct kernel after first header (so device is committed).
         kernel = SlowCorrKernel(device=device)
@@ -650,6 +1102,9 @@ def run(
                             _rv, _iv, cal_real_b, cal_imag_b,
                         )
                     _ = kernel.compute_split(_rv, _iv)
+                    if (xada is not None and not xada.fused
+                            and xada_products == "cross"):
+                        _ = kernel.compute_cross_split(_rv, _iv)
                     del _rv, _iv
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -762,6 +1217,15 @@ def run(
                 del real_v, imag_v
                 real_v, imag_v = real_v_cal, imag_v_cal
             vis = kernel.compute_split(real_v, imag_v)
+            vis_x = None
+            if xada is not None and not xada.fused:
+                if xada_products == "cross":
+                    try:
+                        vis_x = kernel.compute_cross_split(real_v, imag_v)
+                    except Exception as exc:  # noqa: BLE001
+                        xada._fuse(f"cross-hand compute failed: {exc!r}")
+                else:
+                    vis_x = vis
             del real_v, imag_v
 
             # --- WRITE ---
@@ -785,6 +1249,12 @@ def run(
             writer.markFilled()
             n_out += 1
 
+            # xada: exactly one block per bada block, or (fused) none ever
+            # again. Never blocks; see XadaOutput / DadaRingProbe.
+            if vis_x is not None:
+                xada.write(vis_x)
+                vis_x = None
+
             reader.markCleared()
 
             t_block_end = time.monotonic()
@@ -794,6 +1264,8 @@ def run(
                 LOG.info("processed n_in=%d n_out=%d n_drop=%d "
                          "last_block=%.1fms",
                          n_in, n_out, n_drop, per_block_ms[-1])
+                if xada is not None:
+                    LOG.info("xada: n_out=%d fused=%s", xada.n_out, xada.fused)
 
             if max_blocks is not None and n_in >= max_blocks:
                 LOG.info("hit --max-blocks=%d; stopping", max_blocks)
@@ -811,7 +1283,7 @@ def run(
             "p50=%.1fms p99=%.1fms rfi_flagged_blocks=%d",
             n_in, n_out, n_drop, elapsed, ms_p50, ms_p99, n_flagged_blocks,
         )
-        return {
+        summary = {
             "n_blocks_in": n_in,
             "n_blocks_out": n_out,
             "n_dropped": n_drop,
@@ -824,6 +1296,10 @@ def run(
             "rfi_array_burst_mode": rfi_ctl.settings.array_burst_mode,
             "rfi_hi_guard": bool(rfi_ctl.settings.hi_guard),
         }
+        if xada is not None:
+            LOG.info("xada summary: %s", xada.stats())
+            summary.update(xada.stats())
+        return summary
     finally:
         # Signal bada EOD so any downstream reader (e.g. meridian_fringestop's
         # `dada_to_uvh5`) exits its consume loop cleanly instead of either
@@ -837,6 +1313,8 @@ def run(
                 LOG.info("bada writer marked EOD after n_out=%d blocks", n_out)
         except Exception:
             LOG.exception("bada markEndOfData failed (non-fatal)")
+        if xada is not None:
+            xada.close()       # never raises, never blocks
         try:
             reader.disconnect()
         except Exception:
@@ -919,6 +1397,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rfi-no-etcd-toggle", action="store_true",
                    help="do not poll etcd for the runtime flagging "
                         "toggle (use the CLI flags as fixed settings)")
+    # ---- optional cross-hand ring (Stokes V search) -------------------
+    p.add_argument("--xada-key", default=None,
+                   help="4-char key of an OPTIONAL second output ring "
+                        "(e.g. cada; psrdada keys are hex), same block size as bada, one block "
+                        "per bada block. Behind a one-way fuse: the first "
+                        "time the ring has no free page, xada writing stops "
+                        "for the rest of the run (ERROR logged once, fuse "
+                        "sentinel touched); bada / fada are never affected. "
+                        "Default: off (historical behaviour).")
+    p.add_argument("--xada-products", choices=tuple(XPOL_PRODUCTS),
+                   default="cross",
+                   help="what xada carries: cross = [XY, YX] (default); "
+                        "parallel = a copy of the bada [XX, YY] block "
+                        "(one-off consistency test against the production "
+                        "file). Ignored without --xada-key.")
+    p.add_argument("--xada-fuse-sentinel", type=Path, default=None,
+                   help="file touched (with a JSON reason) when the xada "
+                        "fuse trips; removed at startup. Default "
+                        "/tmp/dsart-corr-slow-xpol-fused-<key>.")
     args = p.parse_args(argv)
 
     logging.basicConfig(
@@ -941,6 +1438,10 @@ def main(argv: list[str] | None = None) -> int:
 
     fada_int = _key_to_int(args.fada_key)
     bada_int = _key_to_int(args.bada_key)
+    xada_int = _key_to_int(args.xada_key) if args.xada_key is not None else None
+    if xada_int is not None and xada_int in (fada_int, bada_int):
+        LOG.error("--xada-key %s collides with fada/bada", args.xada_key)
+        return 2
     device = _pick_device(args.device)
 
     if args.apply_cal is not None and not args.apply_cal.is_file():
@@ -960,7 +1461,10 @@ def main(argv: list[str] | None = None) -> int:
             rfi_hi_guard=not args.rfi_no_hi_guard,
             rfi_flagants_path=args.rfi_flagants,
             rfi_antpos_cal=args.rfi_antpos_cal,
-            rfi_etcd_toggle=not args.rfi_no_etcd_toggle)
+            rfi_etcd_toggle=not args.rfi_no_etcd_toggle,
+            xada_key=xada_int,
+            xada_products=args.xada_products,
+            xada_fuse_sentinel=args.xada_fuse_sentinel)
     except _StopRequested:
         LOG.info("clean stop")
     except KeyboardInterrupt:

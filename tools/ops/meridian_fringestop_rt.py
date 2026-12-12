@@ -41,6 +41,20 @@ What it does, in order:
    writes ``<UTC>_sb<NN>.hdf5`` to ``--working-dir`` (posting ``/cmd/cal`` per
    file). It blocks until ``bada`` EOD (corr_slow marks EOD on stop).
 
+``--xpol`` (Stokes V search, 2026-12) runs a THIRD dsamfs instance over the
+cross-hand ring that ``corr_slow_compute --xada-key`` writes (key ``cada``):
+same production nint / nfreq_int, its own working dir + staged fstable, files
+``<UTC>_sb<NN>_xy.hdf5`` with ``polarization_array`` [-7, -8] (XY, YX), and NO
+``/cmd/cal`` post (the h23 calibration preprocess would rsync the file away
+with --remove-source-files). All of it is done by in-process monkeypatches of
+dsamfs (constraint D14: the install is never edited); see
+:func:`install_xpol_patches`. The products come from the ring header
+(``DSART_XPOL_PRODUCTS``), so a ``--xada-products parallel`` test ring
+(XX, YY) is written as ``<UTC>_sb<NN>_xypar.hdf5`` with [-5, -6].
+Nothing pulls these files off the node, so the heartbeat thread also prunes
+the oldest COMPLETED ones (``--xpol-keep-gb``, ``--xpol-min-free-gb``; see
+:func:`prune_xpol_files`): ~145 MB per 5.1 min is ~41 GB/day per node.
+
 Nothing here is imported by the dsart package; the only casa38-side imports
 (``dsamfs``, ``astropy``, ``dsautils``) are deferred into functions so the pure
 helpers below can be unit-tested from the dsa110-rt env (numpy + stdlib only).
@@ -52,6 +66,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import socket
 import sys
 import threading
@@ -75,6 +90,39 @@ DEFAULT_DEC_GRID_STEP = 0.25
 #: Number of antennas in the correlator (DSA-110). nbls = nant*(nant+1)/2 = 4656
 #: with autocorrelations, matching the bada contract.
 DEFAULT_NANT = 96
+
+#: --xpol defaults: the cross-hand ring key (psrdada keys are hex, so not
+#: "xada") and its own working/output dir (own fstable symlink, like SPL).
+DEFAULT_XPOL_KEY = "cada"
+DEFAULT_XPOL_DIR = Path("/home/ubuntu/data/xpol")
+
+#: Ring-header key corr_slow_compute stamps into the xada header, and the
+#: products it may carry -> (UVH5 polarization_array, file-name suffix).
+#: AIPS memo 117: -5..-8 = XX, YY, XY, YX.
+XPOL_HEADER_KEY = "DSART_XPOL_PRODUCTS"
+XPOL_PRODUCT_MAP: dict[str, tuple[list[int], str]] = {
+    "XY,YX": ([-7, -8], "_xy"),
+    "XX,YY": ([-5, -6], "_xypar"),
+}
+
+#: Code dsamfs must still contain for the --xpol monkeypatches to be
+#: correct (checked at start-up; a changed dsamfs fails closed rather
+#: than, e.g., posting /cmd/cal for a cross-hand file).
+DSAMFS_XPOL_REQUIRED = {
+    "io": (
+        "etcd = ds.DsaStore()",
+        "_sb{subband:02d}",
+        "initialize_uvh5_file(fhdf5, nchan, npol",
+        "os.rename(f\"{fout}_incomplete.hdf5\", f\"{fout}.hdf5\")",
+        "'/cmd/cal'",
+        'header["polarization_array"]',
+    ),
+    "routines": (
+        "reader = Reader(key)",
+        "pu.parse_params(param_file=param_file,nsfrb=nsfrb,spl=spl)",
+        "key = int(f\"0x{key_string}\", 16)",
+    ),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +244,222 @@ def stage_legacy_symlink(
 
 
 # ---------------------------------------------------------------------------
+# --xpol pure helpers (no dsamfs needed; unit-tested in the dsa110-rt env)
+# ---------------------------------------------------------------------------
+
+
+def xpol_products_spec(products: str) -> tuple[list[int], str]:
+    """``DSART_XPOL_PRODUCTS`` header value -> (polarization_array,
+    file-name suffix). Raises ``ValueError`` on anything else: a ring
+    without the marker is not written (fail closed)."""
+    key = str(products).strip().upper().replace(" ", "")
+    if key not in XPOL_PRODUCT_MAP:
+        raise ValueError(
+            f"xada header {XPOL_HEADER_KEY}={products!r}; expected one of "
+            f"{sorted(XPOL_PRODUCT_MAP)}"
+        )
+    pols, suffix = XPOL_PRODUCT_MAP[key]
+    return list(pols), suffix
+
+
+def missing_dsamfs_patterns(sources: dict[str, str]) -> list[str]:
+    """Patterns of :data:`DSAMFS_XPOL_REQUIRED` absent from ``sources``
+    (``{"io": <io.py text>, "routines": <routines.py text>}``)."""
+    out = []
+    for mod, pats in DSAMFS_XPOL_REQUIRED.items():
+        text = sources.get(mod, "")
+        out.extend(f"{mod}: {p}" for p in pats if p not in text)
+    return out
+
+
+def xpol_host_selected(only_hosts: Optional[str], hostname: str) -> bool:
+    """``--xpol-only-hosts`` gate: True when ``only_hosts`` is None (no
+    restriction) or lists ``hostname``'s short name (comma-separated,
+    case-insensitive; FQDNs in either argument are reduced to the short
+    name). An empty list selects no host."""
+    if only_hosts is None:
+        return True
+    wanted = {h.strip().split(".")[0].lower()
+              for h in str(only_hosts).split(",") if h.strip()}
+    return str(hostname).strip().split(".")[0].lower() in wanted
+
+
+def prune_xpol_files(working_dir: Path, subband: int, *, keep_bytes: int,
+                     min_free_bytes: int,
+                     disk_usage: Any = shutil.disk_usage) -> list[str]:
+    """Delete the oldest COMPLETED xpol files of this subband
+    (``*_sbNN_xy.hdf5`` / ``*_sbNN_xypar.hdf5``; never ``*_incomplete``,
+    never anything else) while their total size exceeds ``keep_bytes`` or
+    the filesystem has less than ``min_free_bytes`` free. Names start with
+    the UTC ISO time, so name order is age order. Returns the removed
+    names; never raises (a failed unlink stops this pass)."""
+    try:
+        files = sorted(
+            {f for pat in (f"*_sb{int(subband):02d}_xy.hdf5",
+                           f"*_sb{int(subband):02d}_xypar.hdf5")
+             for f in Path(working_dir).glob(pat)},
+            key=lambda f: f.name,
+        )
+        sizes = [f.stat().st_size for f in files]
+    except OSError as exc:
+        LOG.warning("xpol prune: cannot list %s: %s", working_dir, exc)
+        return []
+    total = sum(sizes)
+    removed: list[str] = []
+    while files:
+        try:
+            free = disk_usage(working_dir).free
+        except OSError:
+            free = min_free_bytes
+        low_disk = free < min_free_bytes
+        if total <= keep_bytes and not low_disk:
+            break
+        f, sz = files.pop(0), sizes.pop(0)
+        try:
+            f.unlink()
+        except OSError as exc:
+            LOG.warning("xpol prune: cannot remove %s: %s", f, exc)
+            break
+        total -= sz
+        removed.append(f.name)
+        (LOG.warning if low_disk else LOG.info)(
+            "xpol prune: removed %s (%.1f MB; xpol total now %.1f GB, disk "
+            "free %.1f GB%s)", f.name, sz / 1e6, total / 1e9, free / 1e9,
+            ", BELOW the floor" if low_disk else "")
+    return removed
+
+
+class XpolState:
+    """Mutable holder shared by the --xpol patches: the products are only
+    known once the ring header has been read (inside dsamfs's Reader
+    construction), after parse_params has already returned the subband."""
+
+    def __init__(self) -> None:
+        self.products: Optional[str] = None
+        self.pols: Optional[list[int]] = None
+        self.suffix: Optional[str] = None
+
+    def set_products(self, products: str) -> None:
+        self.pols, self.suffix = xpol_products_spec(products)
+        self.products = str(products)
+
+
+class SuffixedSubband(int):
+    """The subband int dsamfs formats into its file name
+    (``f"..._sb{subband:02d}"`` in dsamfs.io.dada_to_uvh5), with the --xpol
+    suffix appended. Because the suffix is inside ``fout``, dsamfs's own
+    atomic ``os.rename(<fout>_incomplete.hdf5, <fout>.hdf5)`` produces
+    ``<UTC>_sbNN_xy_incomplete.hdf5`` -> ``<UTC>_sbNN_xy.hdf5``: no final
+    name exists before the file is complete. Formatting before the ring
+    header has been read raises (no file with an ambiguous name)."""
+
+    def __new__(cls, value: int, state: XpolState) -> "SuffixedSubband":
+        obj = super().__new__(cls, int(value))
+        obj._state = state
+        return obj
+
+    def __format__(self, spec: str) -> str:
+        if self._state.suffix is None:
+            raise RuntimeError("xpol: file name requested before the ring "
+                               "header was read")
+        return format(int(self), spec) + self._state.suffix
+
+
+class NoCalStore:
+    """Wraps a DsaStore: every call passes through except
+    ``put_dict('/cmd/cal', ...)``, which is logged and dropped (the h23
+    calibration preprocess would rsync a cross-hand file away)."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.n_dropped = 0
+
+    def put_dict(self, key: str, *args: Any, **kwargs: Any) -> Any:
+        if str(key).rstrip("/") == "/cmd/cal":
+            self.n_dropped += 1
+            LOG.info("xpol: NOT posting /cmd/cal %r", args[0] if args else kwargs)
+            return None
+        return self._inner.put_dict(key, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _ModuleProxy:
+    """Stands in for a module global inside dsamfs.io (``ds``) so only the
+    attribute we override changes, for dsamfs.io only."""
+
+    def __init__(self, module: Any, **overrides: Any) -> None:
+        self._module = module
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+
+def install_xpol_patches(io_mod: Any, routines_mod: Any, utils_mod: Any,
+                         reader_cls: Any, *, key_string: str,
+                         state: XpolState) -> None:
+    """In-process (this python only) dsamfs patches for --xpol:
+
+    * ``utils.parse_params``: ring key -> ``key_string``; subband ->
+      :class:`SuffixedSubband` (file suffix from the header);
+    * ``routines.Reader``: connect, read the ring header, require
+      ``DSART_XPOL_PRODUCTS``, record it in ``state``;
+    * ``io.initialize_uvh5_file``: ``polarization_array`` from ``state``;
+    * ``io.ds``: ``DsaStore`` -> :class:`NoCalStore` (no ``/cmd/cal``).
+
+    Call AFTER any other parse_params wrapper (it wraps whatever is
+    installed). Takes the modules as arguments so it is unit-testable
+    with fakes."""
+    orig_parse = utils_mod.parse_params
+
+    def _parse_params(param_file=None, nsfrb=False, spl=False):  # noqa: WPS430
+        res = list(orig_parse(param_file=param_file, nsfrb=nsfrb, spl=spl))
+        res[1] = key_string
+        res[17] = SuffixedSubband(int(res[17]), state)
+        return tuple(res)
+
+    utils_mod.parse_params = _parse_params
+
+    def _reader(key):  # noqa: WPS430
+        r = reader_cls(key)
+        hdr = r.getHeader()
+        products = hdr.get(XPOL_HEADER_KEY) if isinstance(hdr, dict) else None
+        try:
+            state.set_products(products)
+        except ValueError:
+            try:
+                r.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        LOG.info("xpol: ring 0x%x header %s=%s -> polarization_array %s, "
+                 "files *%s.hdf5", int(key), XPOL_HEADER_KEY, products,
+                 state.pols, state.suffix)
+        return r
+
+    routines_mod.Reader = _reader
+
+    orig_init = io_mod.initialize_uvh5_file
+
+    def _initialize_uvh5_file(fhdf, nfreq, npol, *args, **kwargs):  # noqa: WPS430
+        orig_init(fhdf, nfreq, npol, *args, **kwargs)
+        if state.pols is None or int(npol) != len(state.pols):
+            raise RuntimeError(f"xpol: cannot label npol={npol} with {state.pols}")
+        fhdf["Header"]["polarization_array"][...] = state.pols
+        fhdf["Header"]["extra_keywords"]["dsart_xpol_products"] = (
+            state.products.encode("ascii"))
+
+    io_mod.initialize_uvh5_file = _initialize_uvh5_file
+
+    real_ds = io_mod.ds
+    io_mod.ds = _ModuleProxy(
+        real_ds, DsaStore=lambda *a, **kw: NoCalStore(real_ds.DsaStore(*a, **kw)),
+    )
+
+
+# ---------------------------------------------------------------------------
 # etcd-backed config reads (casa38 side; dsautils available there)
 # ---------------------------------------------------------------------------
 
@@ -251,12 +515,26 @@ class Heartbeat:
     def __init__(self, cn_id: int, working_dir: Path, subband: int, dec_deg: float,
                  interval_s: float = 10.0, spl: bool = False,
                  fstable_path: Optional[Path] = None,
-                 cache_ok: Optional[bool] = None) -> None:
+                 cache_ok: Optional[bool] = None, xpol: bool = False,
+                 xpol_state: Optional[XpolState] = None,
+                 fuse_sentinel: Optional[Path] = None,
+                 prune: Optional[Any] = None) -> None:
         # SPL gets its OWN heartbeat key so the dashboard can show the
         # two bada readers independently (a dead SPL fringe-stopper is
         # just as fatal to corr_slow as a dead production one).
+        # xpol (the cross-hand ring's reader) gets a third key; a dead
+        # xpol reader only trips corr_slow's xada fuse, nothing else.
+        if spl and xpol:
+            raise ValueError("Heartbeat: spl and xpol are exclusive")
         self._spl = bool(spl)
-        suffix = "meridian_spl_ready" if self._spl else "meridian_ready"
+        self._xpol = bool(xpol)
+        self._xpol_state = xpol_state
+        self._fuse_sentinel = fuse_sentinel
+        # xpol only: a no-arg callable run before every beat (file retention).
+        self._prune = prune
+        suffix = ("meridian_spl_ready" if self._spl
+                  else "meridian_xpol_ready" if self._xpol
+                  else "meridian_ready")
         self._key = f"/mon/corr_rt/{int(cn_id)}/{suffix}"
         self._working_dir = working_dir
         self._subband = int(subband)
@@ -280,11 +558,14 @@ class Heartbeat:
         # Match the right family so the file count is meaningful per
         # reader (both can co-exist in different working dirs).
         pat = (f"*_sb{self._subband:02d}_spl*.hdf5" if self._spl
+               else f"*_sb{self._subband:02d}_xy*.hdf5" if self._xpol
                else f"*_sb{self._subband:02d}.hdf5")
         try:
             files = sorted(self._working_dir.glob(pat))
         except OSError:
             return None, 0
+        if self._xpol:
+            files = [f for f in files if not f.name.endswith("_incomplete.hdf5")]
         return (files[-1].name if files else None), len(files)
 
     def _publish(self, ready: bool) -> None:
@@ -311,12 +592,25 @@ class Heartbeat:
                 payload["fstable_staged"] = staged
                 payload["fstable_name"] = self._fstable_path.name
                 payload["fstable_cache_ok"] = self._cache_ok
+            if self._xpol:
+                st = self._xpol_state
+                payload["xpol_products"] = st.products if st is not None else None
+                if self._fuse_sentinel is not None:
+                    try:
+                        payload["xada_fused"] = self._fuse_sentinel.exists()
+                    except OSError:
+                        payload["xada_fused"] = None
             self._store.put_dict(self._key, payload)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("heartbeat publish failed (continuing): %s", exc)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            if self._prune is not None:
+                try:
+                    self._prune()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("xpol prune failed (continuing): %s", exc)
             self._publish(ready=True)
             self._stop.wait(self._interval_s)
 
@@ -437,6 +731,33 @@ def _prepare(args: argparse.Namespace) -> dict[str, Any]:
 
         dsamfs_utils.parse_params = _patched_parse_params
 
+    # --xpol: read the cross-hand ring instead of bada, label the pols from
+    # its header, suffix the files, never post /cmd/cal -- all in-process.
+    xpol_state: Optional[XpolState] = None
+    if getattr(args, "xpol", False):
+        import inspect
+
+        import dsamfs.io as dsamfs_io
+        import dsamfs.routines as dsamfs_routines
+        from psrdada import Reader as _PsrdadaReader
+
+        missing = missing_dsamfs_patterns({
+            "io": inspect.getsource(dsamfs_io),
+            "routines": inspect.getsource(dsamfs_routines),
+        })
+        if missing:
+            raise RuntimeError(
+                "dsamfs changed; the --xpol patches are not known to be correct "
+                f"for it (missing: {missing}). Refusing to run."
+            )
+        xpol_state = XpolState()
+        install_xpol_patches(
+            dsamfs_io, dsamfs_routines, dsamfs_utils, _PsrdadaReader,
+            key_string=str(args.xpol_key), state=xpol_state,
+        )
+        LOG.info("xpol: dsamfs patched in-process (ring %s, no /cmd/cal, "
+                 "pols + file suffix from the ring header)", args.xpol_key)
+
     LOG.info(
         "host=%s subband=%d dec_raw=%+.4f -> grid=%+.4f (step=%.4f) nant=%d "
         "nint=%d (eff=%d) nfreq_int_override=%s spl=%s refmjd=%.6f",
@@ -448,6 +769,7 @@ def _prepare(args: argparse.Namespace) -> dict[str, Any]:
         "cache_ok": ok, "eff_nint": eff_nint,
         "override_nfreq_int": override_nfreq_int,
         "nant": cnf["nant"],
+        "xpol_state": xpol_state,
     }
 
 
@@ -480,6 +802,34 @@ def main(argv: list[str] | None = None) -> int:
                    help="SPL nfreq_int override (channels to average; must divide the "
                         "384-channel sub-band). Overrides /cnf/fringe nfreq_int_spl. "
                         "Ignored unless --spl.")
+    p.add_argument("--xpol", action="store_true",
+                   help="cross-hand mode: read the ring written by corr_slow_compute "
+                        "--xada-key (see --xpol-key) instead of bada, write "
+                        "<UTC>_sb<NN>_xy.hdf5 (polarization_array [-7,-8]; "
+                        "_xypar / [-5,-6] for a parallel-hands test ring, from the "
+                        "ring header), never post /cmd/cal. Needs its own "
+                        "--working-dir. Exclusive with --spl.")
+    p.add_argument("--xpol-key", default=DEFAULT_XPOL_KEY,
+                   help=f"4-hex-char key of the cross-hand ring (default "
+                        f"{DEFAULT_XPOL_KEY}). Only with --xpol.")
+    p.add_argument("--xpol-fuse-sentinel", type=Path, default=None,
+                   help="corr_slow's xada fuse sentinel; its existence is "
+                        "published as xada_fused in the heartbeat. Only with --xpol.")
+    p.add_argument("--xpol-only-hosts", default=None,
+                   help="comma-separated short hostnames (e.g. lxd110h03): with "
+                        "--xpol, exit 0 at once (before any etcd access) on every "
+                        "other host. Lets one fleet-wide routine entry run the "
+                        "xpol reader on a single test node. Ignored (with a "
+                        "warning) without --xpol, so it can never take a bada "
+                        "reader away.")
+    p.add_argument("--xpol-keep-gb", type=float, default=24.0,
+                   help="xpol file retention: keep at most this many GB of "
+                        "completed xpol files in --working-dir, deleting the "
+                        "oldest (default 24, ~14 h). Only with --xpol.")
+    p.add_argument("--xpol-min-free-gb", type=float, default=50.0,
+                   help="xpol file retention floor: while the filesystem has "
+                        "less than this free, delete the oldest completed xpol "
+                        "files, down to none (default 50). Only with --xpol.")
     p.add_argument("--allow-regenerate", action="store_true",
                    help="on cache miss, let dsamfs regenerate the table at runtime "
                         "(slow) instead of failing")
@@ -496,6 +846,33 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.output_dir is None:
         args.output_dir = args.working_dir
+    if args.xpol_only_hosts is not None and not args.xpol:
+        LOG.warning("--xpol-only-hosts %r ignored without --xpol",
+                    args.xpol_only_hosts)
+    if args.xpol:
+        if args.spl:
+            LOG.error("--xpol and --spl are exclusive")
+            return 2
+        try:
+            int(f"0x{args.xpol_key}", 16)
+            ok_key = len(args.xpol_key) == 4 and args.xpol_key not in (
+                "dada", "eada", "fada", "bada")
+        except ValueError:
+            ok_key = False
+        if not ok_key:
+            LOG.error("--xpol-key %r: need a 4-hex-char key that is not a "
+                      "production ring", args.xpol_key)
+            return 2
+        if Path(args.working_dir).resolve() == DEFAULT_DATA_DIR.resolve():
+            LOG.error("--xpol needs its own --working-dir (not %s): the staged "
+                      "fstable symlink and the file families must not mix with "
+                      "the production fringe-stopper's", DEFAULT_DATA_DIR)
+            return 2
+        if not xpol_host_selected(args.xpol_only_hosts, socket.gethostname()):
+            LOG.info("--xpol-only-hosts %s: not selected on %s; exiting (rc 0) "
+                     "without touching etcd or the ring", args.xpol_only_hosts,
+                     socket.gethostname())
+            return 0
     if Path(args.output_dir) != Path(args.working_dir):
         LOG.warning(
             "output-dir (%s) != working-dir (%s): dsamfs writes hdf5 to working-dir "
@@ -518,12 +895,24 @@ def main(argv: list[str] | None = None) -> int:
             / legacy_table_name(ctx["dec_grid"], ctx["nant"])
         ),
         cache_ok=bool(ctx["cache_ok"]),
+        xpol=bool(args.xpol),
+        xpol_state=ctx.get("xpol_state"),
+        fuse_sentinel=args.xpol_fuse_sentinel if args.xpol else None,
+        prune=(
+            (lambda: prune_xpol_files(
+                Path(args.working_dir), ctx["subband"],
+                keep_bytes=int(args.xpol_keep_gb * 1e9),
+                min_free_bytes=int(args.xpol_min_free_gb * 1e9)))
+            if args.xpol else None
+        ),
     )
     hb.start()
     try:
         from dsamfs.routines import run_fringestopping
 
-        LOG.info("starting run_fringestopping (sole bada reader); blocks until EOD")
+        LOG.info("starting run_fringestopping (%s reader); blocks until EOD",
+                 f"xpol ring {args.xpol_key}" if args.xpol
+                 else "SPL bada" if args.spl else "production bada")
         run_fringestopping(
             param_file=None,
             header_file=None,

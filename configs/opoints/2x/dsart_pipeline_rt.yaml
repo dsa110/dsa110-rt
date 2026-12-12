@@ -58,6 +58,19 @@
 #      the reader count constant at r=2 means corr_slow's writer never
 #      stalls waiting on an absent second reader regardless of the SPL
 #      toggle — the no-op drain stands in when SPL is off.
+
+#
+#   4. OPTIONAL cross-hand ring `cada` (Stokes V search, 2026-12): one
+#      switch, `xpol.mode` (below), selects between three mutually
+#      exclusive copies of corr_slow and adds a third fringe-stopper
+#      (meridian_fringestop_xpol, the ring's single reader, r=1). The
+#      ring itself is NOT in `buffers` while the feature is disabled:
+#      dsart_rt creates every listed buffer unconditionally with
+#      `dada_db -l -p` (paged into RAM at creation), i.e. 8.6 GB per node.
+#      Its spec lives at `xpol.buffer` and is appended to `buffers`
+#      together with the mode change (tests/test_dsart_pipeline_rt_xpol.py
+#      pins the pairing). corr_slow writes it behind a one-way fuse, so a
+#      dead or slow xpol reader can never stall corr_slow / fada / merge.
 #
 # Buffer byte/block math is physics-pinned by the legacy block layout —
 # see configs/config_corr.yaml comments for the derivation. Do NOT edit
@@ -91,6 +104,37 @@ captures:
   # to `replay_burst` via local edit + ``push_dsart_to_etcd.py`` when
   # they need to repeat the M7.4 burst correctness check.
   mode: real
+
+# xpol: cross-hand (XY, YX) slow visibilities for the Stokes V search.
+# ONE switch, read by dsart_rt at `start` through the routines' `when:`
+#   disabled -> exactly the pre-xpol routines and args (corr_slow without
+#               --xada-key; no meridian_fringestop_xpol).
+#   test     -> corr_slow gets --xada-key on lxd110h03 ONLY (hostargs);
+#               meridian_fringestop_xpol is spawned everywhere but exits
+#               at once on every host except lxd110h03 (--xpol-only-hosts).
+#   enabled  -> all 16 corr nodes.
+# The words are deliberately not off/on: YAML 1.1 reads a bare off/on as
+# a boolean, and `when: xpol.mode == ...` compares strings, so a bare
+# `off` would match no corr_slow copy at all (fada r=3 would then lose a
+# reader). A missing `xpol` key likewise matches none: keep it present.
+# test / enabled ALSO need `xpol.buffer` appended to `buffers` (see
+# point 4 at the top; without it corr_slow fuses at start and the xpol
+# reader exits, nothing else happens). Remove it again when disabling.
+#   buffer: same block size as bada (one [XY, YX] block per bada block)
+#   and the same 300-block (~40 s) depth, so the casa38 start-up and the
+#   reader's per-integration processing never trip the fuse. c=0, i.e.
+#   NO `-c` (dsart_rt drops a falsy c), so no NUMA binding: NOT c=1 like
+#   bada. dada_db -c binds STRICTLY (hwloc MEMBIND_BIND|STRICT), and NUMA
+#   1 is full in steady state (h03 2026-12-12: 1.7 GB free, 34.9 GB of
+#   rings), so an 8.6 GB ring bound there would swap / OOM at `start`;
+#   unbound, the kernel falls back to NUMA 0 (52 GB free; GPU 0, where
+#   the cross hands are computed, and the xpol reader's cores are there).
+#   An explicit `-c 0` would need a dsart_rt change. Key `cada`: psrdada
+#   keys are hex (so not "xada"); its shm/sem keys (0x?cada) are clear of
+#   dada/eada/fada/bada.
+xpol:
+  mode: disabled
+  buffer: {k: cada, b:  28606464, n: 300, c: 0, r: 1}
 
 buffers:
   - {k: dada, b: 150994944, n: 20,  c: 1, r: 1}   # 144 MiB x 20 = 2.7 s capture history (NUMA 0)
@@ -348,9 +392,36 @@ routines:
   # Turning it on changes what every downstream calibration sees.
   # --rfi-antpos-cal supplies the antenna positions the core/arm split
   # needs; without it only the per-antenna chain can run.
+  #
+  # xpol (Stokes V search, 2026-12): THREE copies of corr_slow, all named
+  # corr_slow (same log file, same /mon routine name), exactly one of which
+  # matches any value of xpol.mode. The `disabled` copy is the historical
+  # routine, byte for byte. The other two add --xada-key cada: corr_slow
+  # then also writes [XY, YX] into the `cada` ring, one block per bada
+  # block, ~+5 ms GEMM per 134 ms block, behind a one-way fuse (the first
+  # time cada has no free page it stops writing cada for the rest of the
+  # run, logs one ERROR and writes the --xada-fuse-sentinel file; bada and
+  # fada are never affected). For the one-off consistency test add
+  # `--xada-products parallel` to the h03 hostargs (cada then carries a
+  # copy of [XX, YY]; the xpol reader names its files *_xypar.hdf5).
   - name: corr_slow
+    when: xpol.mode == disabled
     cmd: python
     args: -u -m dsart.services.corr_slow_compute --fada-key fada --bada-key bada --device cuda:0 --log-level INFO --ready-sentinel-path /tmp/dsart-corr-slow-CN.ready --chgroup CHGROUP --rfi-antpos-cal /home/ubuntu/proj/dsa110-shell/dsa110-xengine/utils/antennas.out --rfi-array-burst-mode flag
+    env:
+      CUDA_VISIBLE_DEVICES: "0"
+  - name: corr_slow
+    when: xpol.mode == test
+    cmd: python
+    args: -u -m dsart.services.corr_slow_compute --fada-key fada --bada-key bada --device cuda:0 --log-level INFO --ready-sentinel-path /tmp/dsart-corr-slow-CN.ready --chgroup CHGROUP --rfi-antpos-cal /home/ubuntu/proj/dsa110-shell/dsa110-xengine/utils/antennas.out --rfi-array-burst-mode flag
+    hostargs:
+      lxd110h03: --xada-key cada --xada-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN
+    env:
+      CUDA_VISIBLE_DEVICES: "0"
+  - name: corr_slow
+    when: xpol.mode == enabled
+    cmd: python
+    args: -u -m dsart.services.corr_slow_compute --fada-key fada --bada-key bada --device cuda:0 --log-level INFO --ready-sentinel-path /tmp/dsart-corr-slow-CN.ready --chgroup CHGROUP --rfi-antpos-cal /home/ubuntu/proj/dsa110-shell/dsa110-xengine/utils/antennas.out --rfi-array-burst-mode flag --xada-key cada --xada-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN
     env:
       CUDA_VISIBLE_DEVICES: "0"
 
@@ -434,6 +505,40 @@ routines:
     spl_gate: "off"
     cmd: taskset
     args: -c 6,26 python -u -m dsart.services.dada_drain --key bada --log-level INFO
+
+  # ---- cada reader (xpol test/enabled): cross-hand fringe-stopper ----
+  # The SINGLE reader of the optional `cada` ring (r=1; see xpol at the
+  # top). The same casa38 wrapper as above with --xpol: dsamfs reads cada
+  # instead of bada (production nint / nfreq_int from /cnf/fringe -> 48 ch
+  # x 12.885 s), writes <UTC>_sb<NN>_xy.hdf5 (polarization_array [-7, -8],
+  # taken from the ring header) to its own dir /home/ubuntu/data/xpol (own
+  # staged fstable symlink, like SPL), NEVER posts /cmd/cal (the h23
+  # calibration preprocess would rsync the file away with
+  # --remove-source-files) and publishes /mon/corr_rt/<cn>/meridian_xpol_ready
+  # (with xada_fused from the fuse sentinel). All via in-process dsamfs
+  # patches (D14); a changed dsamfs makes it refuse to start.
+  # Unlike the bada readers, a dead or slow xpol reader cannot stall
+  # anything: it only trips corr_slow's cada fuse (cada data stops for the
+  # rest of the run; re-issue `start` to re-arm).
+  # CPU: its own NUMA-0 pair 2-3,22-23 (inspected on h03 2026-12-12: no
+  # thread pinned there; production fringe-stopper 8-9,28-29, drain 6,26 /
+  # SPL 6-7,26-27, captures 10-15,30-35, voltage_retention 18-19,38-39;
+  # corr_slow / corr_fast / merge are unpinned). The `test` copy is spawned
+  # on every node and exits at once (rc 0, one "exited" line in the
+  # dsart_rt log) on every host not in --xpol-only-hosts.
+  # h20's dsart_slowtrans_xpull (dsart.slowtrans.xpull) rsyncs the closed
+  # files off every node with --remove-source-files every 30 s (~145 MB /
+  # 5.1 min = ~41 GB per day per node). Backstop if h20 stops pulling: the
+  # wrapper deletes the oldest completed ones beyond --xpol-keep-gb
+  # (default 24) or while the disk has < --xpol-min-free-gb (default 50) free.
+  - name: meridian_fringestop_xpol
+    when: xpol.mode == test
+    cmd: taskset
+    args: -c 2-3,22-23 /home/ubuntu/anaconda3/envs/casa38/bin/python -u /home/ubuntu/proj/dsa110-rt/tools/ops/meridian_fringestop_rt.py --cn-id CN --pt-dec-deg CUSTOMDEC --fstable-cache /home/ubuntu/data/fstables --working-dir /home/ubuntu/data/xpol --output-dir /home/ubuntu/data/xpol --xpol --xpol-key cada --xpol-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN --xpol-only-hosts lxd110h03 --log-level INFO
+  - name: meridian_fringestop_xpol
+    when: xpol.mode == enabled
+    cmd: taskset
+    args: -c 2-3,22-23 /home/ubuntu/anaconda3/envs/casa38/bin/python -u /home/ubuntu/proj/dsa110-rt/tools/ops/meridian_fringestop_rt.py --cn-id CN --pt-dec-deg CUSTOMDEC --fstable-cache /home/ubuntu/data/fstables --working-dir /home/ubuntu/data/xpol --output-dir /home/ubuntu/data/xpol --xpol --xpol-key cada --xpol-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN --log-level INFO
 
   # ---- corr_fast (M3 production integration; reads fada -> TX) -----
   # Uses the FULL M3 integration shell (RFI flagger + cal + GEMM +
