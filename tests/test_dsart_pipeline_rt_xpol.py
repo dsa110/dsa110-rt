@@ -4,8 +4,10 @@ production renders ``/cnf/pipeline_rt`` from.
 
 Pins, through dsart_rt's own routine selection + argv building:
 
-* the committed state is ``xpol.mode: disabled`` (a STRING; a bare YAML
-  ``off`` would be a boolean and match no corr_slow copy at all);
+* the committed ``xpol.mode`` is one of the three STRINGS (a bare YAML
+  ``off`` would be a boolean and match no corr_slow copy at all), with the
+  cada buffer in ``buffers`` exactly when it is not ``disabled`` (live has
+  been ``enabled`` since 2026-12-12 07:29 UTC; the repo mirrors live);
 * exactly one ``corr_slow`` is selected for every mode x host x SPL state;
 * ``disabled`` = today's corr_slow argv, nothing xpol-related anywhere;
 * ``test`` adds the cada writer on lxd110h03 only; ``enabled`` everywhere;
@@ -62,8 +64,9 @@ def raw(request) -> dict:
 def _with_mode(raw: dict, mode: str) -> dict:
     out = copy.deepcopy(raw)
     out["xpol"]["mode"] = mode
+    out["buffers"] = [b for b in out["buffers"] if b["k"] != out["xpol"]["buffer"]["k"]]
     if mode != "disabled":
-        out["buffers"] = list(out["buffers"]) + [dict(out["xpol"]["buffer"])]
+        out["buffers"].append(dict(out["xpol"]["buffer"]))
     return out
 
 
@@ -85,9 +88,13 @@ def _selected(raw: dict, host: str, *, spl: bool = False) -> dict[str, list[list
     return out
 
 
-def test_committed_mode_is_the_string_disabled(raw):
-    assert isinstance(raw["xpol"]["mode"], str)
-    assert raw["xpol"]["mode"] == "disabled"
+def test_committed_mode_is_a_string_paired_with_the_buffer(raw):
+    mode = raw["xpol"]["mode"]
+    assert isinstance(mode, str) and mode in MODES
+    keys = [b["k"] for b in raw["buffers"]]
+    assert ("cada" in keys) == (mode != "disabled"), (mode, keys)
+    if mode != "disabled":
+        assert raw["buffers"][-1] == raw["xpol"]["buffer"]
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -113,7 +120,7 @@ def test_a_boolean_or_missing_mode_selects_no_corr_slow(raw):
 
 @pytest.mark.parametrize("host", sorted(HOSTS))
 def test_disabled_is_todays_pipeline(raw, host):
-    sel = _selected(raw, host)
+    sel = _selected(_with_mode(raw, "disabled"), host)
     cn = str(HOSTS[host])
     want = ["python"] + shlex.split(TODAY_CORR_SLOW_ARGS.replace("CN", cn).replace(
         "CHGROUP", str(HOSTS[host] - 3)))
@@ -132,11 +139,11 @@ def test_disabled_is_todays_pipeline(raw, host):
 
 def test_test_mode_adds_the_writer_on_h03_only(raw):
     r = _with_mode(raw, "test")
-    base = _selected(raw, "lxd110h04")["corr_slow"][0]
+    base = _selected(_with_mode(raw, "disabled"), "lxd110h04")["corr_slow"][0]
     h04 = _selected(r, "lxd110h04")
     h03 = _selected(r, "lxd110h03")
     assert h04["corr_slow"] == [base]
-    base03 = _selected(raw, "lxd110h03")["corr_slow"][0]
+    base03 = _selected(_with_mode(raw, "disabled"), "lxd110h03")["corr_slow"][0]
     assert h03["corr_slow"] == [base03 + shlex.split(XADA.replace("CN", "3"))]
     for sel in (h03, h04):
         reader = sel["meridian_fringestop_xpol"][0]
@@ -146,7 +153,7 @@ def test_test_mode_adds_the_writer_on_h03_only(raw):
 def test_enabled_mode_adds_the_writer_everywhere(raw):
     r = _with_mode(raw, "enabled")
     for host, cn in HOSTS.items():
-        base = _selected(raw, host)["corr_slow"][0]
+        base = _selected(_with_mode(raw, "disabled"), host)["corr_slow"][0]
         sel = _selected(r, host)
         assert sel["corr_slow"] == [base + shlex.split(XADA.replace("CN", str(cn)))]
         assert "--xpol-only-hosts" not in sel["meridian_fringestop_xpol"][0]
@@ -194,7 +201,7 @@ def test_xpol_reader_cores_are_its_own_numa0_pair(raw):
 
 def test_cada_buffer_spec_and_absence_while_disabled(raw):
     buf = raw["xpol"]["buffer"]
-    keys = [b["k"] for b in raw["buffers"]]
+    keys = [b["k"] for b in _with_mode(raw, "disabled")["buffers"]]
     assert "cada" not in keys and buf["k"] == "cada"
     int(buf["k"], 16)                                         # psrdada keys are hex
     bada = next(b for b in raw["buffers"] if b["k"] == "bada")

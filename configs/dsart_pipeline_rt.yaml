@@ -102,7 +102,7 @@ captures:
 #   keys are hex (so not "xada"); its shm/sem keys (0x?cada) are clear of
 #   dada/eada/fada/bada.
 xpol:
-  mode: disabled
+  mode: enabled                   # live since 2026-12-12 07:29 UTC (Stokes V search); cada appended to buffers
   buffer: {k: cada, b:  28606464, n: 300, c: 0, r: 1}
 
 buffers:
@@ -110,6 +110,7 @@ buffers:
   - {k: eada, b: 150994944, n: 20,  c: 1, r: 1}   # 144 MiB x 20 = 2.7 s capture history (NUMA 1)
   - {k: fada, b: 301989888, n: 70,  c: 1, r: 3}   # 288 MiB x 70 = 9.4 s merged voltage (corr_slow + corr_fast + voltage_retention all read)
   - {k: bada, b:  28606464, n: 300, c: 1, r: 2}   # 27.3 MiB x 300 = 40 s slow-vis (meridian_fringestop + SPL/drain second reader)
+  - {k: cada, b:  28606464, n: 300, c: 0, r: 1}   # = xpol.buffer; present iff xpol.mode != disabled (remove it when disabling)
 
 routines:
   # ---- captures (mode-gated) ---------------------------------------
@@ -367,7 +368,8 @@ routines:
   # matches any value of xpol.mode. The `disabled` copy is the historical
   # routine, byte for byte. The other two add --xada-key cada: corr_slow
   # then also writes [XY, YX] into the `cada` ring, one block per bada
-  # block, ~+5 ms GEMM per 134 ms block, behind a one-way fuse (the first
+  # block, +10 ms per 134 ms block (h03 2026-12-12: p50 72 -> 82 ms, sampled
+  # max 98 ms), behind a one-way fuse (the first
   # time cada has no free page it stops writing cada for the rest of the
   # run, logs one ERROR and writes the --xada-fuse-sentinel file; bada and
   # fada are never affected). For the one-off consistency test add
