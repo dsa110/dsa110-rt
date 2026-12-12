@@ -92,7 +92,7 @@ Results for 2026-12-12, refant name 28 (index 27), bcal `2026-12-12_0318+164`. O
 
 - `--rank-fields DATE` lists good chunks (CTA21 ~05:45 UTC mid-December, 3C454.3 ~01:20; avoid W51 ~21:50).
 - 3C138 transits ~07:50 UTC on 12-12, 4 min earlier per day. Tau A (5.7° away) makes the I/V search skip ~07:40–08:25 UTC, but the solver reads the files directly.
-- Rerun `--calibrator 3C138 --table <field table>` and rotate, as in `~/.claude-vikram/jobs/2a748d9e/tmp/xyp/final_table.py` (copy it somewhere durable before reuse).
+- Rerun `--calibrator 3C138 --table <field table>` and rotate, as in `scratch/slowtrans/stokesv/final_table.py` (workspace scratch).
 
 ## V worker (h20, `dsart_slowtrans_vworker`, nice 15, 2 x 12 threads)
 
@@ -116,7 +116,7 @@ Results for 2026-12-12, refant name 28 (index 27), bcal `2026-12-12_0318+164`. O
 
 ## Operations
 
-- **Turn the cross-hands off**: `xpol.mode: disabled` AND remove `cada` from `buffers` in both etcd keys (structural patch, never a whole-yaml push), then stop/start. To stop only the V search, set `stokes_v.enabled: false` and restart the feeder.
+- **Turn the cross-hands off**: `xpol.mode: disabled` AND remove `cada` from `buffers` in both etcd keys (structural patch, never a whole-yaml push), then stop/start: `/home/ubuntu/anaconda3/envs/dsart_h23/bin/python tools/ops/xpol_etcd.py off --write` (dry run without `--write`; `show` prints the live state; `enabled` turns it back on). To stop only the V search, set `stokes_v.enabled: false` and restart the feeder.
 - **Health**:
   - `ls /tmp/dsart-corr-slow-xpol-fused-*` on the corr nodes (should be empty).
   - The `xada: n_out=... fused=False` lines in the corr_slow child log.

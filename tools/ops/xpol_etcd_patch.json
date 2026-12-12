@@ -1,0 +1,129 @@
+{
+ "targets": [
+  "/cnf/pipeline_rt",
+  "/cnf/opoints/2x-baselines-ns4-cint4/pipeline_rt"
+ ],
+ "note": "RFC 6902 ops against the CURRENT live doc (16 routines, 4 buffers, no xpol). 'install' is a no-op for the pipeline (mode disabled); 'switch' ops then toggle. Indices assume install was applied.",
+ "install": [
+  {
+   "op": "add",
+   "path": "/xpol",
+   "value": {
+    "mode": "disabled",
+    "buffer": {
+     "k": "cada",
+     "b": 28606464,
+     "n": 300,
+     "c": 0,
+     "r": 1
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/routines/9/when",
+   "value": "xpol.mode == disabled"
+  },
+  {
+   "op": "add",
+   "path": "/routines/10",
+   "value": {
+    "name": "corr_slow",
+    "when": "xpol.mode == test",
+    "cmd": "python",
+    "args": "-u -m dsart.services.corr_slow_compute --fada-key fada --bada-key bada --device cuda:0 --log-level INFO --ready-sentinel-path /tmp/dsart-corr-slow-CN.ready --chgroup CHGROUP --rfi-antpos-cal /home/ubuntu/proj/dsa110-shell/dsa110-xengine/utils/antennas.out --rfi-array-burst-mode flag",
+    "hostargs": {
+     "lxd110h03": "--xada-key cada --xada-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN"
+    },
+    "env": {
+     "CUDA_VISIBLE_DEVICES": "0"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/routines/11",
+   "value": {
+    "name": "corr_slow",
+    "when": "xpol.mode == enabled",
+    "cmd": "python",
+    "args": "-u -m dsart.services.corr_slow_compute --fada-key fada --bada-key bada --device cuda:0 --log-level INFO --ready-sentinel-path /tmp/dsart-corr-slow-CN.ready --chgroup CHGROUP --rfi-antpos-cal /home/ubuntu/proj/dsa110-shell/dsa110-xengine/utils/antennas.out --rfi-array-burst-mode flag --xada-key cada --xada-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN",
+    "env": {
+     "CUDA_VISIBLE_DEVICES": "0"
+    }
+   }
+  },
+  {
+   "op": "add",
+   "path": "/routines/15",
+   "value": {
+    "name": "meridian_fringestop_xpol",
+    "when": "xpol.mode == test",
+    "cmd": "taskset",
+    "args": "-c 2-3,22-23 /home/ubuntu/anaconda3/envs/casa38/bin/python -u /home/ubuntu/proj/dsa110-rt/tools/ops/meridian_fringestop_rt.py --cn-id CN --pt-dec-deg CUSTOMDEC --fstable-cache /home/ubuntu/data/fstables --working-dir /home/ubuntu/data/xpol --output-dir /home/ubuntu/data/xpol --xpol --xpol-key cada --xpol-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN --xpol-only-hosts lxd110h03 --log-level INFO"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/routines/16",
+   "value": {
+    "name": "meridian_fringestop_xpol",
+    "when": "xpol.mode == enabled",
+    "cmd": "taskset",
+    "args": "-c 2-3,22-23 /home/ubuntu/anaconda3/envs/casa38/bin/python -u /home/ubuntu/proj/dsa110-rt/tools/ops/meridian_fringestop_rt.py --cn-id CN --pt-dec-deg CUSTOMDEC --fstable-cache /home/ubuntu/data/fstables --working-dir /home/ubuntu/data/xpol --output-dir /home/ubuntu/data/xpol --xpol --xpol-key cada --xpol-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN --log-level INFO"
+   }
+  }
+ ],
+ "switch": {
+  "test_h03": [
+   {
+    "op": "replace",
+    "path": "/xpol/mode",
+    "value": "test"
+   },
+   {
+    "op": "add",
+    "path": "/buffers/-",
+    "value": {
+     "k": "cada",
+     "b": 28606464,
+     "n": 300,
+     "c": 0,
+     "r": 1
+    }
+   }
+  ],
+  "test_h03_parallel_products (apply after test_h03)": [
+   {
+    "op": "replace",
+    "path": "/routines/10/hostargs/lxd110h03",
+    "value": "--xada-key cada --xada-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN --xada-products parallel"
+   }
+  ],
+  "test_h03_back_to_cross": [
+   {
+    "op": "replace",
+    "path": "/routines/10/hostargs/lxd110h03",
+    "value": "--xada-key cada --xada-fuse-sentinel /tmp/dsart-corr-slow-xpol-fused-CN"
+   }
+  ],
+  "enabled_fleet (from test_h03)": [
+   {
+    "op": "replace",
+    "path": "/xpol/mode",
+    "value": "enabled"
+   }
+  ],
+  "off (from test or enabled)": [
+   {
+    "op": "replace",
+    "path": "/xpol/mode",
+    "value": "disabled"
+   },
+   {
+    "op": "remove",
+    "path": "/buffers/4"
+   }
+  ]
+ }
+}
