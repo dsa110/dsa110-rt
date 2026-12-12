@@ -143,6 +143,24 @@ def _clean_event(e: dict) -> dict:
     return json.loads(json.dumps(out, default=_json_default))
 
 
+def elongation_reject(evs: list, cube: np.ndarray, psf, ec: dict) -> int:
+    """Auto-reject 'elongated' (user decision 2026-12-12): checks.elongation = group.event_elongation (detection
+    image axis ratio / PSF axis ratio); > ec['max'] appends 'elongated' to checks.reasons (planets / pulsars stay
+    exempt downstream). Image-only, so it also tests events beyond max_plot_events that got no spectra. Returns the
+    number flagged."""
+    if not ec.get("enabled", True) or ec.get("max") is None:
+        return 0
+    n = 0
+    for e in evs:
+        el = G.event_elongation(e, cube, psf)
+        ch = e.setdefault("checks", dict(tested=False, reasons=[]))
+        ch["elongation"] = el
+        if el is not None and el > float(ec["max"]):
+            ch.setdefault("reasons", []).append("elongated")
+            n += 1
+    return n
+
+
 def _bundle_events(d: str | None) -> list:
     """The events (kept and rejected) of a finished chunk's bundle as dicts t_s / ra / dec / snr; [] if absent."""
     out = []
@@ -470,6 +488,7 @@ def run(ctx: dict) -> dict:
                 ch = evs[k].setdefault("checks", dict(tested=False, reasons=[]))
                 ch.setdefault("reasons", []).append("moving")
                 ch["track"] = t
+        elongation_reject(evs, cube, psf, rej.get("elongated") or {})   # user decision 2026-12-12
         G.match_injection(evs, inj, n_carry, extra=pext)            # flags only: shows a rejected injection
         for e in evs:                                   # user 2026-12-07/08: keep planets and pulsars, label them
             if G.exempt_reason(e) and (e.get("checks") or {}).get("reasons"):
@@ -677,11 +696,13 @@ def run(ctx: dict) -> dict:
         evs = [e for e in evs if id(e) not in drop]
         recovered, inj_k = G.match_injection(evs, inj, n_carry, extra=pext)
     rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"])
-                  for r in ("narrowband", "not_in_vis", "moving", "not_in_outriggers", "structured_field", "rank")}
+                  for r in ("narrowband", "not_in_vis", "elongated", "moving", "not_in_outriggers", "structured_field",
+                            "rank")}
     _write_rejected(outdir, rejected, rej, stamp)
     if rejected:
         _say(ctx, f"auto-reject: dropped {len(rejected) - n_rank} of {len(evs) + len(rejected)} events "
-                  f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, moving "
+                  f"(narrowband {rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, elongated "
+                  f"{rej_counts['elongated']}, moving "
                   f"{rej_counts['moving']}, not_in_outriggers {rej_counts['not_in_outriggers']}, structured_field "
                   f"{rej_counts['structured_field']}); "
                   f"{n_rank} more beyond the brightest {max_ev}"

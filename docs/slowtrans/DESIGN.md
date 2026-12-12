@@ -108,6 +108,29 @@ s × 0.46/fs (~0.73 s); recovered 13-52 s injections measure 0.72 of the label, 
 injection statistic quoted against the label (here and above) is ~27 % pessimistic; completeness.py uses the
 effective flux. 60 nominal ≥ 41 effective up to fs 0.67.
 
+**c48h-20261209 results** (final analysis 2026-12-11 07:23 UTC; 559 chunks: 520 injected and processed, 39 A-team
+skips, 0 failed; effective flux; 68 % bootstrap intervals; out_c48h-20261209/ in the analysis dir):
+
+| width | n (fit) | S50 s_pb [mJy] | S90 s_pb [mJy] | plateau | S/N at C=0.5 | survey S50 / S90 (intrinsic, r ≤ 2.5°) | flux measured / injected |
+|---|---|---|---|---|---|---|---|
+| 13 s | 117 (113) | 26.7 [25.1, 28.5] | 36.0 [32.3, 38.5] | 1.00 | 8.1 | 58 / 109 mJy | 0.94 |
+| 26 s | 129 (116) | 22.8 [20.9, 25.5] | 33.9 [28.2, 50.7] | 0.94 [0.92, 1.00] | 8.6 | 51 / 109 mJy | 0.94 |
+| 52 s | 126 (113) | 18.9 [17.0, 20.7] | 33.2 [25.5, 51.0] | 0.94 [0.92, 0.98] | 10.5 | 42 / 99 mJy | 0.91 |
+| 103 s | 148 (134) | 18.6 [16.8, 20.4] | 34.5 [27.2, 42.4] | 0.98 [0.97, 1.00] | 9.9 | 40 / 96 mJy | 0.64 |
+
+The fits describe the binned data (every bin |z| < 2; χ² 0.5/4, 7.8/8, 4.5/8, 6.1/9). C=0.5 lands at 8-10.5σ of the
+window noise, not at nsig 7: the threshold is on the pipeline's own S/N, and the longer widths lose signal to the
+detrend. 103-s events are searched with ≤ 52-s windows, so they gain little over 52 s and measure only 0.64 of their
+flux. Above 40 mJy, 298/311 (95.8 %) were presented. Losses: structured_field 5 (1.6 %), moving-track 3 (1.0 %; a
+stationary bright injection joined to a satellite track: 12-09 21:40 at 259 mJy, 12-11 01:46 at 105 mJy in a chunk with
+9 moving + 18 narrowband rejections), narrowband 2 (0.6 %), missed 3 (1.0 %; one at the chunk edge, t0 22, not
+recovered in the next window either; two in noisy chunks). 47 injections (9 %) were presented only through the next
+chunk's window. RFI episode 12-10 20:41-22:25 UTC: six chunks with flag_frac 0.74-0.99 had NVSS-bootstrapped
+fluxscale 0.04-0.31 (true gain unchanged, ~0.5), so event fluxes there are too high by up to ×13. completeness.py
+replaces a fluxscale outside 0.3-0.9 with the campaign median; the pipeline has no such guard yet. Leak check: no
+injection event entered the DB unflagged after fix 0b910fc (179 next-chunk matches flagged); the one leak is the
+pre-fix 12-09 00:53 event (inside injection candidate 485).
+
 The previous chunk's injection in this chunk's leading planes (re-injected into an overlapping window by
 inject_prev; present in joint-carry planes, the injection being saved in the cube json) is matched too
 (`worker.prev_injection_in_cube` → `group.match_injection(extra=…)`, 2026-12-09): its events are flagged
@@ -270,6 +293,17 @@ Labelled `field_gain.glitch` iff >= 3 sources, |frac| >= 0.05, >= 5 sigma and pr
 saved raw cubes of 12-07/08 (`scratch/slowtrans/field_gain/`): 4/126 events (358, 454, 455, 456 - 456 also in the
 user's 'resolved source' class), 0/11 injections; at random times in the same chunks |frac| reaches 5 sigma in 1 % of
 windows. The outrigger tests cannot catch these (the outriggers see the same gain change).
+
+`elongated` (user decision 2026-12-12, live on h20 since the ~16:45 UTC deploy): `checks.elongation` =
+`group.event_elongation`, the second-moment axis ratio of the event's detection image (17×17 px) over the deep PSF's,
+computed for every event (image-only, so also for events without spectra) before the rank cap; > `reject.elongated.max`
+= 2.5 rejects. An unresolved transient cannot be elongated; a sidelobe spoke of a bright source is. On the DB at
+12-12 15:00: 549 injection events ≤ 1.94, pulsar events ≤ 1.54, user-labelled real / known_variable / artefact ≤ 1.72;
+16 of 28 user-labelled sidelobes, 2 of 8 rfi and 10 of 37 unreviewed at 2.5-5.1. Those 28 candidates (one event each)
+were deleted retroactively 16:45 (backup `slowtrans-20261212-pre-elongdelete.db` + `-files.tar.gz`; script
+`scratch/slowtrans/stokesv/del_elong_i.py` in the workspace). The visibility-S/N-only test that Stokes V uses
+(`weak_in_vis`, STOKES_V.md) was NOT adopted for I: it would add 1 sidelobe and 2 unreviewed beyond `elongated` and
+rejects PSR B1133+16 (vis S/N saturates at ~2 for a source variable outside the event; 4 of its 9 events < 3).
 
 Known sources that the tests must keep (user decisions): planets / the Moon within `search.planet_annotate_arcmin`
 (5′, `group.planet_near`, 2026-12-07) and known pulsars within `search.pulsar_annotate_arcmin` (3′,

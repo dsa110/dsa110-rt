@@ -772,7 +772,7 @@ def test_run_drops_event_missing_in_visibilities(tmp_path, no_nvss, monkeypatch)
     rj = json.load(open(tmp_path / "rejected.json"))
     assert len(rj["events"]) == 1 and rj["events"][0]["checks"]["reasons"] == ["not_in_vis"]
     assert rj["events"][0]["injection"] and res["injection_recovered"] is False
-    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1, moving=0, not_in_outriggers=0, structured_field=0, rank=0) and res["n_events"] == 0
+    assert res["n_vetoed"] == 1 and res["rejected"] == dict(n=1, narrowband=0, not_in_vis=1, elongated=0, moving=0, not_in_outriggers=0, structured_field=0, rank=0) and res["n_events"] == 0
     assert rj["events"][0]["checks"].get("exempt") is None
 
 
@@ -1109,3 +1109,24 @@ def test_field_gain_needs_a_source_at_the_event_and_enough_field_sources():
     r = SP.field_gain_check(lc_src, app, lc_ev, 0.10, lc_rand, (10, 13), (6, 10), (13, 17), FG)
     assert r["tested"] and r["explain"] < 0.5 and not r["glitch"]
 
+
+
+def test_elongation_reject():
+    """'elongated' (user decision 2026-12-12): a sidelobe-like stripe is flagged, an unresolved blob is not; checks
+    are created for events without spectra; disabled / max None flags nothing."""
+    ec = SP.reject_cfg(None)["elongated"]
+    assert ec == dict(enabled=True, max=2.5)
+    assert SP.reject_cfg({"reject": {"elongated": {"max": 3.0}}})["elongated"] == dict(enabled=True, max=3.0)
+    n, T = 64, 6
+    cube = np.zeros((T, n, n), np.float32)
+    yy, xx = np.mgrid[:n, :n]
+    cube[2] += np.exp(-((xx - 30) ** 2 + (yy - 30) ** 2) / (2 * 1.5 ** 2))
+    cube[4] += np.exp(-((xx - 30) - 0.5 * (yy - 30)) ** 2 / (2 * 1.2 ** 2)) * np.exp(-((yy - 30) / 7.0) ** 2)
+    blob = dict(_y=30, _x=30, _w=1, _stat="sym", _t=2, checks=dict(tested=True, reasons=[], vis_snr=9.0))
+    spoke = dict(_y=30, _x=30, _w=1, _stat="sym", _t=4)
+    assert P.elongation_reject([blob, spoke], cube, None, ec) == 1
+    assert blob["checks"]["reasons"] == [] and blob["checks"]["elongation"] < 1.3 and blob["checks"]["tested"]
+    assert spoke["checks"]["reasons"] == ["elongated"] and spoke["checks"]["elongation"] > 2.5
+    s2 = dict(_y=30, _x=30, _w=1, _stat="sym", _t=4)
+    assert P.elongation_reject([s2], cube, None, dict(enabled=False, max=2.5)) == 0 and "checks" not in s2
+    assert P.elongation_reject([s2], cube, None, dict(enabled=True, max=None)) == 0

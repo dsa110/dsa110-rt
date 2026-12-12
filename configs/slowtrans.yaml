@@ -174,6 +174,9 @@ reject:                       # auto-reject (user decision 2026-12-07): events f
                               #   cands 402, 471, 332 were narrow-band (1.9-99) at 7.7-9.1 sigma; the 15 real events
                               #   of 12-07/08 (injections, B1133+16) are <= 0.71; 24 of 166 events would have been hit
     max_subbands: 3
+  elongated:                  # user decision 2026-12-12: detection-image axis ratio / PSF axis ratio > max = a sidelobe
+    enabled: true             #   spoke, not an unresolved source (549 injections <= 1.94, pulsars <= 1.54, labelled real /
+    max: 2.5                  #   known_variable / artefact <= 1.72; 16 of 28 labelled sidelobes 2.5-5.1). V: stokes_v.reject
   moving:                     # user decision 2026-12-07: events on a moving-source track are dropped (group.moving_events /
     enabled: true             #   find_tracks: >= min_n events within tol_arcmin of one constant-velocity line at >= 3
     min_n: 4                  #   distinct times, speed in v_deg_min deg/min; the previous chunk's events count as support).

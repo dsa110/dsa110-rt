@@ -332,7 +332,11 @@ def summarise(flux_true: np.ndarray, wsum: np.ndarray, freq: np.ndarray, span: t
 #     both injections, 0.45-0.7 for a flat spectrum; 2.0-4.8 for 38 satellite / band-edge RFI events. >= 2.0 needs
 #     the signal confined to ~3 of the 16 sub-bands; the window must also hold >= 10 sigma.
 #   not_in_outriggers (user request 2026-12-08): see outrigger_check.
+#   elongated (user decision 2026-12-12): detection-image axis ratio / PSF axis ratio (group.event_elongation) > max.
+#     549 injections in the DB <= 1.94, pulsars <= 1.54, user-labelled real / known_variable / artefact <= 1.72;
+#     16 of 28 user-labelled sidelobes 2.5-5.1 (an unresolved source cannot be elongated; a sidelobe spoke is).
 REJECT_DEFAULTS = dict(enabled=True,
+                       elongated=dict(enabled=True, max=2.5),
                        not_in_vis=dict(snr_max=3.0, flux_ratio_max=0.4),
                        narrowband=dict(ratio_min=1.8, snr_min=7.0, max_subbands=3),
                        moving=dict(enabled=True, min_n=4, tol_arcmin=6.0, v_deg_min=[0.05, 30.0], use_prev_chunk=True),
@@ -347,7 +351,7 @@ def reject_cfg(cfg: dict | None) -> dict:
     """configs/slowtrans.yaml `reject` merged over REJECT_DEFAULTS."""
     r = (cfg or {}).get("reject") or {}
     out = dict(enabled=bool(r.get("enabled", REJECT_DEFAULTS["enabled"])))
-    for k in ("not_in_vis", "narrowband", "moving", "not_in_outriggers", "structured_field"):
+    for k in ("not_in_vis", "narrowband", "moving", "not_in_outriggers", "structured_field", "elongated"):
         out[k] = dict(REJECT_DEFAULTS[k], **(r.get(k) or {}))
     return out
 
