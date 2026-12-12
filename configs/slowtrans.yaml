@@ -241,7 +241,7 @@ injection:
     r_max_deg: 2.5
 
 stokes_v:                     # Stokes V search (user request 2026-12-11; plan scratch/slowtrans/stokesv/STOKES_V_PLAN.md v2)
-  enabled: false              # feeder writes incoming/<stamp>/job_v.json; the h20 V workers process it
+  enabled: true               # (on since 2026-12-12 ~08:00 UTC) feeder writes incoming/<stamp>/job_v.json; the h20 V workers process it
   xpol_dir: /dataz/slowtrans/xpol         # <YYYY-MM-DD>/<UTC>_sbNN_xy.hdf5 (XY, YX; 48 ch) from dsart_slowtrans_xpull
   xpol_keep_hours: 24         # rolling buffer (user decision 2026-12-11)
   xpol_wait_s: 600            # a V job waits this long for its 16 cross-hand files
