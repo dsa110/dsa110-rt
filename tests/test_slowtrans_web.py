@@ -59,10 +59,12 @@ def _write_corr_chunk(corr: str, t: _dt.datetime, mtime: float, n_sb: int = 16) 
 
 
 def _bundle(env, stamp: _dt.datetime, events: list, status: str = "done", injection=None, bcal=BCAL,
-            bcal_dec=16.6, sigma=(1.2, 0.8, 0.6)) -> str:
+            bcal_dec=16.6, sigma=(1.2, 0.8, 0.6), stokes: str = "I") -> str:
+    """A fake h20 bundle, ingested. stokes='V': the V worker's <key>_V bundle (chunk.json + every event "stokes": "V",
+    "sign" from the event spec, default +1; event ids '<key>_<k>' as an I bundle's, namespaced by the ingest)."""
     st = iso(stamp)
     key = common.stamp_key(st)
-    bd = os.path.join(env.products, st[:10], key)
+    bd = os.path.join(env.products, st[:10], key + ("_V" if stokes == "V" else ""))
     os.makedirs(bd, exist_ok=True)
     evs = []
     for k, e in enumerate(events):
@@ -86,6 +88,8 @@ def _bundle(env, stamp: _dt.datetime, events: list, status: str = "done", inject
                     "nvss": {"name": "NVSS J000000+000000", "sep_arcmin": 12.0, "flux_mjy": 45.0},
                     "near_bright": e.get("near_bright"),
                     "vetoes": [], "injection": e.get("injection", False), "files": files})
+        if stokes == "V":
+            evs[-1].update(stokes="V", sign=e.get("sign", 1))
     cj = {"stamp": st, "key": key, "status": status, "error": None, "n_subbands": 16,
           "pointing": {"dec_deg": 16.25, "ra0_deg": 90.0, "dec0_deg": 16.2}, "bcal": bcal, "bcal_dec_deg": bcal_dec,
           "sun_sep_deg": 90.0, "flag_frac": 0.04, "fluxscale": {"value": 0.46},
@@ -93,6 +97,8 @@ def _bundle(env, stamp: _dt.datetime, events: list, status: str = "done", inject
           "sigma_true_centre_mjy": {"1": 2.5, "2": 1.8, "4": 1.35}, "n_detections": 2 * len(evs),
           "n_events": len(evs), "n_vetoed": 0, "injection": injection,
           "timings": {"total": 270.0}}
+    if stokes == "V":
+        cj.update(stokes="V", xyphase={"applied": True}, sigma_mjy={"1": 1.5, "2": 1.1, "4": 0.8, "8": 0.6})
     json.dump(cj, open(os.path.join(bd, "chunk.json"), "w"))
     json.dump(evs, open(os.path.join(bd, "events.json"), "w"))
     open(os.path.join(bd, "DONE"), "w").close()
@@ -489,3 +495,110 @@ def test_standalone_app_redirects_other_tabs(env):
     assert r.status_code == 302 and ":5778/pulsars" in r.headers["Location"]
     assert env.client.get("/").headers["Location"].endswith("/slowtrans")
     assert env.client.post("/nope", json={}).status_code == 404
+
+
+# ----------------------------------------------------------------------------------------------- Stokes V (2026-12-12)
+def _add_v(env):
+    """VA: V at A's position overlapping A in time (chunk 3, sign -1); VF: V at A's position a day later (+1);
+    VX: V 6' from B (outside the 2' association radius)."""
+    _bundle(env, env.stamps[3], [dict(ra=90.905, dec=16.261, snr=10.0, t_s=10.0, sign=-1),
+                                 dict(ra=120.1, dec=-5.5, snr=7.5, t_s=200.0)], stokes="V")
+    _bundle(env, env.t0 + _dt.timedelta(days=1), [dict(ra=90.9, dec=16.2602, snr=12.0, sign=1)], stokes="V")
+    with db.connect(env.db) as con:
+        v = {c["ra"]: c for c in db.rows(con, "SELECT * FROM candidate WHERE stokes='V'")}
+    return v[90.905]["id"], v[90.9]["id"], v[120.1]["id"], v
+
+
+def test_stokes_v_ingest_beside_i(env):
+    VA, VF, VX, v = _add_v(env)
+    with db.connect(env.db) as con:
+        a = db.get_candidate(con, env.A)
+        key3 = common.stamp_key(iso(env.stamps[3]))
+        ids = {r["event_id"]: r["stokes"] for r in db.rows(con, "SELECT event_id, stokes FROM event WHERE stamp=?",
+                                                             (iso(env.stamps[3]),))}
+        vrow = db.get_vchunk(con, iso(env.stamps[3]))
+        crow = db.get_chunk(con, iso(env.stamps[3]))
+    assert a["n_events"] == 2 and a["stokes"] == "I"                  # the V event at A did not join A
+    assert ids == {f"{key3}_0": "I", f"{key3}_V_0": "V", f"{key3}_V_1": "V"}
+    assert all(c["name"].startswith("SV") for c in v.values()) and v[90.905]["sign"] == -1 and v[90.9]["sign"] == 1
+    assert vrow["status"] == "done" and crow["status"] == "done" and crow["n_events"] == 1
+
+
+def test_stokes_v_list_filter_badges_and_associations(env):
+    VA, VF, VX, v = _add_v(env)
+    c = env.client
+
+    def ids(qs):
+        h = c.get("/slowtrans/search" + qs).get_data(as_text=True)
+        return {cid for cid in (env.A, env.B, env.C, env.D, VA, VF, VX) if f'data-cand="{cid}"' in h}, h
+
+    got, h = ids("")
+    assert got == {env.A, env.B, env.C, VA, VF, VX}                  # default: I and V
+    assert ids("?stokes=all")[0] == got
+    assert ids("?stokes=I")[0] == {env.A, env.B, env.C}
+    assert ids("?stokes=V")[0] == {VA, VF, VX}
+    assert ids("?stokes=v&w=26")[0] == {VA, VF, VX}                  # case-insensitive, combines with other filters
+    assert ids("?stokes=V&w=13")[0] == set()
+    assert ids("?stokes=V&snr_min=11")[0] == {VF}
+    # the V badge with the sign of V; I rows have none
+    assert 'class="st-lab stokesV"' in _row(h, VA) and ">V−<" in _row(h, VA) and ">V+<" in _row(h, VF)
+    assert "stokesV" not in _row(h, env.A).split("</td>")[1]
+    assert "other Stokes &le; 2&prime;" in h
+    # associations: A lists VA (same time) and VF (a day later); VA lists A; B has none (VX is 6' away)
+    ra = _row(h, env.A).split('class="st-earlier st-assoc"')[1]
+    assert f'href="/slowtrans/cand/{VA}"' in ra and f'href="/slowtrans/cand/{VF}"' in ra
+    assert ra.index(f"/cand/{VA}") < ra.index(f"/cand/{VF}")          # overlapping first
+    assert f"V− #{VA} same time" in ra and f"V+ #{VF} same time" not in ra and "st-sim" in ra
+    rva = _row(h, VA).split('class="st-earlier st-assoc"')[1]
+    assert f"I #{env.A} same time" in rva and f"#{VF}" not in rva     # the other Stokes only
+    assert "#" not in _row(h, env.B).split('class="st-earlier st-assoc"')[1].split("</td>")[0]
+    # "earlier within" stays within one Stokes: VF lists VA, not A
+    re_ = _row(h, VF).split('class="st-earlier"')[1].split("</td>")[0]
+    assert f"#{VA} " in re_ and f"#{env.A} " not in re_
+    # the filter form keeps the choice
+    assert '<option value="V" selected' in c.get("/slowtrans/search?stokes=V").get_data(as_text=True)
+
+
+def test_stokes_v_cand_page_review_nav_and_chunks(env):
+    from urllib.parse import quote
+    VA, VF, VX, v = _add_v(env)
+    c = env.client
+    h = c.get(f"/slowtrans/cand/{VA}").get_data(as_text=True)
+    assert v[90.905]["name"] in h and "V−" in h and "Stokes I candidates within 2&prime;" in h
+    assert f'href="/slowtrans/cand/{env.A}"' in h and "<b>overlapping</b>" in h
+    assert "Also seen at this position (Stokes V" in h
+    h = c.get(f"/slowtrans/cand/{env.A}").get_data(as_text=True)
+    assert "Stokes V candidates within 2&prime;" in h and f'href="/slowtrans/cand/{VA}"' in h
+    assert f'href="/slowtrans/cand/{VF}"' in h
+    assert c.get(f"/slowtrans/cand/{v[90.905]['name']}").status_code == 200        # by SV name
+    # review buttons work for V candidates
+    r = c.post(f"/slowtrans/cand/{VA}/label", json={"label": "rfi"})
+    assert r.status_code == 200 and r.get_json()["label"] == "rfi"
+    assert 'class="on">RFI' in _row(c.get("/slowtrans/search?stokes=V").get_data(as_text=True), VA)
+    # previous / next through the V list (newest first: VF, VX, VA), keeping the filter
+    q = quote("stokes=V", safe="")
+    h = c.get(f"/slowtrans/cand/{VX}?q={q}").get_data(as_text=True)
+    assert "2 of 3 in" in h and f'href="/slowtrans/cand/{VF}?q={q}"' in h and f'href="/slowtrans/cand/{VA}?q={q}"' in h
+    # products of a V event (namespaced id) are served from its V bundle
+    key3 = common.stamp_key(iso(env.stamps[3]))
+    assert c.get(f"/slowtrans/ev/{key3}_V_0/panels").status_code == 200
+    # chunk page: I and V events, the vchunk row, the V bundle; <key>_V is the same page
+    h = c.get(f"/slowtrans/chunk/{key3}").get_data(as_text=True)
+    assert "Stokes V (vchunk row)" in h and "Stokes V chunk.json" in h and f"{key3}_V_0" in h and "V done" in h
+    assert c.get(f"/slowtrans/chunk/{key3}_V").status_code == 200
+    h = c.get("/slowtrans/chunks").get_data(as_text=True)
+    assert "Stokes V</th>" in h and "V done" in h
+    # index cards: V badge and the I association in the meta table
+    h = c.get("/slowtrans").get_data(as_text=True)
+    assert 'class="st-lab stokesV"' in h and "Stokes I within 2&prime;" in h
+    day0 = _dt.datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    n_v = sum(1 for t in (env.stamps[3], env.t0 + _dt.timedelta(days=1)) if t >= day0)     # V chunks "today" (UTC)
+    tile = h.split("Chunks today (UTC)")[1].split('<div class="st-tile">')[0]
+    assert "Stokes V (disabled):" in tile and f'<span class="st-chip done">done {n_v}</span>' in tile
+
+
+def test_no_v_column_without_v(env):
+    h = env.client.get("/slowtrans/search").get_data(as_text=True)
+    assert "other Stokes" not in h and "stokesV" not in h.split("<tbody>")[1]
+    h = env.client.get("/slowtrans/chunks").get_data(as_text=True)
+    assert "Stokes V</th>" not in h

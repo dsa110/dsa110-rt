@@ -29,6 +29,7 @@
 <div class="card" id="ev-{{ e.event_id }}">
   <div style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;margin-bottom:6px">
     <h2 style="margin:0;font-size:15px">Event {{ e.event_id }}</h2>
+    {% if e.vbadge %}<span class="st-lab stokesV" title="{{ e.vtitle }}">{{ e.vbadge }}</span>{% endif %}
     <span>{{ e.utc }} &middot; S/N <b>{{ e.snr }}</b> &middot; {{ e.s_true }} mJy true ({{ e.s_app }} image) &middot; {{ e.window }} s {{ e.stat }} &middot; duration {{ e.duration }} s</span>
     {% if e.nvss %}<span class="st-ann">{{ e.nvss }}</span>{% endif %}
     {% if e.near_bright %}<span class="st-ann bright">{{ e.near_bright }}</span>{% endif %}
@@ -88,7 +89,27 @@
 </div>
 
 <div class="card">
-  <h3 style="margin-top:0">Also seen at this position (within 3&prime;, any time)</h3>
+  <h3 style="margin-top:0">Stokes {{ c.other_stokes }} candidates within {{ c.assoc_r }}&prime; (any time)</h3>
+  {% if c.assoc %}
+  <table class="st-t st-assoc-tab">
+    <thead><tr><th>name</th><th>Stokes</th><th>UTC (peak)</th><th class="num">&Delta;t</th><th>in time</th><th class="num">sep &prime;</th><th class="num">S/N</th><th class="num">s_true mJy</th><th>label</th><th>flags</th></tr></thead>
+    <tbody>
+    {% for a in c.assoc %}
+    <tr class="{{ 'sim' if a.overlap }}"><td class="mono"><a href="{{ a.url }}">{{ a.name }}</a></td>
+      <td>{% if a.stokes == 'V' %}<span class="st-lab stokesV">{{ a.badge }}</span>{% else %}I{% endif %}</td>
+      <td class="mono">{{ a.utc }}</td><td class="num">{{ a.dt }}</td>
+      <td>{% if a.overlap %}<b>overlapping</b> (same chunk or &le; 10 min){% else %}<span class="st-muted">no</span>{% endif %}</td>
+      <td class="num">{{ a.sep }}</td><td class="num">{{ a.snr }}</td><td class="num">{{ a.s_true }}</td>
+      <td><span class="st-lab {{ a.label }}">{{ a.label_text }}</span></td>
+      <td>{% if a.injection %}<span class="st-lab inj">injection</span>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="st-muted">no Stokes {{ c.other_stokes }} candidate within {{ c.assoc_r }}&prime;</div>{% endif %}
+</div>
+
+<div class="card">
+  <h3 style="margin-top:0">Also seen at this position (Stokes {{ c.stokes }}, within 3&prime;, any time)</h3>
   {% if also %}
   <table class="st-t">
     <thead><tr><th>name</th><th>UTC (peak)</th><th class="num">sep &prime;</th><th class="num">S/N</th><th class="num">s_true mJy</th><th>label</th><th>flags</th></tr></thead>
@@ -100,7 +121,7 @@
     {% endfor %}
     </tbody>
   </table>
-  {% else %}<div class="st-muted">no other candidate within 3&prime;</div>{% endif %}
+  {% else %}<div class="st-muted">no other candidate within 3&prime; (Stokes {{ c.stokes }})</div>{% endif %}
 </div>
 
 <div class="card">

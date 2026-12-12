@@ -12,7 +12,7 @@ Type=simple
 # process; 2 children x 12 threads. h20 also runs etcd (etcdv3.service) + InfluxDB + Grafana: they keep CPUs 0-3,20-23,
 # this unit runs niced, idle-IO, on the CPUs below. Writes only /dataz/slowtrans.
 WorkingDirectory=/dataz/slowtrans/tmp
-ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.slowtrans.worker --workers 2
+ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.slowtrans.worker
 Environment=PYTHONPATH=/home/ubuntu/proj/slowtrans-rt/src
 Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/proj/slowtrans-rt/configs/slowtrans.yaml
 Environment=DSART_SLOWTRANS_NVSS_DIR=/dataz/slowtrans/nvss

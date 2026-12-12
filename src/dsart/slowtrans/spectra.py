@@ -12,6 +12,9 @@ WEIGHT) where not flagged. This is the dirty-image value at the position, per ch
 the residual cube: apparent flux in image units. (Natural weighting is ~4x noisier here: the dense core
 up-weights short baselines and their large-scale residual structure.)
 
+stokes="V" (the Stokes V search, vproducts): one visibility V = -i (XY - YX) / 2 per row and channel of a 4-pol MS
+(dsart.slowtrans.xyphase conventions), weight = the mean of the two hands' weights (0 if either is flagged).
+
 Sign: scratch/slowtrans/inject_corr.py ADDS a source as S exp(+2 pi i (ul + vm + w(n-1)) / lambda) and wsclean
 images it at that position (verified 2026-12-07 on a real chunk MS, see tests/test_slowtrans_detect.py and the
 detect-agent report), so recovery needs the conjugate phasor: PHASE_SIGN = -1.
@@ -40,9 +43,10 @@ def lmn(ra_deg, dec_deg, ra0_rad, dec0_rad):
 class MSReader:
     """Row-block access to one MS by integration index (rows of one integration must be contiguous)."""
 
-    def __init__(self, path: str, data_column: str = "DATA"):
+    def __init__(self, path: str, data_column: str = "DATA", stokes: str = "I"):
         from casacore.tables import table
         self.path = path
+        self.stokes = str(stokes or "I").upper()
         self.t = table(path, ack=False)
         cols = self.t.colnames()
         if data_column == "auto":            # after self-cal the residual is CORRECTED_DATA - MODEL_DATA
@@ -65,6 +69,10 @@ class MSReader:
         # Stokes I from the parallel hands: XX,YY (9,12) or RR,LL (5,8); else all correlations
         par = [i for i, c in enumerate(ct) if c in (5, 8, 9, 12)]
         self.pols = par if par else list(range(len(ct)))
+        if self.stokes == "V":           # Stokes V search (vproducts): V = -i (XY - YX) / 2 from the cross-hands
+            if 10 not in ct or 11 not in ct:
+                raise ValueError(f"{path}: no XY/YX correlations (CORR_TYPE {ct}) for Stokes V")
+            self.pols = [ct.index(10), ct.index(11)]
 
         self.briggs = None                                    # (grid, f2, cell_lambda, npix) after set_briggs
 
@@ -126,6 +134,12 @@ class MSReader:
             idx = self._cells(uvw, cell, npix)
             iw = np.where(idx >= 0, 1.0 / (1.0 + grid[np.maximum(idx, 0)] * f2), 0.0).astype(np.float32)
             W = W * iw[..., None]
+        if self.stokes == "V":           # one V visibility per (row, channel), weight = mean of the two hands
+            Wv = 0.5 * W.sum(-1)
+            Wv = np.where((W > 0).all(-1), Wv, np.float32(0.0))
+            Dv = -0.5j * (D[..., p[0]] - D[..., p[1]])
+            Dv[~np.isfinite(Dv)] = 0
+            return (Dv * Wv).astype(np.complex64), Wv, uvw
         D = D[..., p]
         D[~np.isfinite(D)] = 0
         R = (D * W).sum(-1).astype(np.complex64)
@@ -156,7 +170,7 @@ def rotate_sum(R: np.ndarray, uvw: np.ndarray, freq: np.ndarray, l, m, n, sign: 
 
 
 def residual_spectra(ms_path: str, data_column: str, radec: list[tuple], time_idx: list[int],
-                     n_threads: int = 12, sign: float = PHASE_SIGN, briggs: dict | None = None) -> dict:
+                     n_threads: int = 12, sign: float = PHASE_SIGN, briggs: dict | None = None, stokes: str = "I") -> dict:
     """Phase-rotated residual flux per (target, integration, channel) for integrations time_idx of one MS.
 
     briggs: {robust, npix, scale_arcsec} (the residual images' weighting) or None for natural weighting.
@@ -165,7 +179,7 @@ def residual_spectra(ms_path: str, data_column: str, radec: list[tuple], time_id
     import numexpr as ne
     ne.set_num_threads(max(1, int(n_threads)))
     t0 = time.time()
-    rd = MSReader(ms_path, data_column)
+    rd = MSReader(ms_path, data_column, stokes=stokes)
     try:
         if briggs:
             rd.set_briggs(float(briggs.get("robust", 0.0)), int(briggs.get("npix", 1200)),
@@ -194,7 +208,7 @@ def residual_spectra(ms_path: str, data_column: str, radec: list[tuple], time_id
 
 
 def cube_spectra(plane_src, ms_paths: dict, data_column: str, radec: list[tuple], n_threads: int = 12,
-                 briggs: dict | None = None) -> dict:
+                 briggs: dict | None = None, stokes: str = "I") -> dict:
     """residual_spectra over the planes of the combined cube. plane_src[i] = (which, time index in that MS);
     ms_paths = {"this": path, "prev": path|None}; data_column: str (this chunk's; the previous chunk's MS then uses
     CORRECTED_DATA if present, else DATA) or {"this": col, "prev": col}. Returns flux (K, T, nch), wsum (T, nch), freq, mjd (T,),
@@ -213,7 +227,8 @@ def cube_spectra(plane_src, ms_paths: dict, data_column: str, radec: list[tuple]
             continue
         col = data_column.get(which, "auto") if isinstance(data_column, dict) else \
             (data_column if which == "this" else "auto")
-        r = residual_spectra(path, col, radec, [int(plane_src[i][1]) for i in idx], n_threads, briggs=briggs)
+        r = residual_spectra(path, col, radec, [int(plane_src[i][1]) for i in idx], n_threads, briggs=briggs,
+                             stokes=stokes)
         if flux is None:
             freq = r["freq"]
             flux = np.full((len(radec), T, freq.size), np.nan)

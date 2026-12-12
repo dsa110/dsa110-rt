@@ -1,0 +1,45 @@
+[Unit]
+Description=DSA-110 slow-transient Stokes V worker (h20: 4-pol chunk MS -> V image per integration -> signed detect/products)
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/docs/slowtrans/DESIGN.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# systemd --user unit on h20 (Linger=yes), next to dsart_slowtrans_worker (Stokes I). Installed by
+# tools/ops/slowtrans_deploy_h20.sh (run from h23), which rsyncs src/ + configs/ to /home/ubuntu/proj/slowtrans-rt and
+# rewrites CPUAffinity from configs/slowtrans.yaml h20.cpu_affinity. One supervisor claims incoming/<key>/job_v.json
+# (renamed job_v.claimed.<host>.<pid>; the I job.json is never touched), hard-links the chunk's production and
+# cross-hand files into work/<key>_V/ and runs each chunk in a child process; stokes_v.n_workers children x
+# stokes_v.threads_per_worker threads. Writes only /dataz/slowtrans/{work,cubes,out}/*_V and state/vworkers.json;
+# applies the retention.* settings to those *_V paths only. Idles (no jobs) while stokes_v.enabled is false.
+WorkingDirectory=/dataz/slowtrans/tmp
+ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.slowtrans.vworker
+Environment=PYTHONPATH=/home/ubuntu/proj/slowtrans-rt/src
+Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/proj/slowtrans-rt/configs/slowtrans.yaml
+Environment=DSART_SLOWTRANS_NVSS_DIR=/dataz/slowtrans/nvss
+Environment=PATH=/home/ubuntu/anaconda3/envs/casa38/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=MKL_INTERFACE_LAYER=GNU,LP64
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=12
+Environment=MKL_NUM_THREADS=12
+Environment=OPENBLAS_NUM_THREADS=12
+Environment=NUMEXPR_MAX_THREADS=12
+Environment=MPLBACKEND=Agg
+# Nice 15 vs the I workers' 10: V shares the 32 CPUs with the 3 I slots and must never slow the I search.
+Nice=15
+CPUAffinity=10-19 30-39 4-9 24-29
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=30
+# SIGTERM to the supervisor only; it terminates the chunk process groups (their claims are re-queued at the next
+# start); anything left is SIGKILLed after the timeout.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=60
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsart_slowtrans_vworker
+
+[Install]
+WantedBy=default.target

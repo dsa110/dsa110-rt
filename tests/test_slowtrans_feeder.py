@@ -113,6 +113,7 @@ def env(tmp_path, monkeypatch):
                       products=str(root / "products"), templates=str(root / "templates"), cal_dir=str(tmp_path / "cal"))
     cfg["injection"] = dict(cfg["injection"], enabled=True, every_n_chunks=3)
     cfg["injection"].pop("campaign", None)          # the live campaign window would inject into every chunk
+    cfg["stokes_v"] = dict(cfg.get("stokes_v") or {}, enabled=False)     # V tests switch it on themselves
     con = db.connect(cfg["h23"]["db"])
     fd = Feeder(cfg, con)
     fake = FakeH20(tmp_path / "h20")
@@ -467,3 +468,290 @@ def test_stale_chunk_is_skipped_lag(env):
     _start(env, minutes_ago=60)                       # Start 60 min ago, feeder was not running
     env.fd.poll()
     assert _status(env.con, old) == "skipped_lag" and _status(env.con, new) == "sent"
+
+
+# ----------------------------------------------------------------------------------------------- Stokes V (2026-12-12)
+def _vjobs(env):
+    """(index, script, job dict) of the job_v.json writes, in order."""
+    return [(i, scr, json.loads(inp)) for i, (scr, inp) in enumerate(env.fake.sshs) if inp and "job_v.json" in scr]
+
+
+def _ijobs(env):
+    return [(i, scr, json.loads(inp)) for i, (scr, inp) in enumerate(env.fake.sshs) if inp and "job_v.json" not in scr]
+
+
+def test_v_disabled_sends_no_v_job(env):
+    now = time.time()
+    stamps = [make_chunk(env.corr, now - CHUNK_S * k - 90)[0] for k in (2, 1)]
+    _start(env)
+    env.fd.poll()
+    assert [_status(env.con, s) for s in stamps] == ["sent", "sent"]
+    assert not any("job_v" in scr for scr, _ in env.fake.sshs)
+    assert db.rows(env.con, "SELECT * FROM vchunk") == []
+    hb = db.get_control(env.con, "feeder")
+    assert hb["stokes_v"] is False
+
+
+def test_v_job_written_after_job_json(env):
+    env.cfg["stokes_v"]["enabled"] = True
+    now = time.time()
+    stamps = [make_chunk(env.corr, now - CHUNK_S * k - 90)[0] for k in (3, 2, 1)]
+    _start(env)
+    env.fd.poll()
+    ij, vj = _ijobs(env), _vjobs(env)
+    assert [j["stamp"] for _, _, j in ij] == stamps and [j["stamp"] for _, _, j in vj] == stamps
+    for (ii, iscr, i), (vi, vscr, v) in zip(ij, vj):
+        assert vi > ii                                               # job_v.json strictly after job.json
+        assert v == dict(i, stokes="V") and "stokes" not in i        # the job content + "stokes": "V"
+        assert f"/incoming/{i['key']}" in vscr and ".job_v.json.tmp" in vscr and "mv .job_v.json.tmp job_v.json" in vscr
+        assert "job_v.claimed" in vscr                               # never re-queued once claimed
+    for s in stamps:
+        r = db.get_vchunk(env.con, s)
+        assert r["status"] == "sent" and r["sent_utc"] and _status(env.con, s) == "sent"
+    assert db.get_control(env.con, "feeder")["stokes_v"] is True
+    n = len(env.fake.sshs)
+    env.fd.poll()                                                    # idempotent
+    assert len(env.fake.sshs) == n
+
+
+def test_v_job_not_sent_for_skipped_chunk(env):
+    env.cfg["stokes_v"]["enabled"] = True
+    now = time.time()
+    a, _ = make_chunk(env.corr, now - CHUNK_S - 90)
+    env.etcd["dec_deg"] = DEC + 2.0                                  # -> skipped_slew (like A-team / Sun skips)
+    _start(env)
+    env.fd.poll()
+    assert _status(env.con, a) == "skipped_slew"
+    assert env.fake.sshs == [] and db.get_vchunk(env.con, a) is None
+
+
+def test_v_job_failure_never_fails_the_i_send(env):
+    env.cfg["stokes_v"]["enabled"] = True
+    real = env.fake.ssh
+
+    def ssh(script, input=None, timeout=0, check=True):
+        if "job_v.json" in script:
+            raise RuntimeError("ssh fakeh20 rc=255: boom")
+        return real(script, input=input, timeout=timeout, check=check)
+    env.fake.ssh = ssh
+    s, _ = make_chunk(env.corr, time.time() - CHUNK_S - 90)
+    _start(env)
+    env.fd.poll()
+    assert _status(env.con, s) == "sent"
+    r = db.get_vchunk(env.con, s)
+    assert r["status"] == "failed_send" and "boom" in r["detail"]
+    assert "send V job" in db.get_control(env.con, "feeder")["last_error"]
+
+
+def _mk_bundle(mirror, date, key, stamp, events, stokes=None, status="done"):
+    b = Path(mirror) / "out" / date / key
+    b.mkdir(parents=True)
+    cj = {"stamp": stamp, "key": key.split("_")[0], "status": status, "n_subbands": 16,
+          "sigma_mjy": {"1": 1.2, "2": 0.8, "4": 0.6}, "timings": {"total": 270},
+          "pointing": {"dec_deg": 16.25, "ra0_deg": 91.2, "dec0_deg": 16.21}, "n_detections": 3, "n_events": len(events)}
+    if stokes == "V":
+        cj.update(stokes="V", xyphase={"applied": True, "file": "xyphase_2026-12-06.json"},
+                  sigma_mjy={"1": 1.5, "2": 1.1, "4": 0.8, "8": 0.6})
+    json.dump(cj, open(b / "chunk.json", "w"))
+    json.dump(events, open(b / "events.json", "w"))
+    (b / "DONE").write_text("")
+    return b
+
+
+def _ev(key, stamp, k, ra=90.9, dec=16.26, snr=14.2, **kw):
+    e = {"event_id": f"{key}_{k}", "stamp": stamp, "name": "ST261207_060412_J0603+1615",
+         "utc_peak": "2026-12-07T06:04:12", "utc_start": "2026-12-07T06:03:50", "utc_end": "2026-12-07T06:04:40",
+         "ra": ra, "dec": dec, "snr": snr, "windows_fired": [25.8], "vetoes": []}
+    e.update(kw)
+    return e
+
+
+def test_pull_back_v_bundle_before_and_after_the_i_bundle(env):
+    """A V bundle <key>_V is ingested on its own vchunk row, before or after the I bundle; its events never collide
+    with the I events of the same chunk (same index k) and never join I candidates."""
+    key, stamp, date = "2026-12-07T060152", "2026-12-07T06:01:52", "2026-12-07"
+    db.upsert_chunk(env.con, stamp, status="sent")
+    # V bundle first; the V worker reuses the I-style id '<key>_0' (namespaced on ingest), sign -1, snr = |S/N|
+    _mk_bundle(env.fake.mirror, date, key + "_V", stamp,
+               [_ev(key, stamp, 0, snr=9.5, stokes="V", sign=-1, windows_fired=[103.1])], stokes="V")
+    env.fake.snap["done"] = {key + "_V": date}
+    env.fd.poll()
+    assert db.get_vchunk(env.con, stamp) is None and db.rows(env.con, "SELECT * FROM event") == []   # not sent: skipped
+    db.upsert_vchunk(env.con, stamp, status="sent")
+    env.fd.ingested.clear()
+    env.fd.poll()
+    v = db.get_vchunk(env.con, stamp)
+    assert v["status"] == "done" and abs(v["sigma103"] - 0.6) < 1e-9 and v["xyphase_applied"] == 1
+    assert v["bundle_dir"].endswith(f"/{date}/{key}_V") and json.loads(v["chunk_json"])["stokes"] == "V"
+    assert _status(env.con, stamp) == "sent"                         # the I chunk row is untouched
+    evs = db.rows(env.con, "SELECT * FROM event")
+    assert [(e["event_id"], e["stokes"], e["sign"]) for e in evs] == [(f"{key}_V_0", "V", -1)]
+    assert json.loads(evs[0]["event_json"])["worker_event_id"] == f"{key}_0"
+    assert (Path(env.cfg["h23"]["products"]) / date / (key + "_V") / ".ingested").exists()
+    # then the I bundle with an event at the same position, time and index
+    _mk_bundle(env.fake.mirror, date, key, stamp, [_ev(key, stamp, 0, snr=14.2)])
+    env.fake.snap["done"] = {key: date, key + "_V": date}
+    env.fd.poll()
+    assert _status(env.con, stamp) == "done" and db.get_vchunk(env.con, stamp)["status"] == "done"
+    cands = {c["stokes"]: c for c in db.rows(env.con, "SELECT * FROM candidate")}
+    assert set(cands) == {"I", "V"}
+    assert cands["I"]["name"] == "ST261207_060412_J0603+1615" and cands["V"]["name"] == "SV261207_060412_J0603+1615"
+    assert cands["V"]["sign"] == -1 and cands["I"]["sign"] is None and cands["V"]["w103"] == 1
+    assert cands["I"]["n_events"] == 1 and cands["V"]["n_events"] == 1
+    n = len(env.fake.rsyncs)
+    env.fd.poll()
+    assert len(env.fake.rsyncs) == n                                 # neither pulled again
+
+
+def test_ingest_v_grouping_and_names(tmp_path):
+    con = db.connect(str(tmp_path / "x.sqlite"))
+    key, stamp = "2026-12-07T060152", "2026-12-07T06:01:52"
+    bi, bv = tmp_path / key, tmp_path / (key + "_V")
+    for b in (bi, bv):
+        b.mkdir()
+        (b / "events.json").write_text("[]")
+    json.dump({"stamp": stamp, "status": "done"}, open(bi / "chunk.json", "w"))
+    json.dump({"stamp": stamp, "status": "done", "stokes": "V"}, open(bv / "chunk.json", "w"))
+    db.ingest_bundle(con, str(bi))
+    db.ingest_bundle(con, str(bv))
+    assert db.get_chunk(con, stamp)["status"] == "done" and db.get_vchunk(con, stamp)["status"] == "done"
+    # same position and time: I and V never merge; two V events of opposite sign group into one V candidate
+    ci = db.ingest_event(con, _ev(key, stamp, 0), str(bi))
+    cv = db.ingest_event(con, _ev(key, stamp, 0, snr=8.0, sign=1), str(bv), stokes="V")
+    cv2 = db.ingest_event(con, _ev(key, stamp, "V_1", snr=-11.0, sign="-", ra=90.905), str(bv), stokes="V")
+    assert ci != cv and cv == cv2
+    c = db.get_candidate(con, cv)
+    assert c["stokes"] == "V" and c["n_events"] == 2 and c["snr"] == 11.0 and c["sign"] == -1
+    assert c["name"].startswith("SV") and db.get_candidate(con, ci)["name"].startswith("ST")
+    assert {e["event_id"] for e in db.events_of(con, cv)} == {f"{key}_V_0", f"{key}_V_1"}
+    # idempotent (namespaced id), and also_seen / search stay within one Stokes
+    assert db.ingest_event(con, _ev(key, stamp, 0, snr=8.0, sign=1), str(bv), stokes="V") == cv
+    assert [x["id"] for x in db.also_seen(con, db.get_candidate(con, ci))] == []
+    assert {x["id"] for x in db.search_candidates(con, stokes="V")} == {cv}
+    assert {x["id"] for x in db.search_candidates(con, stokes="I")} == {ci}
+    assert {x["id"] for x in db.search_candidates(con)} == {ci, cv}
+    a = db.stokes_associations(con, [db.get_candidate(con, ci), db.get_candidate(con, cv)], 2.0)
+    assert [h["id"] for h in a[ci]] == [cv] and a[ci][0]["overlap"] and [h["id"] for h in a[cv]] == [ci]
+    # a <key>_V bundle claiming Stokes I is refused (it must never overwrite the I chunk row); unknown Stokes too
+    json.dump({"stamp": stamp, "status": "done", "stokes": "I"}, open(bv / "chunk.json", "w"))
+    with pytest.raises(ValueError):
+        db.ingest_bundle(con, str(bv))
+    with pytest.raises(ValueError):
+        db.norm_stokes("Q")
+    assert db.v_event_id(f"{key}_3") == f"{key}_V_3" and db.v_event_id(f"{key}_V_3") == f"{key}_V_3"
+
+
+# the schema as deployed before 2026-12-12 (no stokes / sign / w103, no vchunk)
+OLD_SCHEMA = """
+CREATE TABLE chunk (stamp TEXT PRIMARY KEY, status TEXT NOT NULL, detail TEXT, n_subbands INTEGER, dec_pointing REAL,
+    ra0 REAL, dec0 REAL, sun_sep_deg REAL, bcal TEXT, bcal_dec REAL, fluxscale REAL, sigma13 REAL, sigma26 REAL,
+    sigma52 REAL, flag_frac REAL, n_det INTEGER, n_events INTEGER, n_vetoed INTEGER, t_proc_s REAL, injection TEXT,
+    inj_recovered INTEGER, bundle_dir TEXT, chunk_json TEXT, updated_utc TEXT);
+CREATE TABLE candidate (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, best_event TEXT, utc_peak TEXT,
+    utc_first TEXT, utc_last TEXT, ra REAL, dec REAL, snr REAL, s_true_mjy REAL, s_app_mjy REAL, duration_s REAL,
+    window_s REAL, w13 INTEGER DEFAULT 0, w26 INTEGER DEFAULT 0, w52 INTEGER DEFAULT 0, n_events INTEGER DEFAULT 0,
+    stamps TEXT, vetoed INTEGER DEFAULT 0, vetoes TEXT, injection INTEGER DEFAULT 0, label TEXT DEFAULT 'unreviewed',
+    note TEXT DEFAULT '', label_utc TEXT, note_utc TEXT, created_utc TEXT, updated_utc TEXT);
+CREATE INDEX cand_peak ON candidate(utc_peak);
+CREATE INDEX cand_dec ON candidate(dec);
+CREATE TABLE event (event_id TEXT PRIMARY KEY, cand_id INTEGER REFERENCES candidate(id), stamp TEXT, name TEXT,
+    utc_peak TEXT, utc_start TEXT, utc_end TEXT, ra REAL, dec REAL, r_deg REAL, pb REAL, snr REAL, s_app_mjy REAL,
+    s_true_mjy REAL, duration_s REAL, window_s REAL, stat TEXT, windows TEXT, vetoes TEXT, injection INTEGER DEFAULT 0,
+    bundle_dir TEXT, event_json TEXT);
+CREATE INDEX ev_cand ON event(cand_id);
+CREATE TABLE label_log (id INTEGER PRIMARY KEY AUTOINCREMENT, cand_id INTEGER, utc TEXT, field TEXT, value TEXT, remote TEXT);
+CREATE TABLE save (id INTEGER PRIMARY KEY AUTOINCREMENT, cand_id INTEGER, name TEXT, requested_utc TEXT, status TEXT,
+    stamps TEXT, n_files INTEGER, bytes INTEGER, target_dir TEXT, error TEXT, unsaved_utc TEXT);
+CREATE TABLE control (key TEXT PRIMARY KEY, value TEXT, utc TEXT);
+"""
+
+
+def _old_db(path):
+    import sqlite3
+    c = sqlite3.connect(path)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript(OLD_SCHEMA)
+    with c:
+        c.execute("INSERT INTO candidate(name, utc_peak, utc_first, utc_last, ra, dec, snr, stamps, label) "
+                  "VALUES('ST261207_060412_J0603+1615', '2026-12-07T06:04:12', '2026-12-07T06:03:50', "
+                  "'2026-12-07T06:04:40', 90.9, 16.26, 14.2, '[\"2026-12-07T06:01:52\"]', 'real')")
+        c.execute("INSERT INTO event(event_id, cand_id, stamp, utc_peak, utc_start, utc_end, ra, dec, snr, windows, "
+                  "vetoes) VALUES('2026-12-07T060152_0', 1, '2026-12-07T06:01:52', '2026-12-07T06:04:12', "
+                  "'2026-12-07T06:03:50', '2026-12-07T06:04:40', 90.9, 16.26, 14.2, '[25.8]', '[]')")
+        c.execute("INSERT INTO chunk(stamp, status) VALUES('2026-12-07T06:01:52', 'done')")
+    c.close()
+
+
+def test_migration_of_a_pre_stokes_db(tmp_path):
+    p = str(tmp_path / "old.sqlite")
+    _old_db(p)
+    con = db.connect(p)                                              # migrates
+    assert {"stokes", "sign", "w103"} <= db._cols(con, "candidate") and {"stokes", "sign"} <= db._cols(con, "event")
+    assert db.migrate(con) == []                                     # idempotent
+    c = db.rows(con, "SELECT * FROM candidate")
+    e = db.rows(con, "SELECT * FROM event")
+    assert len(c) == 1 and c[0]["stokes"] == "I" and c[0]["sign"] is None and c[0]["w103"] == 0 and c[0]["label"] == "real"
+    assert len(e) == 1 and e[0]["stokes"] == "I"
+    assert db.rows(con, "SELECT * FROM vchunk") == [] and db.get_chunk(con, "2026-12-07T06:01:52")["status"] == "done"
+    # a new I event at the same place joins the old (now Stokes I) candidate; a V one does not
+    key, stamp = "2026-12-07T060152", "2026-12-07T06:01:52"
+    assert db.ingest_event(con, _ev(key, stamp, 1, snr=9.0), str(tmp_path)) == 1
+    assert db.ingest_event(con, _ev(key, stamp, 1, snr=9.0, sign=1), str(tmp_path), stokes="V") != 1
+    # pre-migration writers keep working on the migrated DB: an insert that does not name the new columns gets 'I'
+    with con:
+        con.execute("INSERT INTO candidate(name, created_utc) VALUES('ST_old_writer', 'x')")
+    assert db.rows(con, "SELECT stokes FROM candidate WHERE name='ST_old_writer'")[0]["stokes"] == "I"
+
+
+def test_migration_concurrent_connects(tmp_path):
+    """Feeder and both web units may open the not-yet-migrated DB at the same moment: exactly one adds the columns."""
+    import threading
+    p = str(tmp_path / "old.sqlite")
+    _old_db(p)
+    bar, errs = threading.Barrier(6), []
+
+    def go():
+        try:
+            bar.wait()
+            db.connect(p).close()
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+    th = [threading.Thread(target=go) for _ in range(6)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    assert errs == []
+    con = db.connect(p)
+    assert db.migrate(con) == [] and db.rows(con, "SELECT stokes FROM candidate")[0]["stokes"] == "I"
+
+
+def test_snapshot_reports_v_jobs_and_bundles(tmp_path, monkeypatch):
+    """The real snapshot shell script (run locally in bash instead of over ssh) reports job_v.json / its claim and
+    <key>_V DONE bundles, without changing the I job states."""
+    import subprocess
+    root = tmp_path / "h20"
+    cfg = {"h20": {"host": "local", **{k: str(root / k) for k in ("incoming", "out", "templates", "cal", "state")},
+                   "root": str(root)}}
+    now = time.time()
+    k1, k2, k3 = (common.stamp_key(_iso(now - x)) for x in (900, 600, 300))
+    for k, files in ((k1, ["job.claimed.lxd110h20.123", "job_v.claimed.lxd110h20.456"]), (k2, ["job.json", "job_v.json"]),
+                     (k3, ["job.claimed.lxd110h20.123"])):
+        (root / "incoming" / k).mkdir(parents=True)
+        for f in files:
+            (root / "incoming" / k / f).write_text("{}")
+    date = k1[:10]
+    for b in (k1, k1 + "_V"):
+        (root / "out" / date / b).mkdir(parents=True)
+        (root / "out" / date / b / "DONE").write_text("")
+    for d in ("templates", "cal", "state"):
+        (root / d).mkdir()
+    h = feeder.H20(cfg)
+    monkeypatch.setattr(h, "ssh", lambda script, input=None, timeout=0, check=True: subprocess.run(
+        ["bash", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True))
+    snap = h.snapshot()
+    assert snap["incoming"] == {k1: "claimed", k2: "job", k3: "claimed"}
+    assert snap["vincoming"] == {k1: "vclaimed", k2: "vjob", k3: "-"}
+    assert snap["done"] == {k1: date, k1 + "_V": date}
+    assert feeder.h20_queue(snap, now, 2.0) == sorted([k2, k3])      # I queue unchanged by the V files
+    assert feeder.h20_vqueue(snap, now, 2.0) == [k2]                 # k1's V bundle is DONE, k3 has no V job

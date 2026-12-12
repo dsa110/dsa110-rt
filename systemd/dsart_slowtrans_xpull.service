@@ -1,0 +1,28 @@
+[Unit]
+Description=DSA-110 Stokes V: pull the corr nodes' cross-hand files to h20 (rolling buffer)
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/docs/slowtrans/DESIGN.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# systemd --user unit on h20, installed by tools/ops/slowtrans_deploy_h20.sh. rsync (ssh as ubuntu, h20's key is in
+# the corr nodes' authorized_keys since 2026-12-12) of /home/ubuntu/data/xpol/*_xy.hdf5 from the 16 corr nodes with
+# --remove-source-files into /dataz/slowtrans/xpol/<date>/; deletes files older than stokes_v.xpol_keep_hours.
+WorkingDirectory=/dataz/slowtrans/tmp
+ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.slowtrans.xpull
+Environment=PYTHONPATH=/home/ubuntu/proj/slowtrans-rt/src
+Environment=DSART_SLOWTRANS_CONFIG=/home/ubuntu/proj/slowtrans-rt/configs/slowtrans.yaml
+Environment=PATH=/home/ubuntu/anaconda3/envs/casa38/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+Restart=always
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsart_slowtrans_xpull
+
+[Install]
+WantedBy=default.target

@@ -7,12 +7,13 @@ dsa_monitor (``app.register_blueprint(slowtrans_pages.bp)``). Needs ``dsart.slow
 Routes
   GET  /slowtrans                        status bar + Start/Stop + the latest 10 candidates as cards
                                          (?inj=1 includes the hourly synthetic injections)
-  GET  /slowtrans/search                 filter: from/to (UTC), snr_min/snr_max, w=13|26|52 (repeat), ra/dec
-                                         (sexagesimal or deg) + radius (arcmin), label (repeat), inj, sort
+  GET  /slowtrans/search                 filter: from/to (UTC), snr_min/snr_max, w=13|26|52|103 (repeat), ra/dec
+                                         (sexagesimal or deg) + radius (arcmin), label (repeat), inj, sort,
+                                         stokes=I|V|all (default all)
   GET  /slowtrans/cand/<id or name>      full card, every event with its products, label/note history,
                                          also seen at this position, chunk links
   GET  /slowtrans/chunks                 last ~200 chunks (?n=, ?status=)
-  GET  /slowtrans/chunk/<stamp|key>      one chunk: DB row, chunk.json, its events
+  GET  /slowtrans/chunk/<stamp|key>      one chunk: DB row, chunk.json, its events (I and V; <key>_V = the same page)
   GET  /slowtrans/ev/<event_id>/<kind>   a product of an event (panels | lc | sblc | spec | npz ...), from the
                                          event's bundle dir (or its saved copy); only under h23.products/saved
   GET  /slowtrans/file/<products|saved>/<path>  any product file under those roots (path-traversal safe)
@@ -31,6 +32,11 @@ older events get it too) and "track" (the event is one of >= 4 events of its chu
 line: satellites and their grating-lobe ghosts; group.find_tracks, computed here) and "planet" (the Moon / a planet
 within 5′: planets are kept and labelled, user decision 2026-12-07; group.planet_near, computed here for older
 events) are shown so the user can judge variable known sources and bright-source residuals. Only test injections (candidate.injection=1) are hidden by default.
+
+Stokes V (2026-12-12): V candidates (stokes='V', names SV...) are listed with the I ones (filter stokes=I|V), with a
+V badge and the sign of V (S/N is |V|/sigma). Every candidate lists the OTHER-Stokes candidates within
+stokes_v.assoc_r_arcmin (2') at any time, those overlapping in time (same chunk or within 10 min) first and marked
+(db.stokes_associations); "earlier within" and "also seen" stay within one Stokes.
 
 POSTs require a JSON body (a cross-site HTML form cannot send one without a CORS preflight). The DB is opened per
 request (WAL; every write is one short transaction).
@@ -69,7 +75,10 @@ IMG_KINDS = (("panels", "cutouts"), ("lc", "light curve"), ("sblc", "16 sub-band
 SERVE_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".json": "application/json",
              ".npz": "application/octet-stream", ".txt": "text/plain", ".log": "text/plain", ".csv": "text/csv",
              ".pdf": "application/pdf"}
-WINDOWS = (13, 26, 52)
+WINDOWS = (13, 26, 52, 103)                 # 103 s = 8 integrations (Stokes V only for now)
+WKEYS = tuple(f"w{w}" for w in WINDOWS)
+STOKES_CHOICES = (("all", "I + V"), ("I", "Stokes I"), ("V", "Stokes V"))
+ASSOC_OVERLAP_S = 600.0                     # "overlapping in time": same chunk or within 10 min
 _CFG: dict = {}
 
 
@@ -203,6 +212,62 @@ def hhmm(utc: Optional[str]) -> str:
         return ""
 
 
+def stokes_badge(stokes: Any, sign: Any = None, signs: Any = None) -> Optional[str]:
+    """'V+' / 'V−' / 'V±' (events of both signs) / 'V' (sign unknown) for a V candidate or event, None for I."""
+    if (stokes or "I") != "V":
+        return None
+    ss = {int(x) for x in (signs or []) if x in (1, -1)}
+    if len(ss) > 1:
+        return "V±"
+    sg = sign if sign in (1, -1) else (next(iter(ss)) if ss else None)
+    return "V+" if sg == 1 else ("V−" if sg == -1 else "V")
+
+
+def stokes_title(badge: Optional[str]) -> str:
+    return {"V+": "Stokes V, positive (V > 0); S/N = |V|/σ", "V−": "Stokes V, negative (V < 0); S/N = |V|/σ",
+            "V±": "Stokes V, events of both signs; S/N = |V|/σ"}.get(badge or "", "Stokes V; S/N = |V|/σ")
+
+
+def fmt_dt(sec: Any) -> str:
+    """Signed time offset: '+3 min', '−2.1 h', '+4 d 3 h'."""
+    v = _num(sec)
+    if math.isnan(v):
+        return DASH
+    return ("−" if v < 0 else "+") + fmt_age(abs(v))
+
+
+def assoc_r_arcmin(c: dict) -> float:
+    try:
+        r = float((c.get("stokes_v") or {}).get("assoc_r_arcmin", 2.0))
+        return r if r > 0 else 2.0
+    except (TypeError, ValueError):
+        return 2.0
+
+
+def assoc_items(hits: list) -> list:
+    """db.stokes_associations entries -> template dicts."""
+    out = []
+    for h in hits or []:
+        b = stokes_badge(h.get("stokes"), h.get("sign")) or "I"
+        out.append(dict(id=h["id"], name=h["name"], stokes=h.get("stokes") or "I", badge=b,
+                        utc=fmt_utc(h["utc_peak"], seconds=False), sep=fmt(h["sep_arcmin"], ".2f"),
+                        dt=fmt_dt(h["dt_s"]), overlap=bool(h["overlap"]), snr=fmt(h["snr"]),
+                        s_true=fmt(h.get("s_true_mjy")), label=h["label"],
+                        label_text=LABEL_TEXT.get(h["label"], h["label"]), injection=bool(h["injection"]),
+                        url=url_for("slowtrans.cand_page", ref=str(h["id"]))))
+    return out
+
+
+def associations(con, c: dict, cands: list, include_injections: bool) -> dict:
+    """{cand id: [assoc_items]} of the other-Stokes candidates within stokes_v.assoc_r_arcmin (any time)."""
+    try:
+        hits = db.stokes_associations(con, cands, assoc_r_arcmin(c), ASSOC_OVERLAP_S, include_injections)
+    except Exception:                                   # annotation only: never break a page
+        LOG.exception("Stokes association failed")
+        return {}
+    return {k: assoc_items(v) for k, v in hits.items()}
+
+
 # ----------------------------------------------------------------------------------------------- status bar
 def status_view(con, c: dict, now: _dt.datetime) -> dict:
     ps = db.pipeline_state(con)
@@ -232,7 +297,7 @@ def status_view(con, c: dict, now: _dt.datetime) -> dict:
                 wtxt.append(str(w))
         v["feeder"] = dict(present=True, age=fmt_age(age), stale=(age is None or age > max(180.0, 6 * poll)),
                            queue=fd.get("h20_queue"), workers=wtxt, last_error=fd.get("last_error"),
-                           utc=fd.get("utc"))
+                           utc=fd.get("utc"), vqueue=(fd.get("h20_vqueue") if fd.get("stokes_v") else None))
     else:
         fd = {}
         v["feeder"] = dict(present=False)
@@ -269,6 +334,11 @@ def status_view(con, c: dict, now: _dt.datetime) -> dict:
     v["today"] = [(s, cnt[s]) for s in STATUS_ORDER if s in cnt] + sorted((s, n) for s, n in cnt.items()
                                                                           if s not in STATUS_ORDER)
     v["today_total"] = sum(cnt.values())
+    vcnt = {r["status"]: r["n"] for r in db.rows(con, "SELECT status, COUNT(*) AS n FROM vchunk WHERE stamp >= ? "
+                                                      "GROUP BY status", (day0,))}
+    v["vtoday"] = [(s, vcnt[s]) for s in STATUS_ORDER if s in vcnt] + sorted((s, n) for s, n in vcnt.items()
+                                                                            if s not in STATUS_ORDER)
+    v["v_enabled"] = bool((c.get("stokes_v") or {}).get("enabled"))
 
     # noise: median over the last hour's processed chunks (else the last chunk)
     h1 = (now - _dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
@@ -382,15 +452,18 @@ def event_arm(stamp: Optional[str], ra: Any, dec: Any, ev: Optional[dict] = None
 _TRACK_CACHE: dict = {}
 
 
-def chunk_tracks(stamp: Optional[str]) -> dict:
-    """group.find_tracks over a chunk's events (moving sources: satellites and their grating-lobe ghosts),
-    {event_id: {track, n, v_deg_min, pa_deg}}, cached per stamp once the chunk is ingested."""
+def chunk_tracks(stamp: Optional[str], stokes: str = "I") -> dict:
+    """group.find_tracks over a chunk's events of one Stokes (moving sources: satellites and their grating-lobe
+    ghosts), {event_id: {track, n, v_deg_min, pa_deg}}, cached per (stamp, stokes) once the chunk is ingested."""
     if not stamp:
         return {}
-    if stamp not in _TRACK_CACHE:
+    stokes = stokes if stokes in ("I", "V") else "I"
+    ck = (stamp, stokes)
+    if ck not in _TRACK_CACHE:
         with _db() as con:
-            rows = db.rows(con, "SELECT event_id, utc_peak, ra, dec, snr FROM event WHERE stamp=?", (stamp,))
-            done = db.rows(con, "SELECT status FROM chunk WHERE stamp=?", (stamp,))
+            rows = db.rows(con, "SELECT event_id, utc_peak, ra, dec, snr FROM event WHERE stamp=? AND stokes=?",
+                           (stamp, stokes))
+            done = db.rows(con, f"SELECT status FROM {'vchunk' if stokes == 'V' else 'chunk'} WHERE stamp=?", (stamp,))
         evs = []
         for r in rows:
             try:
@@ -407,8 +480,8 @@ def chunk_tracks(stamp: Optional[str]) -> dict:
             return tr                                      # not final yet: do not cache
         if len(_TRACK_CACHE) > 2000:
             _TRACK_CACHE.clear()
-        _TRACK_CACHE[stamp] = tr
-    return _TRACK_CACHE[stamp]
+        _TRACK_CACHE[ck] = tr
+    return _TRACK_CACHE[ck]
 
 
 def track_text(t: Any) -> Optional[str]:
@@ -564,7 +637,10 @@ def event_view(e: dict) -> dict:
     extra = [dict(kind=k, name=f, url=url_for("slowtrans.ev_file", event_id=e["event_id"], kind=k))
              for k, f in files.items() if isinstance(f, str) and k not in dict(IMG_KINDS)]
     wins = [round(_num(w)) for w in _jl(e.get("windows")) if not math.isnan(_num(w))]
+    stokes = e.get("stokes") or "I"
+    vb = stokes_badge(stokes, e.get("sign"))
     return dict(event_id=e["event_id"], stamp=e["stamp"], stamp_key=common.stamp_key(e["stamp"]) if e["stamp"] else "",
+                stokes=stokes, sign=e.get("sign"), vbadge=vb, vtitle=stokes_title(vb) if vb else "",
                 utc=fmt_utc(e["utc_peak"]), utc_start=fmt_utc(e["utc_start"]), utc_end=fmt_utc(e["utc_end"]),
                 snr=fmt(e["snr"]), s_true=fmt(e["s_true_mjy"]), s_app=fmt(e["s_app_mjy"]),
                 window=fmt(e["window_s"]), duration=fmt(e["duration_s"]), stat=e["stat"] or DASH,
@@ -574,7 +650,7 @@ def event_view(e: dict) -> dict:
                 injection=bool(e["injection"]), n_det=ev.get("n_det", len(ev.get("members") or [])),
                 nvss=nvss_text(ev.get("nvss")), near_bright=bright_text(ev.get("near_bright")),
                 arm=arm_text(event_arm(e["stamp"], e["ra"], e["dec"], ev)),
-                track=track_text(chunk_tracks(e["stamp"]).get(e["event_id"])),
+                track=track_text(chunk_tracks(e["stamp"], stokes).get(e["event_id"])),
                 planet=planet_text(event_planet(ev, e["ra"], e["dec"], e["utc_peak"])),
                 pulsar=pulsar_text(event_pulsar(ev, e["ra"], e["dec"])), outr=event_outriggers(e, ev),
                 gain=gain_text(ev.get("field_gain")),
@@ -582,13 +658,15 @@ def event_view(e: dict) -> dict:
 
 
 def card_view(con, c: dict, cand: dict, idx: Optional[saving.CorrIndex], now: _dt.datetime,
-              events: Optional[list] = None) -> dict:
+              events: Optional[list] = None, assoc: Optional[list] = None) -> dict:
     events = events if events is not None else db.events_of(con, cand["id"])
     evs = [event_view(e) for e in events]
     best = next((e for e in evs if e["event_id"] == cand.get("best_event")), None) or \
         (max(evs, key=lambda e: -1e9 if math.isnan(e["snr_v"]) else e["snr_v"]) if evs else None)
-    wins = [w for w, k in zip(WINDOWS, ("w13", "w26", "w52")) if cand.get(k)]
+    wins = [w for w, k in zip(WINDOWS, WKEYS) if cand.get(k)]
     stamps = saving.cand_stamps(cand)
+    stokes = cand.get("stokes") or "I"
+    vb = stokes_badge(stokes, cand.get("sign"), [e.get("sign") for e in evs])
     sv = saving.save_row(con, cand["id"])
     plan = saving.plan(cand, idx)
     dv = saving.deadline_view(plan, now)
@@ -625,12 +703,15 @@ def card_view(con, c: dict, cand: dict, idx: Optional[saving.CorrIndex], now: _d
         plan=dict(n_chunks=plan["n_chunks"], gb=fmt_gb(plan["bytes"]), n_files=len(plan["files"]),
                   missing=plan["missing_stamps"], before=plan["before"], after=plan["after"]),
         dl=dv, url=url_for("slowtrans.cand_page", ref=str(cand["id"])),
+        stokes=stokes, other_stokes=("I" if stokes == "V" else "V"), vbadge=vb, vtitle=stokes_title(vb) if vb else "",
+        assoc=assoc or [], assoc_r=fmt(assoc_r_arcmin(c), "g"), assoc_n_overlap=sum(1 for a in assoc or [] if a["overlap"]),
     )
 
 
-def _cards(con, c: dict, cands: list, now: _dt.datetime) -> list:
+def _cards(con, c: dict, cands: list, now: _dt.datetime, include_injections: bool = True) -> list:
     idx = saving.CorrIndex.for_candidates(c["h23"]["corr_dir"], cands)
-    return [card_view(con, c, cd, idx, now) for cd in cands]
+    assoc = associations(con, c, cands, include_injections)
+    return [card_view(con, c, cd, idx, now, assoc=assoc.get(cd["id"])) for cd in cands]
 
 
 # ----------------------------------------------------------------------------------------------- pages
@@ -642,7 +723,7 @@ def index():
     with _db() as con:
         st = status_view(con, c, now)
         cands = db.latest_candidates(con, 10, include_vetoed=True, include_injections=inc_i)
-        cards = _cards(con, c, cands, now)
+        cards = _cards(con, c, cands, now, include_injections=inc_i)
         n_inj = con.execute("SELECT COUNT(*) FROM candidate WHERE injection=1").fetchone()[0]
     return render_template("slowtrans.html", active_tab="slowtrans", st=st, cards=cards, inc_i=inc_i,
                            now=now.strftime("%Y-%m-%d %H:%M:%S UTC"), labels=LABEL_BUTTONS, n_inj=n_inj)
@@ -687,6 +768,9 @@ def _search_args(a) -> tuple[dict, list]:
     ls = [x for x in a.getlist("label") if x in db.LABELS]
     if ls:
         kw["labels"] = ls
+    st = (a.get("stokes") or "").strip().upper()
+    if st in ("I", "V"):
+        kw["stokes"] = st
     kw["include_vetoed"] = True                       # no auto-vetoes: never hide anything but injections
     kw["include_injections"] = a.get("inj") == "1"
     return kw, errs
@@ -716,20 +800,22 @@ def _prev_r(a) -> float:
 
 
 def earlier_within(con, res: list, radius_arcmin: float, include_injections: bool) -> dict:
-    """{cand id: [earlier candidates within radius_arcmin of it, nearest first]} for the listed candidates, over
-    the WHOLE database (any label; injections only when the list includes them)."""
-    allc = db.rows(con, "SELECT id, name, ra, dec, utc_peak, label, injection, snr FROM candidate"
+    """{cand id: [earlier candidates OF THE SAME STOKES within radius_arcmin of it, nearest first]} for the listed
+    candidates, over the WHOLE database (any label; injections only when the list includes them). The other Stokes
+    is listed by associations()."""
+    allc = db.rows(con, "SELECT id, name, ra, dec, utc_peak, label, injection, snr, stokes FROM candidate"
                    + ("" if include_injections else " WHERE injection=0"))
     if not allc or not res:
         return {}
     ra = np.array([c["ra"] for c in allc], float)
     dec = np.array([c["dec"] for c in allc], float)
     t = np.array([c["utc_peak"] or "" for c in allc])
+    stk = np.array([c["stokes"] or "I" for c in allc])
     out = {}
     for r in res:
         if r.get("ra") is None or r.get("dec") is None:
             continue
-        near = np.abs(dec - r["dec"]) <= radius_arcmin / 60.0
+        near = (np.abs(dec - r["dec"]) <= radius_arcmin / 60.0) & (stk == (r.get("stokes") or "I"))
         if not near.any():
             continue
         idx = np.nonzero(near & (t < (r["utc_peak"] or "")))[0]
@@ -765,11 +851,14 @@ def list_nav(con, cand_id: int, q: str) -> Optional[dict]:
 
 @bp.route("/slowtrans/search")
 def search():
+    c = cfg()
     q = request.query_string.decode("utf-8", "replace")
     prev_r = _prev_r(request.args)
     with _db() as con:
         res, kw, errs, sort = _list(con, request.args)
         earlier = earlier_within(con, res, prev_r, bool(kw.get("include_injections"))) if not errs else {}
+        assoc = associations(con, c, res, bool(kw.get("include_injections"))) if not errs else {}
+        n_v = con.execute("SELECT COUNT(*) FROM candidate WHERE stokes='V'").fetchone()[0]
         saved_ids = {r[0] for r in con.execute("SELECT DISTINCT cand_id FROM save WHERE status='done'")}
         best_ids = [r["best_event"] for r in res if r.get("best_event")]
         best_ev = {}
@@ -780,10 +869,13 @@ def search():
                 best_ev[eid] = _jd(ej)
     rows = []
     for r in res:
+        vb = stokes_badge(r.get("stokes"), r.get("sign"))
         rows.append(dict(id=r["id"], name=r["name"], utc=fmt_utc(r["utc_peak"]), ra=fmt_ra(r["ra"]),
                          dec=fmt_dec(r["dec"]), ra_deg=fmt(r["ra"], ".3f"), dec_deg=fmt(r["dec"], "+.3f"),
                          snr=fmt(r["snr"]), s_true=fmt(r["s_true_mjy"]), duration=fmt(r["duration_s"], ".0f"),
-                         wins=[w for w, k in zip(WINDOWS, ("w13", "w26", "w52")) if r.get(k)],
+                         wins=[w for w, k in zip(WINDOWS, WKEYS) if r.get(k)],
+                         stokes=r.get("stokes") or "I", vbadge=vb, vtitle=stokes_title(vb) if vb else "",
+                         assoc=assoc.get(r["id"], []),
                          label=r["label"], label_text=LABEL_TEXT.get(r["label"], r["label"]),
                          injection=bool(r["injection"]), saved=r["id"] in saved_ids,
                          planet=planet_text(event_planet(best_ev.get(r.get("best_event"), {}), r["ra"], r["dec"],
@@ -801,11 +893,13 @@ def search():
     form = dict(frm=a.get("from", ""), to=a.get("to", ""), snr_min=a.get("snr_min", ""), snr_max=a.get("snr_max", ""),
                 w=[int(w) for w in a.getlist("w") if w.isdigit()], ra=a.get("ra", ""), dec=a.get("dec", ""),
                 radius=a.get("radius", ""), labels=a.getlist("label"),
-                inj=a.get("inj") == "1", sort=sort, prev_r=a.get("prev_r", ""))
+                inj=a.get("inj") == "1", sort=sort, prev_r=a.get("prev_r", ""), stokes=kw.get("stokes", "all"))
     return render_template("slowtrans_search.html", active_tab="slowtrans", rows=rows, errs=errs, form=form,
                            all_labels=[(k, LABEL_TEXT[k]) for k in db.LABELS], windows=WINDOWS,
                            searched=bool(request.args), n=len(rows), cone=("ra" in kw), labels=LABEL_BUTTONS,
-                           prev_r=fmt(prev_r, "g"), limit=LIST_LIMIT)
+                           prev_r=fmt(prev_r, "g"), limit=LIST_LIMIT, stokes_choices=STOKES_CHOICES,
+                           show_assoc=bool(n_v) or bool((c.get("stokes_v") or {}).get("enabled")),
+                           assoc_r=fmt(assoc_r_arcmin(c), "g"))
 
 
 def _cand_or_404(con, ref: str) -> dict:
@@ -859,8 +953,17 @@ def chunks():
         else:
             rs = db.rows(con, "SELECT * FROM chunk ORDER BY stamp DESC LIMIT ?", (n,))
         statuses = [r[0] for r in con.execute("SELECT DISTINCT status FROM chunk ORDER BY status")]
+        has_v = con.execute("SELECT 1 FROM vchunk LIMIT 1").fetchone() is not None
+        vrows = {}
+        stamps = [r["stamp"] for r in rs]
+        for i in range(0, len(stamps) if has_v else 0, 500):
+            part = stamps[i:i + 500]
+            for vr in db.rows(con, f"SELECT stamp, status, detail, n_det, n_events, t_proc_s FROM vchunk WHERE stamp IN "
+                                   f"({','.join('?' * len(part))})", part):
+                vrows[vr["stamp"]] = vr
     out = []
     for r in rs:
+        vr = vrows.get(r["stamp"])
         out.append(dict(stamp=r["stamp"], key=common.stamp_key(r["stamp"]), status=r["status"], detail=r["detail"] or "",
                         n_subbands=r["n_subbands"] if r["n_subbands"] is not None else DASH,
                         dec=fmt(r["dec_pointing"], "+.2f"), sun=fmt(r["sun_sep_deg"], ".0f"), bcal=r["bcal"] or DASH,
@@ -868,52 +971,68 @@ def chunks():
                         flag=fmt(100.0 * _num(r["flag_frac"]), ".1f") if r["flag_frac"] is not None else DASH,
                         det=" / ".join(str(r[k]) if r[k] is not None else DASH for k in ("n_det", "n_events")),
                         t_proc=fmt(r["t_proc_s"], ".0f"), inj=(None if r["inj_recovered"] is None else bool(r["inj_recovered"])),
-                        updated=fmt_utc(r["updated_utc"])))
+                        updated=fmt_utc(r["updated_utc"]),
+                        v=(dict(status=vr["status"], detail=vr["detail"] or "",
+                                det=" / ".join(str(vr[k]) if vr[k] is not None else DASH for k in ("n_det", "n_events")),
+                                t_proc=fmt(vr["t_proc_s"], ".0f")) if vr else None)))
     return render_template("slowtrans_chunks.html", active_tab="slowtrans", rows=out, n=n, status=status,
-                           statuses=statuses)
+                           statuses=statuses, has_v=has_v)
 
 
-@bp.route("/slowtrans/chunk/<key>")
-def chunk_page(key: str):
+def _pretty(cj: Any) -> str:
     try:
-        stamp = common.stamp_iso(key)
-    except ValueError:
-        abort(404)
-    with _db() as con:
-        row = db.get_chunk(con, stamp)
-        if row is None:
-            abort(404)
-        evs = db.rows(con, "SELECT e.event_id, e.utc_peak, e.ra, e.dec, e.snr, e.s_true_mjy, e.window_s, e.event_json, "
-                           "e.injection, "
-                           "e.cand_id, c.name AS cand_name FROM event e LEFT JOIN candidate c ON c.id=e.cand_id "
-                           "WHERE e.stamp=? ORDER BY e.snr DESC", (stamp,))
-    cj = row.pop("chunk_json", None)
-    try:
-        cj_pretty = json.dumps(json.loads(cj), indent=1) if cj else ""
-    except ValueError:
-        cj_pretty = str(cj)
-    for e in evs:
-        e["utc"] = fmt_utc(e["utc_peak"])
-        ej = _jd(e.pop("event_json", None))
-        pl = planet_text(event_planet(ej, e.get("ra"), e.get("dec"), e.get("utc_peak")))
-        ps = pulsar_text(event_pulsar(ej, e.get("ra"), e.get("dec")))
-        gg = gain_text(ej.get("field_gain"))
-        e["notes"] = "; ".join(x for x in ((f"planet: {pl}" if pl else None), (f"pulsar: {ps}" if ps else None),
-                                           ("GAIN GLITCH: " + gg["text"] if gg and gg["glitch"] else None),
-                                           track_text(chunk_tracks(stamp).get(e["event_id"])),
-                                           nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
-                                           arm_text(event_arm(stamp, e.get("ra"), e.get("dec"), ej))) if x)
-        e["url"] = url_for("slowtrans.cand_page", ref=str(e["cand_id"])) if e["cand_id"] else None
+        return json.dumps(json.loads(cj), indent=1) if cj else ""
+    except (TypeError, ValueError):
+        return str(cj)
+
+
+def _bundle_files(bd: Optional[str]) -> list:
     files = []
-    bd = row.get("bundle_dir")
     root = cfg()["h23"].get("products")
     if bd and root and os.path.isdir(bd) and saving.under(bd, root):
         rel = os.path.relpath(os.path.realpath(bd), os.path.realpath(root))
         for f in sorted(os.listdir(bd)):
             if os.path.splitext(f)[1].lower() in SERVE_EXT:
                 files.append(dict(name=f, url=url_for("slowtrans.any_file", area="products", relpath=f"{rel}/{f}")))
+    return files
+
+
+@bp.route("/slowtrans/chunk/<key>")
+def chunk_page(key: str):
+    if key.endswith("_V"):                       # the V bundle key: same page (I and V of the chunk)
+        key = key[:-2]
+    try:
+        stamp = common.stamp_iso(key)
+    except ValueError:
+        abort(404)
+    with _db() as con:
+        row = db.get_chunk(con, stamp)
+        vrow = db.get_vchunk(con, stamp)
+        if row is None and vrow is None:
+            abort(404)
+        evs = db.rows(con, "SELECT e.event_id, e.utc_peak, e.ra, e.dec, e.snr, e.s_true_mjy, e.window_s, e.event_json, "
+                           "e.injection, e.stokes, e.sign, "
+                           "e.cand_id, c.name AS cand_name FROM event e LEFT JOIN candidate c ON c.id=e.cand_id "
+                           "WHERE e.stamp=? ORDER BY e.stokes, e.snr DESC", (stamp,))
+    row = row or dict(stamp=stamp, status="–", updated_utc=None)
+    cj_pretty = _pretty(row.pop("chunk_json", None))
+    vcj_pretty = _pretty(vrow.pop("chunk_json", None)) if vrow else ""
+    for e in evs:
+        e["utc"] = fmt_utc(e["utc_peak"])
+        ej = _jd(e.pop("event_json", None))
+        pl = planet_text(event_planet(ej, e.get("ra"), e.get("dec"), e.get("utc_peak")))
+        ps = pulsar_text(event_pulsar(ej, e.get("ra"), e.get("dec")))
+        gg = gain_text(ej.get("field_gain"))
+        e["vbadge"] = stokes_badge(e.get("stokes"), e.get("sign"))
+        e["notes"] = "; ".join(x for x in ((f"planet: {pl}" if pl else None), (f"pulsar: {ps}" if ps else None),
+                                           ("GAIN GLITCH: " + gg["text"] if gg and gg["glitch"] else None),
+                                           track_text(chunk_tracks(stamp, e.get("stokes") or "I").get(e["event_id"])),
+                                           nvss_text(ej.get("nvss")), bright_text(ej.get("near_bright")),
+                                           arm_text(event_arm(stamp, e.get("ra"), e.get("dec"), ej))) if x)
+        e["url"] = url_for("slowtrans.cand_page", ref=str(e["cand_id"])) if e["cand_id"] else None
     return render_template("slowtrans_chunk.html", active_tab="slowtrans", row=row, cj=cj_pretty, evs=evs,
-                           files=files, key=common.stamp_key(stamp))
+                           files=_bundle_files(row.get("bundle_dir")), key=common.stamp_key(stamp), vrow=vrow,
+                           vcj=vcj_pretty, vfiles=_bundle_files((vrow or {}).get("bundle_dir")))
 
 
 # ----------------------------------------------------------------------------------------------- files

@@ -1,6 +1,13 @@
 {# Slow transients: shared card / members / save macros. Every value is autoescaped (notes are user text). #}
 
+{% macro assoc_links(items, n=6) -%}
+{% for x in items[:n] %}<a class="st-lab {{ x.label }}{{ ' st-sim' if x.overlap }}" href="{{ x.url }}" style="text-decoration:none;font-weight:500"
+   title="{{ x.name }} &middot; {{ x.utc }} ({{ 'overlapping in time' if x.overlap else x.dt }}) &middot; {{ x.sep }}&prime; away &middot; S/N {{ x.snr }} &middot; {{ x.label_text }}{{ ' &middot; injection' if x.injection }}">{{ x.badge }} #{{ x.id }} {{ 'same time' if x.overlap else x.utc[5:10] }} {{ x.sep }}&prime;</a> {% endfor %}
+{%- if items|length > n %}<span class="st-muted">+{{ items|length - n }} more</span>{% endif %}
+{%- endmacro %}
+
 {% macro label_badge(c) -%}
+{% if c.vbadge %}<span class="st-lab stokesV" title="{{ c.vtitle }}">{{ c.vbadge }}</span> {% endif -%}
 <span class="st-lab {{ c.label }}" data-st-labbadge>{{ c.label_text }}</span>
 {%- if c.injection %} <span class="st-lab inj">test injection</span>{% endif %}
 {%- if c.planet %} <span class="st-lab planet" title="the Moon / a planet at the position (kept, not auto-rejected)">planet: {{ c.planet }}</span>{% endif %}
@@ -19,7 +26,7 @@
   <tbody>
   {% for e in events %}
     <tr class="grp"><td colspan="5">
-      event {{ e.utc }} &middot; S/N {{ e.snr }} ({{ e.window }} s {{ e.stat }}) &middot; {{ e.members|length }} detection{{ '' if e.members|length == 1 else 's' }}
+      {% if e.vbadge %}<span class="st-lab stokesV" title="{{ e.vtitle }}">{{ e.vbadge }}</span> {% endif %}event {{ e.utc }} &middot; S/N {{ e.snr }} ({{ e.window }} s {{ e.stat }}) &middot; {{ e.members|length }} detection{{ '' if e.members|length == 1 else 's' }}
       {% if e.nvss %}&middot; <span class="st-ann">{{ e.nvss }}</span>{% endif %}
       {% if e.near_bright %}&middot; <span class="st-ann bright">{{ e.near_bright }}</span>{% endif %}
       {% if e.planet %}&middot; <span class="st-lab planet">planet: {{ e.planet }}</span>{% endif %}
@@ -68,6 +75,7 @@
 
 {% macro meta_table(c) -%}
 <table class="st-m">
+  {% if c.stokes == 'V' %}<tr><td>Stokes</td><td><span class="st-lab stokesV">{{ c.vbadge }}</span> {{ c.vtitle }}</td></tr>{% endif %}
   <tr><td>UTC (peak window centre)</td><td>{{ c.utc }}</td></tr>
   <tr><td>RA, Dec (J2000)</td><td>{{ c.ra }} {{ c.dec }} &nbsp;<span class="st-muted">({{ c.ra_deg }}, {{ c.dec_deg }})</span></td></tr>
   <tr><td>S/N (local &sigma;)</td><td><b>{{ c.snr }}</b></td></tr>
@@ -87,6 +95,8 @@
   {% endif %}
   <tr><td>events / detections / chunks</td><td>{{ c.n_events }} / {{ c.n_det }} / {{ c.stamps|length }}
       {% if c.n_events > 1 %}<span class="st-muted">&middot; {{ c.utc_first[11:] }} – {{ c.utc_last[11:] }}</span>{% endif %}</td></tr>
+  {% if c.assoc %}<tr><td>Stokes {{ c.other_stokes }} within {{ c.assoc_r }}&prime; (any time)</td><td>{{ assoc_links(c.assoc) }}
+      {% if c.assoc_n_overlap %}<span class="st-muted">&middot; {{ c.assoc_n_overlap }} overlapping in time</span>{% endif %}</td></tr>{% endif %}
 </table>
 {%- endmacro %}
 

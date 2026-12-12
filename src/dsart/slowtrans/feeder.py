@@ -25,6 +25,14 @@ Every ``feeder.poll_s``:
 7. pull back h20 out/<date>/<key>/ with DONE -> h23 products/<date>/<key>/ -> ``db.ingest_bundle`` once
              (marker ``.ingested``); heartbeat ``db.set_control(con, 'feeder', {...})`` for the web page.
 
+Stokes V (``stokes_v.enabled``, 2026-12-12; plan scratch/slowtrans/stokesv/STOKES_V_PLAN.md v2): after job.json of a
+sent chunk, a second ssh writes incoming/<key>/job_v.json (= job.json + "stokes": "V", temp + rename) for the h20 V
+workers, and the feeder records the V chunk in the DB table ``vchunk`` (status ``sent``). A failure there never fails
+the I send (``vchunk.status = failed_send``). Chunks that are not sent (A-team, Sun, slew, lag ...) get no V job either.
+The V worker's bundle out/<date>/<key>_V/ (DONE last, chunk.json "stokes": "V") is pulled to products/<date>/<key>_V/
+and ingested like an I bundle into vchunk + V events / candidates, whether it arrives before or after the I bundle.
+Disabled: nothing V is sent; V bundles of jobs sent earlier are still pulled and ingested.
+
 Never crashes the loop (errors -> log + ``last_error``); the DB is the state, so restarts are idempotent.
 Writes only: the slowtrans DB, h23 slowtrans dirs (templates, products, logs) and h20:/dataz/slowtrans.
 
@@ -53,10 +61,11 @@ from . import common, db
 from .common import CHUNK_S, TINT_S, UTC, parse_utc, stamp_iso, stamp_key
 
 LOG = logging.getLogger("slowtrans.feeder")
-VERSION = "feeder 2026-12-09"
+VERSION = "feeder 2026-12-12"
 
 FINAL = {"sent", "done", "failed", "failed_send", "skipped_sun", "skipped_ateam", "skipped_slew", "skipped_lag", "incomplete"}
 SENT_LIKE = ("sent", "done", "failed")
+V_SUFFIX = "_V"                 # V bundle / job naming: out/<date>/<key>_V/, incoming/<key>/job_v.json
 JD_MJD = 2400000.5
 MJD_UNIX0 = 40587.0
 SLEW_DEC_TOL_DEG = 0.3        # header Dec vs etcd /mon/array/dec
@@ -244,7 +253,8 @@ class H20:
 cd {p['root']} 2>/dev/null || {{ echo '@NOROOT'; echo '@END'; exit 0; }}
 echo '@INCOMING'
 for d in {p['incoming']}/*/; do [ -d "$d" ] || continue; j=-; [ -e "$d/job.json" ] && j=job
-  ls "$d" 2>/dev/null | grep -q '^job.claimed' && j=claimed; echo "$(basename "$d") $j"; done
+  ls "$d" 2>/dev/null | grep -q '^job[.]claimed' && j=claimed; v=-; [ -e "$d/job_v.json" ] && v=vjob
+  ls "$d" 2>/dev/null | grep -q '^job_v[.]claimed' && v=vclaimed; echo "$(basename "$d") $j $v"; done
 echo '@DONE'
 find {p['out']} -mindepth 3 -maxdepth 3 -name DONE -mmin -2880 2>/dev/null
 echo '@TEMPLATES'
@@ -257,7 +267,7 @@ echo
 echo '@END'
 """
         out = self.ssh(script, timeout=60).stdout
-        snap = dict(ok=True, root=True, incoming={}, done={}, templates=set(), cal=set(), workers=None)
+        snap = dict(ok=True, root=True, incoming={}, vincoming={}, done={}, templates=set(), cal=set(), workers=None)
         sec = None
         wl = []
         for line in out.splitlines():
@@ -270,8 +280,9 @@ echo '@END'
             if not s:
                 continue
             if sec == "@INCOMING":
-                name, _, j = s.partition(" ")
-                snap["incoming"][name] = j
+                parts = s.split()
+                snap["incoming"][parts[0]] = parts[1] if len(parts) > 1 else ""
+                snap["vincoming"][parts[0]] = parts[2] if len(parts) > 2 else "-"
             elif sec == "@DONE":
                 parts = s.split("/")
                 if len(parts) >= 3:
@@ -306,6 +317,28 @@ def h20_queue(snap: dict, now: float, raw_hours: float) -> list[str]:
             continue
         q.append(name)
     return sorted(q)
+
+
+def h20_vqueue(snap: dict, now: float, raw_hours: float) -> list[str]:
+    """Keys of h20 V jobs not yet done (incoming/<key>/job_v.json or its claim, no <key>_V DONE bundle), ignoring dirs
+    older than the raw retention."""
+    q = []
+    done = snap.get("done", {})
+    for name, v in (snap.get("vincoming") or {}).items():
+        if name.endswith(".partial") or v not in ("vjob", "vclaimed") or name + V_SUFFIX in done:
+            continue
+        try:
+            if now - stamp_unix(name) > raw_hours * 3600.0:
+                continue
+        except ValueError:
+            continue
+        q.append(name)
+    return sorted(q)
+
+
+def build_vjob(job: dict) -> dict:
+    """job_v.json for the h20 V workers: the I job.json content + "stokes": "V"."""
+    return dict(job, stokes="V")
 
 
 # ----------------------------------------------------------------------------------------------- feeder
@@ -691,6 +724,38 @@ class Feeder:
         r = db.get_chunk(self.con, ps)
         return ps if r and r["status"] in SENT_LIKE else None
 
+    def v_enabled(self) -> bool:
+        return bool((self.cfg.get("stokes_v") or {}).get("enabled"))
+
+    def send_vjob(self, d: dict, job: dict) -> bool:
+        """Write incoming/<key>/job_v.json on h20 (temp + rename), AFTER job.json. Never raises: a failure is logged and
+        recorded as vchunk failed_send, and the I send stands. Returns True when the V job is on h20."""
+        vjob = build_vjob(job)
+        if self.dry:
+            LOG.info("DRY-RUN would write job_v.json for %s", d["stamp"])
+            d["vjob"] = vjob
+            return True
+        key = d["key"]
+        script = (f"set -e; cd {self.h20.p['incoming']}/{key}; "
+                  f"if [ -e job_v.json ] || ls job_v.claimed.* >/dev/null 2>&1; then echo V_EXISTS; "
+                  f"else cat > .job_v.json.tmp; mv .job_v.json.tmp job_v.json; echo V_OK; fi")
+        err = None
+        for _ in (1, 2):                        # one immediate retry
+            try:
+                out = self.h20.ssh(script, input=json.dumps(vjob, indent=1), timeout=60).stdout
+                note = "already on h20" if "V_EXISTS" in out else "job_v.json written"
+                db.upsert_vchunk(self.con, d["stamp"], status="sent", detail=note, sent_utc=_utc())
+                LOG.info("%s V job: %s", d["stamp"], note)
+                return True
+            except Exception as e:  # noqa: BLE001
+                err = e
+        self.err(f"send V job {d['stamp']}", err)
+        try:
+            db.upsert_vchunk(self.con, d["stamp"], status="failed_send", detail=f"{type(err).__name__}: {err}"[:400])
+        except sqlite3.Error as e:
+            LOG.error("vchunk %s: %s", d["stamp"], e)
+        return False
+
     def injection_due(self, stamp=None) -> bool:
         icfg = self.cfg.get("injection") or {}
         if not icfg.get("enabled"):
@@ -716,6 +781,8 @@ class Feeder:
         if self.dry:
             LOG.info("DRY-RUN would send %s: %s", d["stamp"], json.dumps({k: job[k] for k in JOB_KEYS if k != "files"}))
             d["job"] = job
+            if self.v_enabled():
+                self.send_vjob(d, job)
             return True
         self.h20.ensure_dirs()
         if d["bcal"] not in self.pushed_cal and d["bcal"] not in (self.snap or {}).get("cal", set()):
@@ -737,6 +804,9 @@ class Feeder:
         self.record(d["stamp"], "sent", detail, injection=inj, **self._db_kw(d))
         self.ingested.discard(key)
         self.current["last_sent"] = d["stamp"]
+        if self.v_enabled():
+            self.send_vjob(d, job)              # after job.json; never fails the I send
+            self.ingested.discard(key + V_SUFFIX)
         return True
 
     # ------------------------------------------------------------------ the poll
@@ -913,12 +983,15 @@ class Feeder:
             if os.path.exists(marker):
                 self.ingested.add(key)
                 continue
-            # only bundles of chunks this feeder sent (h20 test runs by hand are not ingested)
+            # only bundles of chunks this feeder sent (h20 test runs by hand are not ingested); a V bundle <key>_V is
+            # gated on the vchunk row the V job send created, never on the I chunk (either may arrive first)
+            vkey = key.endswith(V_SUFFIX)
             try:
-                r = db.get_chunk(self.con, stamp_iso(key))
+                stamp = stamp_iso(key[:-len(V_SUFFIX)] if vkey else key)
+                r = db.get_vchunk(self.con, stamp) if vkey else db.get_chunk(self.con, stamp)
             except ValueError:
                 r = None
-            if not r or r["status"] not in SENT_LIKE:
+            if not r or (not vkey and r["status"] not in SENT_LIKE):
                 self.ingested.add(key)            # remembered for this process only; a later send re-enables it
                 continue
             n += 1
@@ -931,7 +1004,8 @@ class Feeder:
                 with open(marker, "w") as f:
                     f.write(_utc() + "\n")
                 self.ingested.add(key)
-                LOG.info("ingested %s: %d events -> candidates %s", key, res.get("n_events", 0), res.get("candidates"))
+                LOG.info("ingested %s (Stokes %s): %d events -> candidates %s", key, res.get("stokes", "I"),
+                         res.get("n_events", 0), res.get("candidates"))
                 out.append(res)
             except Exception as e:  # noqa: BLE001
                 self.err(f"pull/ingest {key}", e)
@@ -979,6 +1053,8 @@ class Feeder:
             "etcd_ok": bool(et.get("ok")), "etcd_error": et.get("error"),
             "template_build": tmpl,
             "pending": sorted(s for s, d in self.decisions.items() if d.get("status") in ("queued", "ready", "wait")),
+            "stokes_v": self.v_enabled(),
+            "h20_vqueue": (len(h20_vqueue(self.snap, now, raw_h)) if self.snap else None),
         }
         if not self.dry:
             try:
@@ -1056,6 +1132,7 @@ def _dry_report(fd: Feeder):
 def memory_db():
     con = sqlite3.connect(":memory:")
     con.executescript(db.SCHEMA)
+    db.migrate(con)
     con.row_factory = sqlite3.Row
     return con
 

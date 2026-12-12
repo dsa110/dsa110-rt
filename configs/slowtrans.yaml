@@ -26,7 +26,7 @@ h20:
   state: /dataz/slowtrans/state           # control + claim files
   code: /home/ubuntu/proj/slowtrans-rt    # rsync of this worktree's src/ + configs/ (PYTHONPATH=<code>/src)
   python: /home/ubuntu/anaconda3/envs/casa38/bin/python
-  n_workers: 2
+  n_workers: 3                # 3 since 2026-12-12 (user): h20 is ~88 % idle; the I search was slot-limited, not CPU-limited
   threads_per_worker: 12
   cpu_affinity: "10-19 30-39 4-9 24-29"   # NUMA node 1 + part of node 0; etcd/influx keep cpus 0-3,20-23
   nice: 10
@@ -235,7 +235,47 @@ injection:
     s_true_min_mjy: 60.0      # user decision 2026-12-09: keep s_true clear of search.min_true_mjy (30) so every
                               #   injection measures the S/N limit (before: faint ones near the centre only met the
                               #   floor); r is drawn where pb(r) <= s_pb/s_true_min. 40 from 16:49 UTC 12-09; 60 from
-                              #   ~21:40: inject_ms scales by fluxscale_default 0.46 but the chunk's bootstrapped
+                              #   21:21: inject_ms scales by fluxscale_default 0.46 but the chunk's bootstrapped
                               #   fluxscale is ~0.63 (0.44-0.67), so to the pipeline an injection is x0.46/fs (~0.73)
                               #   as bright as labelled; 60 nominal >= 41 effective up to fs 0.67.
     r_max_deg: 2.5
+
+stokes_v:                     # Stokes V search (user request 2026-12-11; plan scratch/slowtrans/stokesv/STOKES_V_PLAN.md v2)
+  enabled: false              # feeder writes incoming/<stamp>/job_v.json; the h20 V workers process it
+  xpol_dir: /dataz/slowtrans/xpol         # <YYYY-MM-DD>/<UTC>_sbNN_xy.hdf5 (XY, YX; 48 ch) from dsart_slowtrans_xpull
+  xpol_keep_hours: 24         # rolling buffer (user decision 2026-12-11)
+  xpol_wait_s: 600            # a V job waits this long for its 16 cross-hand files
+  xyphase_dir: /dataz/slowtrans/cal/xyphase   # xyphase_*.json (dsart.slowtrans.xyphase); newest is used
+  n_workers: 2
+  threads_per_worker: 12
+  nsig: 7.0                   # two-sided (+V and -V)
+  widths: [1, 2, 4, 8]        # 13/26/52/103 s (the 103-s width is V-only, user decision 2026-12-11)
+  assoc_r_arcmin: 2.0         # I <-> V candidate association radius (web)
+  # ---- h20 V worker (dsart.slowtrans.vworker; systemd --user dsart_slowtrans_vworker)
+  default_refant: 27          # gain ROW (= antenna name - 1) to re-reference the bcal to without an X-Y phase table:
+                              # 27 = ant 28, the xyphase_solve default refant (a table's own refant always wins)
+  cross_mapping: expected     # cross-hand file -> MS (xyphase.ms_cross_from_file); a table's own cross_mapping wins
+  xpol_time_tol_s: 2.0        # cross-hand file <-> production file: first DATA time must agree within this
+  write_block_ints: 8         # 4-pol MS writer block (integrations; bounds memory)
+  min_true_mjy: null          # null: search.min_true_mjy
+  max_events_per_chunk: 2     # V events kept per chunk (highest |S/N|; injections and labelled sources exempt)
+  twin_max_ratio: 0.7         # an event with an opposite-sign event at the same place (<= 16 planes away) of S/N >=
+                              # its own / 0.7 is that event's sym twin (D < 0 beside a transient): rejected 'sign_twin'
+  i_cube_wait_s: 300          # with V events: wait this long for the I residual cube (I cutouts / light curves)
+  max_lag_minutes: 90         # V jobs queued longer than this are closed as status skipped_lag
+  leakage:                    # LABEL 'leakage': a NVSS source within radius with |V| / I_app < max_frac
+    radius_arcmin: 1.0
+    max_frac: 0.03
+  injection:                  # V test injections into XY/YX (deterministic per chunk: sha1(key) % every_n_chunks == 0)
+    enabled: true
+    every_n_chunks: 12
+    s_true_mjy: [20, 100]     # log-uniform, primary-beam-corrected |V|
+    nint: [1, 2, 4, 8]
+    r_max_deg: 2.5
+
+xpull:                        # h20 puller of the corr nodes' cross-hand files (dsart.slowtrans.xpull)
+  remote_dir: /home/ubuntu/data/xpol
+  poll_s: 30
+  min_age_s: 20               # a closed (renamed, non-_incomplete) file must be this old
+  nodes: [10.41.0.224, 10.41.0.138, 10.41.0.206, 10.41.0.203, 10.41.0.208, 10.41.0.209, 10.41.0.211, 10.41.0.216,
+          10.41.0.218, 10.41.0.212, 10.41.0.223, 10.41.0.220, 10.41.0.228, 10.41.0.227, 10.41.0.250, 10.41.0.233]

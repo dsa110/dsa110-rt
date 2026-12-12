@@ -21,7 +21,7 @@
     <div class="k">Feeder heartbeat (h23 &rarr; h20)</div>
     {% if st.feeder.present %}
     <div class="v">{{ st.feeder.age }} ago</div>
-    <div class="s">h20 queue {{ st.feeder.queue if st.feeder.queue is not none else '–' }}
+    <div class="s">h20 queue {{ st.feeder.queue if st.feeder.queue is not none else '–' }}{% if st.feeder.vqueue is not none %} &middot; V queue {{ st.feeder.vqueue }}{% endif %}
       {% if st.feeder.workers %}&middot; workers: {{ st.feeder.workers|join('; ') }}{% endif %}</div>
     {% if st.feeder.stale %}<div class="w">heartbeat is stale: is dsart_slowtrans_feeder running?</div>{% endif %}
     {% if st.feeder.last_error %}<div class="w" title="{{ st.feeder.last_error }}">last error: {{ st.feeder.last_error|truncate(140) }}</div>{% endif %}
@@ -51,6 +51,7 @@
     <div class="k">Chunks today (UTC) &middot; <a href="{{ url_for('slowtrans.chunks') }}">all chunks</a></div>
     <div class="v">{{ st.today_total }}</div>
     <div class="st-chips">{% for s, n in st.today %}<a class="st-chip {{ s }}" style="text-decoration:none" href="{{ url_for('slowtrans.chunks', status=s) }}">{{ s }} {{ n }}</a>{% endfor %}</div>
+    {% if st.vtoday or st.v_enabled %}<div class="st-chips"><span class="st-muted">Stokes V{% if not st.v_enabled %} (disabled){% endif %}:</span>{% for s, n in st.vtoday %}<span class="st-chip {{ s }}">{{ s }} {{ n }}</span>{% else %}<span class="st-muted">none yet</span>{% endfor %}</div>{% endif %}
   </div>
 
   <div class="st-tile">

@@ -16,7 +16,8 @@
   <table class="st-t">
     <thead><tr><th>stamp (UTC)</th><th>status</th><th>detail</th><th class="num">sb</th><th class="num">Dec</th><th class="num">sun &deg;</th>
       <th>bcal</th><th class="num" title="median local sigma of the difference images, image-unit mJy">&sigma; 13 / 26 / 52</th><th class="num">flag %</th>
-      <th class="num" title="detections / events">det / ev</th><th class="num">t_proc s</th><th>inj</th></tr></thead>
+      <th class="num" title="detections / events">det / ev</th><th class="num">t_proc s</th><th>inj</th>
+      {% if has_v %}<th title="Stokes V processing of the chunk (h20 V worker): status, detections / events, seconds">Stokes V</th>{% endif %}</tr></thead>
     <tbody>
     {% for r in rows %}
     <tr>
@@ -27,6 +28,7 @@
       <td class="mono">{{ r.bcal }}</td><td class="num">{{ r.sig }}</td><td class="num">{{ r.flag }}</td>
       <td class="num">{{ r.det }}</td><td class="num">{{ r.t_proc }}</td>
       <td>{% if r.inj is none %}{% elif r.inj %}<span class="st-chip done">recovered</span>{% else %}<span class="st-chip failed">missed</span>{% endif %}</td>
+      {% if has_v %}<td>{% if r.v %}<span class="st-chip {{ r.v.status }}" title="{{ r.v.detail }}">V {{ r.v.status }}</span>{% if r.v.status in ('done', 'failed') %} <span class="st-muted">{{ r.v.det }} &middot; {{ r.v.t_proc }} s</span>{% endif %}{% endif %}</td>{% endif %}
     </tr>
     {% endfor %}
     </tbody>

@@ -39,6 +39,8 @@
       <div>{% for k, t in all_labels %}<label class="cb"><input type="checkbox" name="label" value="{{ k }}" {{ 'checked' if k in form.labels }}> {{ t }}</label>{% endfor %}</div>
       <div style="margin-top:4px">
         <label class="cb"><input type="checkbox" name="inj" value="1" {{ 'checked' if form.inj }}> include test injections</label>
+        <label class="cb" title="Stokes I (total intensity) and / or Stokes V (circular polarisation) candidates">Stokes
+          <select name="stokes">{% for k, t in stokes_choices %}<option value="{{ k }}" {{ 'selected' if form.stokes == k }}>{{ t }}</option>{% endfor %}</select></label>
       </div>
       <div style="margin-top:6px;display:flex;gap:10px;align-items:center">
         <label class="cb" title="list earlier candidates within this radius of each one (whole database)">earlier within
@@ -63,12 +65,13 @@
   <table class="st-t">
     <thead><tr><th></th><th>name</th><th>UTC (peak)</th><th>RA</th><th>Dec</th>{% if cone %}<th class="num">sep &prime;</th>{% endif %}
       <th class="num">S/N</th><th class="num">s_true mJy</th><th class="num">duration s</th><th>timescales</th><th>label</th><th>flags</th>
-      <th title="earlier candidates within {{ prev_r }}&prime; of this one, nearest first (whole database)">earlier &le; {{ prev_r }}&prime;</th><th>review</th></tr></thead>
+      <th title="earlier candidates of the same Stokes within {{ prev_r }}&prime; of this one, nearest first (whole database)">earlier &le; {{ prev_r }}&prime;</th>
+      {% if show_assoc %}<th title="the other Stokes within {{ assoc_r }}&prime; at any time: Stokes V candidates for an I candidate, Stokes I for a V one; highlighted = overlapping in time (same chunk or within 10 min), listed first">other Stokes &le; {{ assoc_r }}&prime;</th>{% endif %}<th>review</th></tr></thead>
     <tbody>
     {% for r in rows %}
     <tr data-cand="{{ r.id }}" data-name="{{ r.name }}" data-url="{{ r.base }}">
       <td>{% if r.thumb %}<a href="{{ r.url }}"><img class="thumb" src="{{ r.thumb }}" alt="" loading="lazy" onerror="this.style.display='none'"></a>{% endif %}</td>
-      <td class="mono"><a href="{{ r.url }}">{{ r.name }}</a></td>
+      <td class="mono"><a href="{{ r.url }}">{{ r.name }}</a>{% if r.vbadge %} <span class="st-lab stokesV" title="{{ r.vtitle }}">{{ r.vbadge }}</span>{% endif %}</td>
       <td class="mono">{{ r.utc }}</td>
       <td class="mono" title="{{ r.ra_deg }}&deg;">{{ r.ra }}</td>
       <td class="mono" title="{{ r.dec_deg }}&deg;">{{ r.dec }}</td>
@@ -82,6 +85,9 @@
       <td class="st-earlier">{% for x in r.earlier[:4] %}<a class="st-lab {{ x.label }}" href="{{ x.url }}"
           title="{{ x.name }} &middot; {{ x.utc }} &middot; {{ x.sep }}&prime; away &middot; S/N {{ x.snr }} &middot; {{ x.label_text }}{{ ' &middot; injection' if x.injection }}">#{{ x.id }} {{ x.utc[5:10] }} {{ x.sep }}&prime;</a>
         {% endfor %}{% if r.earlier|length > 4 %}<span class="st-muted" title="{% for x in r.earlier[4:] %}#{{ x.id }} {{ x.utc }} {{ x.sep }}&prime; {{ x.label_text }}&#10;{% endfor %}">+{{ r.earlier|length - 4 }} more</span>{% endif %}</td>
+      {% if show_assoc %}<td class="st-earlier st-assoc">{% for x in r.assoc[:4] %}<a class="st-lab {{ x.label }}{{ ' st-sim' if x.overlap }}" href="{{ x.url }}"
+          title="{{ x.name }} &middot; Stokes {{ x.badge }} &middot; {{ x.utc }} ({{ 'overlapping in time' if x.overlap else x.dt }}) &middot; {{ x.sep }}&prime; away &middot; S/N {{ x.snr }} &middot; {{ x.label_text }}{{ ' &middot; injection' if x.injection }}">{{ x.badge }} #{{ x.id }} {{ 'same time' if x.overlap else x.utc[5:10] }} {{ x.sep }}&prime;</a>
+        {% endfor %}{% if r.assoc|length > 4 %}<span class="st-muted" title="{% for x in r.assoc[4:] %}{{ x.badge }} #{{ x.id }} {{ x.utc }} {{ x.sep }}&prime; {{ x.label_text }}&#10;{% endfor %}">+{{ r.assoc|length - 4 }} more</span>{% endif %}</td>{% endif %}
       <td class="st-rb">{% for k, t in labels %}<button data-st-action="label" data-label="{{ k }}" class="{{ 'on' if r.label == k }}">{{ t }}</button>{% endfor %}<button data-st-action="label" data-label="unreviewed" title="back to unreviewed">clear</button></td>
     </tr>
     {% endfor %}

@@ -46,10 +46,20 @@ for m in 40 100; do
 done
 sed -E "s|^CPUAffinity=.*$|CPUAffinity=$AFF|" "$REPO/systemd/$UNIT" | \
   ssh "$H20" "mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/$UNIT.new && mv ~/.config/systemd/user/$UNIT.new ~/.config/systemd/user/$UNIT && systemctl --user daemon-reload && systemctl --user enable $UNIT >/dev/null 2>&1; echo unit installed"
+# Stokes V (2026-12-12): the cross-hand puller is independent of the chunk workers -> install + restart it every deploy
+# (a restart only re-runs one rsync pass); the V worker unit is installed when present and restarted like the I unit.
+ssh "$H20" "mkdir -p $ROOT/xpol"
+cat "$REPO/systemd/dsart_slowtrans_xpull.service" | \
+  ssh "$H20" "cat > ~/.config/systemd/user/dsart_slowtrans_xpull.service && systemctl --user daemon-reload && systemctl --user enable dsart_slowtrans_xpull >/dev/null 2>&1 && systemctl --user restart dsart_slowtrans_xpull; echo xpull unit installed + restarted"
+VUNIT=dsart_slowtrans_vworker.service
+if [ -f "$REPO/systemd/$VUNIT" ]; then
+  sed -E "s|^CPUAffinity=.*$|CPUAffinity=$AFF|" "$REPO/systemd/$VUNIT" | \
+    ssh "$H20" "cat > ~/.config/systemd/user/$VUNIT && systemctl --user daemon-reload && systemctl --user enable $VUNIT >/dev/null 2>&1; echo V unit installed"
+fi
 
 # import check with the h20 environment before (re)starting
 ssh "$H20" "cd $ROOT/tmp && PYTHONPATH=$CODE/src DSART_SLOWTRANS_CONFIG=$CODE/configs/slowtrans.yaml MKL_INTERFACE_LAYER=GNU,LP64 \
-  /home/ubuntu/anaconda3/envs/casa38/bin/python -c 'import dsart.slowtrans.worker, dsart.slowtrans.msprep, dsart.slowtrans.imaging, dsart.slowtrans.peel, dsart.slowtrans.carry, dsart.slowtrans.inject, dsart.slowtrans.selfcal; from dsart.slowtrans.common import load_config; c=load_config(); print(\"import ok, config\", c[\"_hash\"])'"
+  /home/ubuntu/anaconda3/envs/casa38/bin/python -c 'import dsart.slowtrans.worker, dsart.slowtrans.msprep, dsart.slowtrans.imaging, dsart.slowtrans.peel, dsart.slowtrans.carry, dsart.slowtrans.inject, dsart.slowtrans.selfcal, dsart.slowtrans.vworker, dsart.slowtrans.vms, dsart.slowtrans.vproducts, dsart.slowtrans.xyphase, dsart.slowtrans.xpull; from dsart.slowtrans.common import load_config; c=load_config(); print(\"import ok, config\", c[\"_hash\"])'"
 
 [ "$ACTION" = "--no-restart" ] && { echo "synced; not restarted"; exit 0; }
 busy() { ssh "$H20" "python3 -c \"import json, os; w=json.load(open('$ROOT/state/workers.json')).get('workers',{}); print(sum(1 for v in w.values() if v.get('key') and v.get('pid') and os.path.exists('/proc/%d' % v['pid'])))\" 2>/dev/null || echo 0"; }
@@ -65,5 +75,11 @@ if ssh "$H20" "systemctl --user is-active --quiet $UNIT"; then
 else
   ssh "$H20" "systemctl --user start $UNIT"
 fi
+if [ -f "$REPO/systemd/$VUNIT" ]; then
+  # V jobs are independent of I jobs; a restart re-queues the claimed V chunks
+  ssh "$H20" "systemctl --user restart $VUNIT"
+fi
 sleep 3
 ssh "$H20" "systemctl --user --no-pager status $UNIT | head -8"
+[ -f "$REPO/systemd/$VUNIT" ] && ssh "$H20" "systemctl --user --no-pager status $VUNIT | head -5"
+true
