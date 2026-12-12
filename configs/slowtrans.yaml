@@ -266,6 +266,11 @@ stokes_v:                     # Stokes V search (user request 2026-12-11; plan s
   leakage:                    # LABEL 'leakage': a NVSS source within radius with |V| / I_app < max_frac
     radius_arcmin: 1.0
     max_frac: 0.03
+  reject:                     # V-only auto-rejects (user decision 2026-12-12; dropped before the DB like I's); null disables
+    elongation_max: 2.5       # 'elongated': detection-image axis ratio / PSF axis ratio > this = a sidelobe spoke (3C228
+                              # spoke 2.9-4.6 on day 1; I injections <= 1.94, pulsars <= 1.54)
+    weak_in_vis_snr_max: 3.0  # 'weak_in_vis': visibility S/N < this whatever the flux ratio (day-1 faint V cands 0.9-2.9;
+                              # I injections at image S/N 7-10 >= 3.3, V injections >= 6.4)
   injection:                  # V test injections into XY/YX (deterministic per chunk: sha1(key) % every_n_chunks == 0)
     enabled: true
     every_n_chunks: 12

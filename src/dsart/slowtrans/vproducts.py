@@ -17,7 +17,8 @@ sidelobes are not -V events), and are grouped into events per sign (group.same_p
 the sign-flipped cube, so every event flux / S/N is positive; events.json carries "sign").
 
 Vetoes reused from I (spectra.event_checks on the V visibilities phase-rotated to the event, x sign): narrowband,
-not_in_vis; group.moving_events with the previous V bundle as support; planets / pulsars labelled and exempt. Not
+not_in_vis; group.moving_events with the previous V bundle as support; planets / pulsars labelled and exempt. V-only
+rejects (v_extra_reasons, 2026-12-12): elongated (sidelobe spokes of direction-dependent I->V leakage), weak_in_vis. Not
 used for V v1: not_in_outriggers / structured_field (no core+outrigger imaging of V) and the field-gain label (a gain
 glitch has no V). New LABEL (never a reject): `leakage` = an NVSS source within stokes_v.leakage.radius_arcmin whose
 apparent I (S_NVSS x PB x fluxscale, image units like the V flux) is so bright that |V| / I < leakage.max_frac.
@@ -46,13 +47,35 @@ log = logging.getLogger("dsart.slowtrans.vproducts")
 TINT_S = 12.885
 CUT_PX = P.CUT_PX
 V_DEFAULTS = dict(nsig=7.0, widths=[1, 2, 4, 8], min_true_mjy=None, max_events_per_chunk=2, twin_max_ratio=0.7,
-                  leakage=dict(radius_arcmin=1.0, max_frac=0.03), sign_contrast=True)
+                  leakage=dict(radius_arcmin=1.0, max_frac=0.03), sign_contrast=True,
+                  reject=dict(elongation_max=2.5, weak_in_vis_snr_max=3.0))
 
 
 def vcfg(cfg: dict) -> dict:
     sv = dict(V_DEFAULTS, **((cfg or {}).get("stokes_v") or {}))
     sv["leakage"] = dict(V_DEFAULTS["leakage"], **(sv.get("leakage") or {}))
+    sv["reject"] = dict(V_DEFAULTS["reject"], **(sv.get("reject") or {}))
     return sv
+
+
+def v_extra_reasons(e: dict, vrej: dict) -> list:
+    """The V-only auto-reject tests (user decision 2026-12-12), on an event whose checks / elongation are filled:
+    'elongated'   elongation > elongation_max: a sidelobe spoke / stripe, not an unresolved source (the first V day:
+                  3 of 5 sky candidates, e.g. a 3C228 spoke at 2.9-4.6; injections <= 1.94);
+    'weak_in_vis' visibility S/N < weak_in_vis_snr_max whatever the flux ratio (I's not_in_vis also needs flux ratio
+                  < 0.4): the V visibilities at the position are dominated by time-variable leakage confusion (3 of 5
+                  sky candidates at 0.9-2.9; 82 I injections at image S/N 7-10 all >= 3.3, V injections >= 6.4).
+    Either threshold None disables that test."""
+    out = []
+    ch = e.get("checks") or {}
+    el, emax = e.get("_elongation"), vrej.get("elongation_max")
+    if emax is not None and el is not None and float(el) > float(emax):
+        out.append("elongated")
+    vs, vmax = ch.get("vis_snr"), vrej.get("weak_in_vis_snr_max")
+    if vmax is not None and vs is not None and np.isfinite(float(vs)) and float(vs) < float(vmax) \
+            and "not_in_vis" not in (ch.get("reasons") or []):
+        out.append("weak_in_vis")
+    return out
 
 
 def search_cfg(cfg: dict) -> dict:
@@ -455,6 +478,7 @@ def run(ctx: dict) -> dict:
     G.annotate_planets(evs, float(cs.get("planet_annotate_arcmin", G.PLANET_ANNOTATE_ARCMIN)))
     G.annotate_pulsars(evs, float(cs.get("pulsar_annotate_arcmin", G.PULSAR_ANNOTATE_ARCMIN)))
     rejected: list = []
+    psf_obj = G.PSF.from_fits(ctx.get("psf_fits"))
     if spec_res is not None and spec_res.get("flux") is not None:
         freq = spec_res["freq"]
         for k, e in enumerate(spec_evs):
@@ -480,6 +504,14 @@ def run(ctx: dict) -> dict:
                 ch = evs[k].setdefault("checks", dict(tested=False, reasons=[]))
                 ch.setdefault("reasons", []).append("moving")
                 ch["track"] = t
+        vrej = sv["reject"]
+        for e in evs:                         # V-only tests: elongated (sidelobe spokes), weak_in_vis
+            e["_elongation"] = G.event_elongation(e, cubes[e["sign"]], psf_obj)
+            extra = v_extra_reasons(e, vrej)
+            ch = e.setdefault("checks", dict(tested=False, reasons=[]))
+            ch["elongation"] = e["_elongation"]
+            if extra:
+                ch.setdefault("reasons", []).extend(extra)
         match_injection_signed(evs, inj, n_carry, extra=pext)
         for e in evs:
             if G.exempt_reason(e) and (e.get("checks") or {}).get("reasons"):
@@ -511,7 +543,7 @@ def run(ctx: dict) -> dict:
     for sgn in (1, -1):                       # informational annotations on the sign-flipped cube
         sub = [e for e in evs if e["sign"] == sgn]
         if sub:
-            G.annotate(sub, cubes[sgn], geom, fluxscale, G.PSF.from_fits(ctx.get("psf_fits")), ctx.get("bright_sources"))
+            G.annotate(sub, cubes[sgn], geom, fluxscale, psf_obj, ctx.get("bright_sources"))
     try:
         nv = G.nvss(40)
     except Exception:
@@ -635,12 +667,13 @@ def run(ctx: dict) -> dict:
             e["product_errors"] = errors
     t_products = time.time() - T1
     rej_counts = {r: sum(1 for e in rejected if r in e["checks"]["reasons"])
-                  for r in ("narrowband", "not_in_vis", "moving", "rank", "sign_twin")}
-    P._write_rejected(outdir, rejected, dict(rej, stokes="V"), stamp)
+                  for r in ("narrowband", "not_in_vis", "elongated", "weak_in_vis", "moving", "rank", "sign_twin")}
+    P._write_rejected(outdir, rejected, dict(rej, stokes="V", v_reject=sv["reject"]), stamp)
     _patch_rejected(outdir, rejected)
     if rejected:
         _say(ctx, f"auto-reject: dropped {len(rejected) - n_rank} of {len(evs) + len(rejected)} V events (narrowband "
-                  f"{rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, moving {rej_counts['moving']}, "
+                  f"{rej_counts['narrowband']}, not_in_vis {rej_counts['not_in_vis']}, elongated {rej_counts['elongated']}, "
+                  f"weak_in_vis {rej_counts['weak_in_vis']}, moving {rej_counts['moving']}, "
                   f"opposite-sign twins {rej_counts['sign_twin']}); "
                   f"{n_rank} more beyond the brightest {max_ev}"
                   + ("; THE INJECTION WAS REJECTED" if any(e.get("injection") for e in rejected) else ""))

@@ -428,16 +428,23 @@ def annotate(evs: list[dict], cube: np.ndarray, geom, fluxscale: float, psf: PSF
         e["nvss"] = nearest_nvss(nv, e["ra"], e["dec"]) if nv is not None else None
         e["near_bright"] = near_bright(e["ra"], e["dec"], bright)
         e["bright_arm"] = bright_arm(e["ra"], e["dec"], arm_src)
-        hy = slice(max(e["_y"] - 8, 0), e["_y"] + 9)
-        hx = slice(max(e["_x"] - 8, 0), e["_x"] + 9)
-        try:
-            D = test_image(cube, e["_w"], e["_stat"], e["_t"], hy, hx)
-            ar = axis_ratio(D, e["_y"] - hy.start, e["_x"] - hx.start)
-        except Exception:
-            ar = float("nan")
-        ref = psf.axis_ratio if psf is not None else 1.0
-        e["elongation"] = round(ar / ref, 2) if np.isfinite(ar) else None
+        e["elongation"] = event_elongation(e, cube, psf)
     psf_sidelobe_of(evs, psf)
+
+
+def event_elongation(e: dict, cube: np.ndarray, psf: PSF | None) -> float | None:
+    """Second-moment axis ratio of the event's detection image (17x17 px around the peak) / the PSF's axis ratio;
+    None when it cannot be measured. Real transients are unresolved: 537 injections of the 12-09/11 campaign <= 1.94,
+    pulsar events <= 1.54; sidelobe spokes / stripes 2.9-4.6 (Stokes V auto-reject, user decision 2026-12-12)."""
+    hy = slice(max(e["_y"] - 8, 0), e["_y"] + 9)
+    hx = slice(max(e["_x"] - 8, 0), e["_x"] + 9)
+    try:
+        D = test_image(cube, e["_w"], e["_stat"], e["_t"], hy, hx)
+        ar = axis_ratio(D, e["_y"] - hy.start, e["_x"] - hx.start)
+    except Exception:
+        ar = float("nan")
+    ref = psf.axis_ratio if psf is not None else 1.0
+    return round(ar / ref, 2) if np.isfinite(ar) else None
 
 
 PLANET_ANNOTATE_ARCMIN = 5.0

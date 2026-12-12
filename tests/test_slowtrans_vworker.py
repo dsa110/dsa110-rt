@@ -369,6 +369,37 @@ def test_sign_twins():
     assert vproducts.sign_twins([main, late], 3.0, 0.7, 16) == {}
 
 
+def test_v_extra_reasons():
+    """elongated / weak_in_vis (user decision 2026-12-12); None thresholds disable; not double-counted with not_in_vis."""
+    vrej = vproducts.vcfg({})["reject"]
+    assert vrej == dict(elongation_max=2.5, weak_in_vis_snr_max=3.0)
+    ok = dict(_elongation=1.4, checks=dict(tested=True, reasons=[], vis_snr=8.0))
+    assert vproducts.v_extra_reasons(ok, vrej) == []
+    spoke = dict(_elongation=3.4, checks=dict(tested=True, reasons=[], vis_snr=8.0))
+    assert vproducts.v_extra_reasons(spoke, vrej) == ["elongated"]
+    faint = dict(_elongation=1.8, checks=dict(tested=True, reasons=[], vis_snr=2.1))
+    assert vproducts.v_extra_reasons(faint, vrej) == ["weak_in_vis"]
+    niv = dict(_elongation=None, checks=dict(tested=True, reasons=["not_in_vis"], vis_snr=0.5))
+    assert vproducts.v_extra_reasons(niv, vrej) == []
+    untested = dict(_elongation=None, checks=dict(tested=False, reasons=[]))     # no spectra -> never rejects
+    assert vproducts.v_extra_reasons(untested, vrej) == []
+    off = vproducts.vcfg({"stokes_v": {"reject": {"elongation_max": None, "weak_in_vis_snr_max": None}}})["reject"]
+    assert vproducts.v_extra_reasons(dict(spoke, checks=faint["checks"]), off) == []
+
+
+def test_event_elongation_blob_vs_spoke():
+    """A PSF-like blob is ~1; a sidelobe-like stripe through the peak is >> 2.5."""
+    n, T = 64, 6
+    cube = np.zeros((T, n, n), np.float32)
+    yy, xx = np.mgrid[:n, :n]
+    cube[2] += np.exp(-((xx - 30) ** 2 + (yy - 30) ** 2) / (2 * 1.5 ** 2))
+    stripe = np.exp(-((xx - 30) - 0.5 * (yy - 30)) ** 2 / (2 * 1.2 ** 2)) * np.exp(-((yy - 30) / 7.0) ** 2)
+    cube[4] += stripe
+    e = dict(_y=30, _x=30, _w=1, _stat="sym", _t=2)
+    assert G.event_elongation(e, cube, None) < 1.3
+    assert G.event_elongation(dict(e, _t=4), cube, None) > 2.5
+
+
 # ----------------------------------------------------------------------------------------------- V injections
 def test_v_injection_deterministic_fraction(monkeypatch):
     monkeypatch.setattr(msprep, "meridian_j2000", lambda dec, mjd: (np.radians(30.0), dec))

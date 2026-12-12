@@ -101,12 +101,31 @@ Results for 2026-12-12, refant name 28 (index 27), bcal `2026-12-12_0318+164`. O
 - Calibrates (bcal re-referenced to the table's refant, then φ) and writes a 4-pol MS. AOFlagger runs, and flags are restored if AOFlagger dropped them.
 - Makes a dirty V image per integration and builds a cube with the same window/detrend as I.
 - Two-sided detection at 13/26/52/103 s (103 s is V-only, user decision 12-11).
-- Rejections:
+- Rejections (dropped before the DB; listed in the bundle's `rejected.json`):
+  - from I, on the V visibilities: `narrowband`, `not_in_vis`, `moving` (planets and catalogue pulsars exempt)
   - opposite-sign twin (D < 0 beside a transient): `sign_twin`
+  - `elongated` (since 12-12 15:00): elongation (detection-image axis ratio / PSF axis ratio) > `stokes_v.reject.elongation_max` = 2.5
+  - `weak_in_vis` (since 12-12 15:00): visibility S/N < `stokes_v.reject.weak_in_vis_snr_max` = 3, whatever the flux ratio
   - top 2 per chunk: `rank`
 - `leakage` label: NVSS within 1′ with |V|/I_app < 3 %.
 - V injections in every 12th chunk (20–100 mJy).
 - Status values: `done`, `failed`, `no_xpol` (cross-hand files missing after 600 s) and `skipped_lag` (> 90 min queued).
+
+## False positives on day 1 and the two V-only rejects (2026-12-12)
+
+The first 6 h on sky gave 5 sky V events: 4 candidates, deleted from the DB at 14:59 (backup: `slowtrans-20261212-pre-vdelete.db` + `-files.tar.gz`).
+
+- **SV261212_122340_J0947+1501** (2 events, −V, S/N 8.6) is a sidelobe spoke of 3C228, 0.9° away. Elongation 3.8 and 4.6.
+  - Cause: direction-dependent I→V leakage. The dishes do not track, so a source's leakage changes as it drifts through the beam, and the per-pixel detrend cannot remove it. The V image is dirty with no leakage subtraction, so a bright source's time-variable V sidelobes become transients.
+  - The X–Y phase choice did not cause it. Re-imaged in U, the field-only phase would have given +9.1 mJy/beam there vs +7.4 with the installed table.
+- **SV261212_103722_J0810+1415, _113403_J0907+1409, _114631_J0923+1848** (S/N 7.2–7.6): faint, band-limited at 1323–1358 MHz, visibility S/N 0.9–2.9.
+  - The narrow-band test cannot fire this faint: it needs ≥ 7σ inside ≤ 35 MHz. It is unsafe to loosen, because noise alone gives a narrow-band ratio of ~1.2 at whole-band S/N ~3.
+- The two rejects catch all 5 events and none of the 4 V injections (vis S/N ≥ 6.4, elongation ≤ 1.69).
+  - On I history: 0 of 549 I injections in the DB would fail either test (elongation ≤ 1.94, vis S/N ≥ 3.26).
+- **Caveat on `weak_in_vis`.** `vis_snr` is the visibility step over the first-difference scatter of the visibility light curve at the position (planes outside the event). It does not say whether the source is *in* the visibilities. The flux ratio does that, and it is ~1 for the V false positives (0.88–1.29) as well as for real sources.
+  - A source whose own variability outside the event dominates that scatter levels off at vis S/N ~2 *however bright it is*. PSR B1133+16 in I: 4 of 9 events < 3 (1.84 three times) at image S/N 7–9, flux ratio 0.97–1.02.
+  - Catalogue pulsars and planets are exempt. An unknown, repeatedly variable V source (a flare star with several flares in a chunk, a scintillating new pulsar) is rejected.
+  - A better test would scale the event's roughness by that of nearby off-source positions: field confusion is rough everywhere, intrinsic variability only at the source.
 
 ## Web / DB
 

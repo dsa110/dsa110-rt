@@ -123,6 +123,7 @@ def env(tmp_path, monkeypatch):
     open(os.path.join(e.cal, BCAL, "ANTENNA", "table.dat"), "wb").write(b"a" * 10)
     cfg = yaml.safe_load(open(os.path.join(HERE, "..", "configs", "slowtrans.yaml")))
     cfg["h23"].update(corr_dir=e.corr, root=e.root, db=e.db, products=e.products, saved=e.saved, cal_dir=e.cal)
+    cfg.setdefault("stokes_v", {})["enabled"] = False      # the tests' baseline, whatever the live repo config says
     e.cfg_path = str(tmp_path / "slowtrans.yaml")
     yaml.safe_dump(cfg, open(e.cfg_path, "w"))
     monkeypatch.setenv("DSART_SLOWTRANS_CONFIG", e.cfg_path)
