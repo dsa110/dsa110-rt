@@ -242,6 +242,12 @@ image step (`spectra.event_checks`); thresholds in `configs/slowtrans.yaml` `rej
   the previous chunk's events (kept and rejected, read from its bundle) as support so a pass crossing the boundary is
   caught whole. Needs no visibilities. On 2026-12-07 it found the GNSS passes at 09:28, 12:02-12:14 (the "band-bottom
   emitter") and 18:11-18:18 and nothing in any other chunk since the filters went live.
+  Since 2026-12-13 (user decision, `reject.moving.iterate`): the union of the single-refit tracks and tracks refitted
+  until their membership stops changing. The single refit decides membership from the line through the FIRST
+  membership, so a member of a short, noisy track can stay out: V cand 973 (a satellite) was 4.3' from its final
+  7-event line. Iterating alone also drops events (the line drifts; a grown track takes another track's members), so
+  the union only ever adds. Over the December bundles: +4 events (973, two of the 12-07 18:11-18:18 pass, labelled
+  sidelobe J2239+1712), 0 injections.
 * `not_in_outriggers` (user request 2026-12-08; `spectra.outrigger_check`): run on every event that gets
   core+outrigger cutouts, so it needs no visibilities beyond those. fo = max of the outrigger diff
   (during - (before+after)/2, 3" pixels, tclean of the raw bcal-only all-antenna MS) within 30" of the core position;

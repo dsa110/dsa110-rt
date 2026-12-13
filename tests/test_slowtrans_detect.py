@@ -1130,3 +1130,43 @@ def test_elongation_reject():
     s2 = dict(_y=30, _x=30, _w=1, _stat="sym", _t=4)
     assert P.elongation_reject([s2], cube, None, dict(enabled=False, max=2.5)) == 0 and "checks" not in s2
     assert P.elongation_reject([s2], cube, None, dict(enabled=True, max=None)) == 0
+
+
+# cand 973 (SV261212_175429_J1526+1607): a GNSS-speed satellite pass, chunk 2026-12-12T17:53:24 (time, ra, dec, snr)
+_SAT_V = [("17:54:29", 231.6562, 16.1235, 7.1), ("17:55:33", 231.8942, 16.4842, 8.4), ("17:56:25", 232.1389, 16.8669, 8.0),
+          ("17:55:21", 231.8942, 16.4842, 7.8), ("17:53:12", 231.2174, 15.4846, 7.4), ("17:56:38", 232.2674, 17.0275, 7.1),
+          ("17:56:12", 232.1389, 16.8669, 7.0), ("17:55:08", 231.8361, 16.3954, 7.0)]
+_SAT_I = [("17:56:06", 232.0165, 16.6895, 7.2), ("17:54:29", 231.6504, 16.1179, 11.1), ("17:56:12", 232.1447, 16.8446, 11.0),
+          ("17:52:59", 231.2231, 15.4846, 10.5), ("17:55:21", 231.8942, 16.4842, 10.3), ("17:55:08", 231.836, 16.3899, 10.2),
+          ("17:56:38", 232.2674, 17.0275, 9.9), ("17:57:04", 232.3904, 17.2048, 9.9), ("17:52:46", 231.1598, 15.3956, 9.8),
+          ("17:53:37", 231.3441, 15.6903, 9.7), ("17:55:59", 232.0805, 16.7559, 9.6), ("17:55:33", 231.9581, 16.5729, 9.1),
+          ("17:54:16", 231.5231, 15.9625, 9.0), ("17:53:50", 231.4711, 15.8514, 8.9), ("17:53:37", 231.4076, 15.7569, 8.9),
+          ("17:56:19", 232.2031, 16.9333, 8.8), ("17:57:04", 232.326, 17.1384, 8.3), ("17:54:35", 231.7142, 16.2123, 8.1),
+          ("17:54:55", 231.7722, 16.3011, 8.0), ("17:53:25", 231.2749, 15.5958, 7.7), ("17:57:29", 232.4461, 15.6545, 7.3),
+          ("17:57:16", 232.4549, 17.299, 7.0)]
+
+
+def _sat_pts(rows):
+    from dsart.slowtrans.common import parse_utc
+    return [dict(t_s=parse_utc("2026-12-12T" + t).timestamp(), ra=ra, dec=dec, snr=s) for t, ra, dec, s in rows]
+
+
+def test_moving_iterated_union_catches_cand973():
+    """User decision 2026-12-13: the single refit missed the V event at 17:54:29 (4.3' from the final 7-event line,
+    outside 6' of the first membership's); the union with the iterated refit catches it and keeps every original flag."""
+    v = _sat_pts(_SAT_V)
+    one = G.moving_events(v, None, iterate=False)
+    both = G.moving_events(v, None)
+    assert sorted(one) == [1, 2, 3, 4, 5, 6, 7] and 0 not in one
+    assert set(one) <= set(both) and 0 in both and both[0]["refit"] == "iterated" and both[0]["track"] >= 1000
+    assert all(both[k] == one[k] for k in one)                 # the original tracks' info is kept
+    assert SP.reject_cfg(None)["moving"]["iterate"] is True
+
+
+def test_moving_stokes_i_support_catches_cand973():
+    """User decision 2026-12-13: the same chunk's Stokes I events (20 on the pass) as support catch the V event
+    even with the single refit; support events are never returned."""
+    v, i = _sat_pts(_SAT_V), _sat_pts(_SAT_I)
+    tr = G.moving_events(v, i, iterate=False)
+    assert 0 in tr and set(tr) <= set(range(len(v)))
+    assert all(k in tr for k in range(len(v)))

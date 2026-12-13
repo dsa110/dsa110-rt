@@ -327,12 +327,13 @@ TRACK_V_DEG_MIN = (0.05, 30.0)     # apparent speed range, deg / minute
 
 
 def find_tracks(evs: list[dict], min_n: int = TRACK_MIN_N, tol_arcmin: float = TRACK_TOL_ARCMIN,
-                v_range=TRACK_V_DEG_MIN, max_seed: int = 80) -> dict:
+                v_range=TRACK_V_DEG_MIN, max_seed: int = 80, iterate: bool = False) -> dict:
     """Moving sources among a set of events (the web's 'moving' label; the h20 auto-reject via moving_events).
     evs: dicts with id, t_s (seconds),
     ra, dec, snr. Greedy, brightest pairs first: a pair (i, j) at different times defines a velocity; every unused
     event within tol_arcmin of the line at its own time joins; >= min_n members at >= 3 distinct times make a track
-    (velocity refitted by least squares, members recomputed once). Returns {id: {track, n, v_deg_min, pa_deg}}.
+    (velocity refitted by least squares, members recomputed once; iterate=True: refit + recompute until the
+    membership stops changing, at most 5 times). Returns {id: {track, n, v_deg_min, pa_deg}}.
 
     Live 2026-12-07T092802: 52 events, 34 on 5 tracks - a GPS satellite (narrowband ~1384-1387 MHz, 0.52 deg/min
     NE) and its grating-lobe ghosts ~1.2-1.5 deg apart in Dec, each ghost its own parallel track."""
@@ -364,6 +365,16 @@ def find_tracks(evs: list[dict], min_n: int = TRACK_MIN_N, tol_arcmin: float = T
         v = (tm[:, None] * (P[mem] - P[mem].mean(0))).sum(0) / (tm * tm).sum()
         p0 = P[mem].mean(0) - v * T[mem].mean()
         mem = np.nonzero(~used & (np.hypot(*(P - p0 - np.outer(T, v)).T) < tol))[0]
+        for _ in range(5 if iterate else 0):
+            tm = T[mem] - T[mem].mean()
+            if mem.size < 2 or np.ptp(tm) <= 0:
+                break
+            v = (tm[:, None] * (P[mem] - P[mem].mean(0))).sum(0) / (tm * tm).sum()
+            p0 = P[mem].mean(0) - v * T[mem].mean()
+            m2 = np.nonzero(~used & (np.hypot(*(P - p0 - np.outer(T, v)).T) < tol))[0]
+            if np.array_equal(m2, mem):
+                break
+            mem = m2
         spd = float(np.hypot(*v)) * 60.0
         if mem.size < min_n or np.unique(np.round(T[mem])).size < 3 or not (v_range[0] <= spd <= v_range[1]):
             continue
@@ -376,16 +387,28 @@ def find_tracks(evs: list[dict], min_n: int = TRACK_MIN_N, tol_arcmin: float = T
 
 
 def moving_events(evs: list[dict], prev: list[dict] | None = None, min_n: int = TRACK_MIN_N,
-                  tol_arcmin: float = TRACK_TOL_ARCMIN, v_deg_min=TRACK_V_DEG_MIN) -> dict:
-    """{index into evs: track} for this chunk's events on a moving-source track (find_tracks). prev: the previous
-    chunk's events (kept and rejected), used only as support so a pass crossing the chunk boundary is caught whole;
-    they are never returned. Both lists: dicts with t_s (seconds), ra, dec, snr. User decision 2026-12-07: events on
-    a track are dropped before the DB (satellite passes: 09:28, 12:02-12:14 and 18:11-18:18 UTC that day)."""
+                  tol_arcmin: float = TRACK_TOL_ARCMIN, v_deg_min=TRACK_V_DEG_MIN, iterate: bool = True) -> dict:
+    """{index into evs: track} for this chunk's events on a moving-source track (find_tracks). prev: support events
+    (the previous chunk's, kept and rejected, so a pass crossing the chunk boundary is caught whole; for Stokes V
+    also the same chunk's Stokes I events), never returned. Both lists: dicts with t_s (seconds), ra, dec, snr.
+    User decision 2026-12-07: events on a track are dropped before the DB (satellite passes: 09:28, 12:02-12:14 and
+    18:11-18:18 UTC that day).
+
+    iterate (user decision 2026-12-13): the union of the single-refit tracks and the iterated-refit tracks
+    (find_tracks(iterate=True)). The single refit decides membership from the line of the FIRST membership, so a
+    member of a short, noisy track can stay outside it (cand 973, a V satellite event 4.3' from its final 7-event
+    line, outside 6' of the first one). Iterating alone can also drop events (the line drifts; a grown track takes
+    another track's members), hence the union: it only ever adds (December bundles: +4 events, 0 injections)."""
     pts = [dict(id=("p", k), t_s=float(e["t_s"]), ra=float(e["ra"]), dec=float(e["dec"]), snr=float(e["snr"]))
            for k, e in enumerate(prev or [])]
     pts += [dict(id=("t", k), t_s=float(e["t_s"]), ra=float(e["ra"]), dec=float(e["dec"]), snr=float(e["snr"]))
             for k, e in enumerate(evs)]
-    tr = find_tracks(pts, int(min_n), float(tol_arcmin), tuple(float(v) for v in v_deg_min))
+    vr = tuple(float(v) for v in v_deg_min)
+    tr = find_tracks(pts, int(min_n), float(tol_arcmin), vr)
+    if iterate:
+        for i, t in find_tracks(pts, int(min_n), float(tol_arcmin), vr, iterate=True).items():
+            if i not in tr:
+                tr[i] = dict(t, track=1000 + int(t["track"]), refit="iterated")
     return {i[1]: t for i, t in tr.items() if i[0] == "t"}
 
 

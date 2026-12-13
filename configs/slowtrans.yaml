@@ -183,6 +183,9 @@ reject:                       # auto-reject (user decision 2026-12-07): events f
     tol_arcmin: 6.0           #   12-07: GNSS passes at 09:28 (36 of 52 events), 12:02-12:14 (19) and 18:11-18:18 (25 of 25
     v_deg_min: [0.05, 30.0]   #   with the previous chunk); no track in any other chunk since the filters went live
     use_prev_chunk: true
+    iterate: true             #   user decision 2026-12-13: union of the single-refit and the iterated-refit tracks (cand
+                              #   973, a V satellite event outside 6' of the FIRST membership's line; December: +4 events,
+                              #   0 injections, nothing un-flagged); false = the single refit only
   not_in_outriggers:          # user request 2026-12-08: drop events significantly ABSENT from the core+outrigger cutouts
     enabled: true             #   (spectra.outrigger_check; only events that get outrigger cutouts are tested). fo = max of
     radius_px: 10             #   the outrigger diff within 30" (3" px), fc = core diff peak; rejected iff fc/sigma_tot >=
@@ -265,6 +268,9 @@ stokes_v:                     # Stokes V search (user request 2026-12-11; plan s
   twin_max_ratio: 0.7         # an event with an opposite-sign event at the same place (<= 16 planes away) of S/N >=
                               # its own / 0.7 is that event's sym twin (D < 0 beside a transient): rejected 'sign_twin'
   i_cube_wait_s: 300          # with V events: wait this long for the I residual cube (I cutouts / light curves)
+  moving_use_i: true          # user decision 2026-12-13: the same (and previous) chunk's Stokes I events are support for
+                              # the V moving test (a satellite leaves many more, brighter events in I: cand 973)
+  i_bundle_wait_s: 600        # with V events: wait this long for the I bundle (I finishes a median 172 s, max 520 s after V)
   max_lag_minutes: 90         # V jobs queued longer than this are closed as status skipped_lag
   leakage:                    # LABEL 'leakage': a NVSS source within radius with |V| / I_app < max_frac
     radius_arcmin: 1.0

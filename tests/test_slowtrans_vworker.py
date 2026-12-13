@@ -517,3 +517,22 @@ def test_v_retention_only_touches_v_paths(h20, monkeypatch):
     assert (parent / "cubes" / (k + ".npy")).exists() and not (parent / "cubes" / (k + "_V.npy")).exists()
     # the I worker's retention never matches the V names
     assert not worker.KEY_RE.match(k + "_V") and vworker.KEYV_RE.match(k + "_V")
+
+
+def test_moving_support_uses_i_events(tmp_path):
+    """The V moving test's support: previous V bundle + (stokes_v.moving_use_i) the I events callable; a failing
+    callable never fails the chunk."""
+    sv = vproducts.vcfg({})
+    assert sv["moving_use_i"] is True and sv["i_bundle_wait_s"] == 600
+    pv = tmp_path / "prevV"; pv.mkdir()
+    json.dump([dict(utc_peak="2026-12-12T17:50:00", ra=1.0, dec=2.0, snr=7.5)], open(pv / "events.json", "w"))
+    ie = [dict(t_s=1.0, ra=3.0, dec=4.0, snr=9.0)]
+    mv = dict(use_prev_chunk=True)
+    out = vproducts.moving_support(dict(prev_outdir=str(pv), i_events=lambda: ie), mv, sv)
+    assert len(out) == 2 and out[1] == ie[0]
+    assert len(vproducts.moving_support(dict(prev_outdir=str(pv), i_events=lambda: ie), mv, dict(sv, moving_use_i=False))) == 1
+
+    def boom():
+        raise OSError("no I bundle")
+    assert len(vproducts.moving_support(dict(prev_outdir=str(pv), i_events=boom), mv, sv)) == 1
+    assert vproducts.moving_support(dict(prev_outdir=None, i_events=None), dict(use_prev_chunk=False), sv) == []

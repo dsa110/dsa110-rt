@@ -483,7 +483,7 @@ def run(ctx: dict) -> dict:
             prev = _bundle_events(ctx.get("prev_outdir")) if mv.get("use_prev_chunk", True) else []
             tracks = G.moving_events([dict(t_s=parse_utc(e["utc_peak"]).timestamp(), ra=e["ra"], dec=e["dec"],
                                            snr=e["snr"]) for e in evs], prev, mv["min_n"], mv["tol_arcmin"],
-                                     mv["v_deg_min"])
+                                     mv["v_deg_min"], bool(mv.get("iterate", True)))
             for k, t in tracks.items():
                 ch = evs[k].setdefault("checks", dict(tested=False, reasons=[]))
                 ch.setdefault("reasons", []).append("moving")

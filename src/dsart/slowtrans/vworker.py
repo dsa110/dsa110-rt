@@ -421,6 +421,7 @@ def _i_job_pending(cfg: dict, key: str) -> bool:
 def run_vchunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict:
     import numpy as np
     from . import carry, detect, imaging, vms, vproducts, xyphase
+    from . import products as P
     from .worker import _flag_frac, prev_injection_in_cube, safe_rm, safe_roots, window_tests
     job = json.load(open(claim))
     key = job["key"]; stamp = stamp_iso(job["stamp"]); worker = f"{HOST}/v{slot}"
@@ -636,12 +637,27 @@ def run_vchunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict
             chunk["i_cube"] = dict(available=ic.available, waited_s=waited, cubes=ic.info())
             return ic
 
+        def i_events():
+            """The Stokes I events (kept + rejected) of this chunk and the previous one, support for the V moving
+            test (user decision 2026-12-13); waits (bounded) while the I chunk is still being processed."""
+            t1 = time.time()
+            idone = os.path.join(h["out"], key[:10], key, "DONE")
+            while not os.path.exists(idone) and _i_job_pending(cfg, key) \
+                    and time.time() - t1 < float(sv.get("i_bundle_wait_s", 600)):
+                update_state(cfg, slot, step="i-bundle-wait", key=key + "_V")
+                time.sleep(10)
+            this = P._bundle_events(os.path.join(h["out"], key[:10], key)) if os.path.exists(idone) else []
+            prev = P._bundle_events(os.path.join(h["out"], prevkey[:10], prevkey)) if prevkey else []
+            chunk["i_bundle"] = dict(available=os.path.exists(idone), waited_s=round(time.time() - t1, 1),
+                                     n_events=len(this), n_events_prev=len(prev))
+            return this + prev
+
         ctx = dict(cfg=cfg, job=job, stamp=stamp, key=key, outdir=outdir, cube=big, n_carry=ncarry, mjd=bmjd,
                    test_kw=test_kw, phase_mjd_mid=info["mjd_mid"], header=hdr, plane_src=psrc,
                    ms={"this": ms, "prev": None if win else prev_ms}, fluxscale=fs,
                    psf_fits=ipsf if os.path.exists(ipsf) else None, injection=chunk.get("injection") if inj else None,
                    prev_injection=pinj_cube, prev_outdir=vbundle_dir(cfg, job["prev_stamp"], prevkey) if prevkey else None,
-                   i_cubes=i_cubes, log=log)
+                   i_cubes=i_cubes, i_events=i_events, log=log)
         with T("products_total"):
             res = vproducts.run(ctx) or {}
         for k, v in res.items():
@@ -654,6 +670,7 @@ def run_vchunk(cfg: dict, claim: str, slot: str = "1", degrade: int = 0) -> dict
             chunk["injection"]["event_id"] = res.get("injection_event")
         chunk.setdefault("sigma_mjy", noise["sym_mad_mjy"])
         chunk.setdefault("i_cube", None)
+        chunk.setdefault("i_bundle", None)
         chunk["status"] = "done"
         T.t.update({k: v for k, v in (res.get("timings") or {}).items()})
     except _Finished:

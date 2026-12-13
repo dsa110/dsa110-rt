@@ -48,7 +48,7 @@ TINT_S = 12.885
 CUT_PX = P.CUT_PX
 V_DEFAULTS = dict(nsig=7.0, widths=[1, 2, 4, 8], min_true_mjy=None, max_events_per_chunk=2, twin_max_ratio=0.7,
                   leakage=dict(radius_arcmin=1.0, max_frac=0.03), sign_contrast=True,
-                  reject=dict(elongation_max=2.5, weak_in_vis_snr_max=3.0))
+                  reject=dict(elongation_max=2.5, weak_in_vis_snr_max=3.0), moving_use_i=True, i_bundle_wait_s=600)
 
 
 def vcfg(cfg: dict) -> dict:
@@ -75,6 +75,22 @@ def v_extra_reasons(e: dict, vrej: dict) -> list:
     if vmax is not None and vs is not None and np.isfinite(float(vs)) and float(vs) < float(vmax) \
             and "not_in_vis" not in (ch.get("reasons") or []):
         out.append("weak_in_vis")
+    return out
+
+
+def moving_support(ctx: dict, mv: dict, sv: dict) -> list:
+    """Support events for the V moving test (never rejected themselves): the previous V bundle's events and, with
+    stokes_v.moving_use_i (user decision 2026-12-13), the Stokes I events (kept and rejected) of this chunk and the
+    previous one from ctx['i_events'] (a callable that waits, bounded, for the I bundle). A satellite is brighter
+    in I and leaves many more events there, so its I track catches V events that the V events alone cannot define
+    (cand 973: 7 V events, 1-4' scatter; 20 I events on the same pass, the V event 1.3' from their line)."""
+    out = P._bundle_events(ctx.get("prev_outdir")) if mv.get("use_prev_chunk", True) else []
+    ie = ctx.get("i_events")
+    if sv.get("moving_use_i", True) and callable(ie):
+        try:
+            out = out + list(ie() or [])
+        except Exception:                                   # support only: never fails the chunk
+            log.exception("I events for the V moving test")
     return out
 
 
@@ -496,10 +512,10 @@ def run(ctx: dict) -> dict:
     if rej["enabled"]:
         mv = rej["moving"]
         if mv.get("enabled") and evs:
-            prev = P._bundle_events(ctx.get("prev_outdir")) if mv.get("use_prev_chunk", True) else []
+            prev = moving_support(ctx, mv, sv)
             tracks = G.moving_events([dict(t_s=parse_utc(e["utc_peak"]).timestamp(), ra=e["ra"], dec=e["dec"],
                                            snr=e["snr"]) for e in evs], prev, mv["min_n"], mv["tol_arcmin"],
-                                     mv["v_deg_min"])
+                                     mv["v_deg_min"], bool(mv.get("iterate", True)))
             for k, t in tracks.items():
                 ch = evs[k].setdefault("checks", dict(tested=False, reasons=[]))
                 ch.setdefault("reasons", []).append("moving")

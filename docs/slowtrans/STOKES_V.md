@@ -103,6 +103,8 @@ Results for 2026-12-12, refant name 28 (index 27), bcal `2026-12-12_0318+164`. O
 - Two-sided detection at 13/26/52/103 s (103 s is V-only, user decision 12-11).
 - Rejections (dropped before the DB; listed in the bundle's `rejected.json`):
   - from I, on the V visibilities: `narrowband`, `not_in_vis`, `moving` (planets and catalogue pulsars exempt)
+  - `moving` support (since 2026-12-13, `stokes_v.moving_use_i`): the Stokes I events (kept and rejected) of the same and the previous chunk. When the V chunk has events, the worker waits up to `stokes_v.i_bundle_wait_s` = 600 s for the I bundle (I finishes a median 172 s, max 520 s after V). chunk.json `i_bundle` records it.
+    - Why: GNSS satellites transmit circularly polarised signals and show up in V (cand 973: V/I ≈ 0.5, 0.51°/min, emission at the band edges). Their V tracks are short and noisy (7 events, 1–4′ scatter). The I track of the same pass had 20 events, and the V event was 1.3′ from its line.
   - opposite-sign twin (D < 0 beside a transient): `sign_twin`
   - `elongated` (since 12-12 15:00): elongation (detection-image axis ratio / PSF axis ratio) > `stokes_v.reject.elongation_max` = 2.5
   - `weak_in_vis` (since 12-12 15:00): visibility S/N < `stokes_v.reject.weak_in_vis_snr_max` = 3, whatever the flux ratio
