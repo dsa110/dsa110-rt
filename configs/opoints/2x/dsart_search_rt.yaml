@@ -1282,10 +1282,19 @@ inject_bot:
   # the shots fall below 12 sigma, 29% above 15. Misses below 15 are
   # completeness data, not health: they neither extend nor reset the
   # miss-streak alert and are not K-doctor evidence (miss_streak_snr_min).
-  target_snr_min: 8.5
+  # 2026-12-14 (user): floor 8.5 -> 14.0, still Euclidean to 25, all
+  # widths. From 8.5 about half the shots fell below the C1 floor (9.55)
+  # or the C2 triggers (11 for <= 8.3 ms, 14 for 8.35-16.8 ms), so the
+  # daily recovery read ~0.5 on a healthy pipeline. 14.0 is the target
+  # at which 95% of narrow shots clear C1 and the C2 floor of 11
+  # (observed/target = 0.98 +- 9.5%; 147 shots 12-04..12-12): a miss is
+  # now worth looking at. Wide shots (256/512 = 8.4/16.8 ms) need 14 at
+  # C2, so those drawn at 14-17.5 (about half of them) still miss often
+  # by design. Every shot now counts for the miss streak (floor = 14).
+  target_snr_min: 14.0
   target_snr_max: 25.0
   target_snr_distribution: euclidean
-  miss_streak_snr_min: 15.0
+  miss_streak_snr_min: 14.0
   width_samples: 4            # MUST match the K-calibration probe width
   lm_max_rad: 0.02            # inner FoV; dashboard hard limit is 0.0279
   # 3 days, raised from 1 when multi-width injection landed. With
