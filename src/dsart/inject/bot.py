@@ -2178,16 +2178,30 @@ class InjectBot:
     #: Open-Color vivid hues with a darker same-hue edge (reads richer
     #: than a white outline on a white ground); marker shape doubles
     #: the encoding so identity never rides on color alone. Misses use
-    #: the SAME marker but OPEN (hollow) at recovered S/N = 0 — the
-    #: standard filled-vs-open detection/non-detection convention — so
-    #: a lost shot still says which DM it was.
-    _DM_STYLE = {
-        500.0: ("#4C6EF5", "o", "#364FC7"),
-        1000.0: ("#F59F00", "s", "#E67700"),
-        1500.0: ("#12B886", "^", "#087F5B"),
-        2000.0: ("#BE4BDB", "D", "#9C36B5"),
-    }
+    #: the SAME marker but OPEN (hollow) — at their measured S/N when the
+    #: search saw them, else at recovered S/N = 0 — the standard
+    #: filled-vs-open detection/non-detection convention, so a lost shot
+    #: still says which DM it was. Assigned to ``dm_choices`` in ascending
+    #: order (:meth:`_dm_styles`), so every configured DM has one and the
+    #: legend lists exactly the injected DMs.
+    _DM_PALETTE = (
+        ("#4C6EF5", "o", "#364FC7"),
+        ("#F59F00", "s", "#E67700"),
+        ("#12B886", "^", "#087F5B"),
+        ("#BE4BDB", "D", "#9C36B5"),
+        ("#FA5252", "v", "#C92A2A"),
+        ("#15AABF", "P", "#0B7285"),
+        ("#82C91E", "X", "#5C940D"),
+        ("#FD7E14", "h", "#D9480F"),
+    )
     _NEUTRAL = "#9E9E9E"
+
+    def _dm_styles(self) -> Dict[float, Tuple[str, str, str]]:
+        """(fill, marker, edge) per configured DM; beyond the palette
+        the styles repeat."""
+        dms = sorted({float(d) for d in self._cfg.dm_choices})
+        return {dm: self._DM_PALETTE[i % len(self._DM_PALETTE)]
+                for i, dm in enumerate(dms)}
     _INK = "#262626"
 
     @staticmethod
@@ -2256,7 +2270,7 @@ class InjectBot:
         handles = [
             line2d([], [], marker=m, color=c, ls="none", ms=8,
                    mec=e, mew=0.9, label=f"DM {dm:.0f}")
-            for dm, (c, m, e) in sorted(self._DM_STYLE.items())
+            for dm, (c, m, e) in sorted(self._dm_styles().items())
         ]
         if with_miss:
             handles.append(line2d(
@@ -2290,6 +2304,7 @@ class InjectBot:
         ]
         span = self._window_span(
             self._time() if window_end_unix is None else window_end_unix)
+        styles = self._dm_styles()
         out_dir = Path(out_dir)
         out: List[Tuple[Path, str]] = []
 
@@ -2319,6 +2334,12 @@ class InjectBot:
                 observed = [o for o in observed if o is not None]
                 lo = min(targets) - 2 if targets else 10.0
                 hi = max(targets + observed) + 2 if targets else 30.0
+                # One K-poisoned shot (22 -> 68 on 2026-12-14) must not
+                # squash the rest: cap the axes at 1.5x the top of the
+                # target range and pin anything beyond at the edge,
+                # labelled with its value.
+                cap = 1.5 * float(self._cfg.target_snr_max)
+                hi = max(min(hi, cap), lo + 1.0)
                 ax.plot([lo, hi], [lo, hi], color=self._NEUTRAL, lw=0.9,
                         ls=(0, (5, 3)), zorder=1)
                 lbl = lo + 0.93 * (hi - lo)
@@ -2328,7 +2349,7 @@ class InjectBot:
                             ha="left", va="top")
                 for r in fired:
                     dm = float(r.get("dm_pc_cm3") or 0)
-                    color, marker, edge = self._DM_STYLE.get(
+                    color, marker, edge = styles.get(
                         dm, (self._NEUTRAL, "o", self._INK))
                     t = _as_float(r.get("target_snr"))
                     o = _as_float(r.get("observed_snr"))
@@ -2336,16 +2357,27 @@ class InjectBot:
                         continue
                     msize = self._width_marker_size(
                         r.get("width_samples"))
-                    if o is not None:
-                        ax.scatter([t], [o], s=msize, marker=marker,
-                                   facecolor=color, edgecolor=edge,
-                                   linewidth=0.9, alpha=0.9, zorder=3)
+                    y = 0.0 if o is None else o
+                    if y > hi:
+                        ax.annotate(
+                            f"{y:.0f}", (min(t, hi), hi), xytext=(0, 5),
+                            textcoords="offset points", ha="center",
+                            va="bottom", fontsize=8.5, color=edge,
+                            annotation_clip=False)
+                        y = hi
+                    if r.get("outcome") == Outcome.RECOVERED:
+                        ax.scatter([min(t, hi)], [y], s=msize,
+                                   marker=marker, facecolor=color,
+                                   edgecolor=edge, linewidth=0.9,
+                                   alpha=0.9, zorder=3, clip_on=False)
                     else:
-                        # Miss: same DM marker, OPEN, at recovered
-                        # S/N = 0 (filled = recovered, open = missed).
-                        ax.scatter([t], [0.0], s=msize, marker=marker,
-                                   facecolor="none", edgecolor=edge,
-                                   linewidth=1.4, zorder=3)
+                        # Every miss: same DM marker, OPEN (filled =
+                        # recovered, open = missed), at its measured S/N
+                        # when the search saw it, else at 0.
+                        ax.scatter([min(t, hi)], [y], s=msize,
+                                   marker=marker, facecolor="none",
+                                   edgecolor=edge, linewidth=1.4,
+                                   zorder=3, clip_on=False)
                 ax.set_xlim(lo, hi)
                 ax.set_ylim(-1.0, hi)
                 ax.set_xlabel("injected S/N")
@@ -2430,7 +2462,7 @@ class InjectBot:
                     if off is None or ddm is None:
                         continue
                     dm = float(r.get("dm_pc_cm3") or 0)
-                    color, marker, edge = self._DM_STYLE.get(
+                    color, marker, edge = styles.get(
                         dm, (self._NEUTRAL, "o", self._INK))
                     ax.scatter([ddm], [off], s=70, marker=marker,
                                facecolor=color, edgecolor=edge,

@@ -1966,6 +1966,32 @@ def test_one_failed_figure_does_not_block_the_others(tmp_path):
     assert not s.summary_due()
 
 
+def test_summary_figure_styles_cover_the_configured_dms(tmp_path):
+    pytest.importorskip("matplotlib")
+    from matplotlib.lines import Line2D
+    dms = [150.0, 500.0, 1000.0, 1500.0, 1700.0, 2300.0, 2900.0]
+    cfg = make_config(tmp_path, dm_choices=dms)
+    s = InjectBot(cfg, store=FakeStore(), notifier=FakeNotifier(),
+                  http_post_form=lambda *a: (200, {}),
+                  http_get=lambda *a: (200, {}))
+    styles = s._dm_styles()
+    assert sorted(styles) == dms
+    assert len({st[0] for st in styles.values()}) == len(dms)
+    labels = [h.get_label() for h in s._dm_legend_handles(Line2D, False)]
+    assert labels == [f"DM {d:.0f}" for d in dms]       # no DM 2000
+    rows = [
+        {"outcome": Outcome.RECOVERED, "dm_pc_cm3": 500.0, "target_snr": 22.0,
+         "observed_snr": 68.0, "width_samples": 4},          # off-scale
+        {"outcome": Outcome.MISSED_C2, "dm_pc_cm3": 2900.0, "target_snr": 15.0,
+         "observed_snr": 12.0, "width_samples": 512},
+        {"outcome": Outcome.MISSED_SEARCH_OR_C1, "dm_pc_cm3": 150.0,
+         "target_snr": 18.0, "width_samples": 32},
+    ]
+    figs = s.render_summary_plots(rows, tmp_path / "p", window_end_unix=SUMMARY_END)
+    assert [p.name for p, _ in figs] == [
+        "snr_recovery.png", "outcomes.png", "accuracy.png"]
+
+
 def test_recovery_records_the_matched_width(tmp_path):
     rec, _, _, _ = _run_recovered_cycle(tmp_path)
     assert rec["observed_width_samples"] == 4.0
