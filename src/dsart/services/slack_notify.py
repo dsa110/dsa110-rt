@@ -20,10 +20,17 @@ import os
 import sqlite3
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from .known_pulsars import (
+    DEFAULT_DM_TOL_ABS,
+    DEFAULT_DM_TOL_FRAC,
+    DEFAULT_RADIUS_ARCMIN,
+    match_known_pulsar,
+)
 
 LOG = logging.getLogger("dsart.services.slack_notify")
 
@@ -39,6 +46,31 @@ _MJD_UNIX_EPOCH = 40587.0
 #: fresh top-level message instead; see post_keep_followup).
 _FILE_SHARE_POLL_TIMEOUT_S = 15.0
 _FILE_SHARE_POLL_INTERVAL_S = 1.0
+
+
+@dataclass(frozen=True)
+class KnownPulsarLabelConfig:
+    """``c3.slack.known_pulsar``: the "likely a pulsar" segment on the card's
+    main message (label only — see :mod:`dsart.services.known_pulsars`).
+    ``emoji`` is a Slack shortcode put in front of the label; "" omits it."""
+
+    enabled: bool = True
+    emoji: str = ":pulsar:"
+    radius_arcmin: float = DEFAULT_RADIUS_ARCMIN
+    dm_tol_abs: float = DEFAULT_DM_TOL_ABS
+    dm_tol_frac: float = DEFAULT_DM_TOL_FRAC
+
+    @classmethod
+    def from_dict(cls, d: Optional[Mapping[str, Any]]) -> "KnownPulsarLabelConfig":
+        d = d if isinstance(d, Mapping) else {}
+        emoji = d.get("emoji", ":pulsar:")
+        return cls(
+            enabled=bool(d.get("enabled", True)),
+            emoji="" if emoji is None else str(emoji).strip(),
+            radius_arcmin=float(d.get("radius_arcmin", DEFAULT_RADIUS_ARCMIN)),
+            dm_tol_abs=float(d.get("dm_tol_abs", DEFAULT_DM_TOL_ABS)),
+            dm_tol_frac=float(d.get("dm_tol_frac", DEFAULT_DM_TOL_FRAC)),
+        )
 
 
 @dataclass(frozen=True)
@@ -85,6 +117,10 @@ class SlackNotifyConfig:
     #: cube count that makes an event "complete" for the readiness gate
     #: (mirrors c3.expected_cube_count / the dashboard's "cubes 8/8").
     expected_cubes: int = 8
+    #: "likely a pulsar: <name>" on the main message of a KEEP whose sky
+    #: position and detection DM match a catalogue pulsar (label only).
+    known_pulsar: KnownPulsarLabelConfig = field(
+        default_factory=KnownPulsarLabelConfig)
 
     @classmethod
     def from_dict(cls, d: Optional[Mapping[str, Any]]) -> "SlackNotifyConfig":
@@ -104,6 +140,7 @@ class SlackNotifyConfig:
             plot_wait_s=float(d.get("plot_wait_s", 300.0)),
             plot_poll_s=float(d.get("plot_poll_s", 5.0)),
             expected_cubes=int(d.get("expected_cubes", 8)),
+            known_pulsar=KnownPulsarLabelConfig.from_dict(d.get("known_pulsar")),
         )
 
 
@@ -415,6 +452,11 @@ class SlackNotifier:
         annotation relay. If rendering or any upload step fails, falls
         back to a plain ``chat.postMessage`` (header text + dashboard
         link) so the event is never silently unposted.
+
+        A known-pulsar match (:meth:`known_pulsar_match`) is computed once
+        here and labels whichever message goes out; when there is one it is
+        returned as ``status["known_pulsar"]`` (C3 records it in
+        C3_decision.json).
         """
         token = self._token()
         if not token:
@@ -434,16 +476,22 @@ class SlackNotifier:
                 card_path, card_tmp_fd = self._render_card_tmp(
                     name, c2row, None, ev_dir)
 
+            psr = self.known_pulsar_match(name, c2row, ev_dir)
+            status: Dict[str, Any] = {}
             if card_path is not None:
                 status = self._post_card_as_file(
-                    token, name, c2row, card_path, ev_dir)
-                if status.get("ok"):
-                    return status
-                LOG.info(
-                    "slack_notify %s: card upload failed (%s); falling "
-                    "back to a plain text message", name, status.get("error"))
-
-            return self._post_fallback_message(token, name, c2row, ev_dir)
+                    token, name, c2row, card_path, ev_dir, known_pulsar=psr)
+                if not status.get("ok"):
+                    LOG.info(
+                        "slack_notify %s: card upload failed (%s); falling "
+                        "back to a plain text message",
+                        name, status.get("error"))
+            if not status.get("ok"):
+                status = self._post_fallback_message(
+                    token, name, c2row, ev_dir, known_pulsar=psr)
+            if psr is not None:
+                status["known_pulsar"] = psr
+            return status
         finally:
             if card_path is not None:
                 self._cleanup_card_tmp(card_tmp_fd, card_path)
@@ -455,8 +503,10 @@ class SlackNotifier:
         c2row: Mapping[str, Any],
         card_path: Path,
         ev_dir: Optional[Path] = None,
+        known_pulsar: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
-        initial_comment = self._metadata_line(name, c2row, ev_dir)
+        initial_comment = self._metadata_line(
+            name, c2row, ev_dir, known_pulsar=known_pulsar)
 
         ok, doc = self._upload_file(
             token, card_path, title=name, channel=self._cfg.channel,
@@ -483,8 +533,10 @@ class SlackNotifier:
     def _post_fallback_message(
         self, token: str, name: str, c2row: Mapping[str, Any],
         ev_dir: Optional[Path] = None,
+        known_pulsar: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
-        text = self._metadata_line(name, c2row, ev_dir)
+        text = self._metadata_line(
+            name, c2row, ev_dir, known_pulsar=known_pulsar)
         resp = self._api_post(
             "chat.postMessage", token,
             {"channel": self._cfg.channel, "text": text},
@@ -501,8 +553,71 @@ class SlackNotifier:
             self._persist_post_map(name, ts)
         return {"ok": True, "error": None, "ts": ts}
 
+    def known_pulsar_match(
+        self, name: str, c2row: Mapping[str, Any], ev_dir: Optional[Path],
+    ) -> Optional[Dict[str, Any]]:
+        """Catalogue pulsar this KEEP probably is, or ``None`` (label only).
+
+        Sky position from the c2 dict (candidate_card's
+        ``_compute_position``: l/m + t_peak + pointing dec -> ICRS) and the
+        DETECTION DM (peak ``Level2/C1_window`` row, the DM the card quotes,
+        via ``_resolve_detection_dm``) against the frozen psrcat catalogue
+        with the ``known_pulsar`` radius/tolerances
+        (:func:`~dsart.services.known_pulsars.match_known_pulsar`). No
+        detection DM (no C1_window CSV) or no position -> no label: the c2
+        cluster-median DM is never used to claim a pulsar. Disabled ->
+        ``None``. Never raises."""
+        kp = self._cfg.known_pulsar
+        if not kp.enabled or ev_dir is None:
+            return None
+        try:
+            from .candidate_card import _compute_position, _resolve_detection_dm
+
+            dm = _resolve_detection_dm(ev_dir, name)
+            if dm is None:
+                return None
+            pos = _compute_position(c2row)
+            if pos is None:
+                return None
+            match = match_known_pulsar(
+                pos.ra_deg, pos.dec_deg, dm,
+                radius_arcmin=kp.radius_arcmin, dm_tol_abs=kp.dm_tol_abs,
+                dm_tol_frac=kp.dm_tol_frac)
+        except Exception as exc:  # noqa: BLE001 — label only, never break the post
+            LOG.warning("slack_notify %s: known-pulsar match failed (no "
+                        "label): %s", name, exc)
+            return None
+        if match is not None:
+            LOG.info(
+                "slack_notify %s: likely known pulsar %s (%s, %.2f arcmin, "
+                "catalogue DM %.1f, detection DM %.1f)", name, match["name"],
+                match["jname"], match["sep_arcmin"], match["dm_catalogue"],
+                match["dm_detection"])
+        return match
+
+    def _known_pulsar_segment(
+        self, known_pulsar: Optional[Mapping[str, Any]],
+    ) -> str:
+        """":pulsar: likely a pulsar: B1933+16 (2.1′ away, catalogue DM
+        158.5) | " for a match, "" otherwise (or if the match is garbled)."""
+        if not known_pulsar:
+            return ""
+        try:
+            psr = str(known_pulsar["name"])
+            sep = float(known_pulsar["sep_arcmin"])
+            dm_cat = float(known_pulsar["dm_catalogue"])
+        except (KeyError, TypeError, ValueError):
+            return ""
+        if not (psr and math.isfinite(sep) and math.isfinite(dm_cat)):
+            return ""
+        emoji = self._cfg.known_pulsar.emoji
+        lead = f"{emoji} " if emoji else ""
+        return (f"{lead}likely a pulsar: {psr} ({sep:.1f}′ away, "
+                f"catalogue DM {dm_cat:.1f}) | ")
+
     def _metadata_line(
         self, name: str, c2row: Mapping[str, Any], ev_dir: Optional[Path],
+        known_pulsar: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """One-line metadata summary used both as the card upload's
         ``initial_comment`` and as the plain-text fallback message when
@@ -510,7 +625,10 @@ class SlackNotifier:
         peak C1 detection's DM when resolvable — same value the card
         header quotes, via candidate_card's ``_resolve_detection_dm`` —
         else the c2 cluster-median fallback), UTC time, and the
-        dashboard link. Missing values render as "n/a"; never raises."""
+        dashboard link. ``known_pulsar`` (a :meth:`known_pulsar_match`
+        result) adds a "likely a pulsar: <name>" segment before the link;
+        without one the line is unchanged. Missing values render as
+        "n/a"; never raises."""
         try:
             from .candidate_card import _mjd_to_utc_str as _card_mjd_to_utc_str
             from .candidate_card import _resolve_detection_dm
@@ -544,10 +662,11 @@ class SlackNotifier:
         dm_str = f"DM {dm_txt} pc cm⁻³" if dm_txt is not None else "DM n/a"
         utc_str = utc if utc else "n/a"
         dashboard_url = f"{self._cfg.dashboard_base_url}/bursts/{name}"
+        psr_str = self._known_pulsar_segment(known_pulsar)
 
         return (
             f"*{name}* — {sigma_str}, {dm_str}, {utc_str} | "
-            f"<{dashboard_url}|Open in dashboard>"
+            f"{psr_str}<{dashboard_url}|Open in dashboard>"
         )
 
     @staticmethod

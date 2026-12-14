@@ -671,6 +671,11 @@ class C3Service:
                 else:
                     self._counters["slack_failed"] += 1
         thread_ts = card_status.get("ts")
+        # "likely a pulsar" card label (label only): the notifier matched it
+        # once for the card text; the audit records it next to the slack
+        # block (C3_decision.json "known_pulsar"), not inside the card status.
+        known_pulsar = (card_status.pop("known_pulsar", None)
+                        if isinstance(card_status, dict) else None)
 
         dest = ev_dir / "Level2" / "voltages"
         skip_inj = None
@@ -804,9 +809,12 @@ class C3Service:
             followup_status = self._post_followup(
                 name, ev_dir, fb_report, report, thread_ts)
 
-        return {"keep": report, "filterbank": fb_report,
-                "cal_hdf5": cal_report,
-                "slack": {"card": card_status, "followup": followup_status}}
+        out: Dict[str, Any] = {
+            "keep": report, "filterbank": fb_report, "cal_hdf5": cal_report,
+            "slack": {"card": card_status, "followup": followup_status}}
+        if known_pulsar is not None:
+            out["known_pulsar"] = known_pulsar
+        return out
 
     def _read_c2row(self, name: str, ev_dir: Path) -> Dict[str, Any]:
         l3p = ev_dir / "Level3" / f"{name}.json"
