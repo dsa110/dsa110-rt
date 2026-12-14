@@ -66,6 +66,7 @@ import math
 import os
 import random
 import signal
+import statistics
 import threading
 import time
 from dataclasses import dataclass
@@ -133,10 +134,11 @@ MAX_C1C2_WIDTH_SEARCH_SAMPLES = 16
 #: no longer a guaranteed miss -- it is a guaranteed miss only BELOW
 #: this threshold.
 #:
-#: The bot still refuses wide widths, because its target-SNR window is
-#: 15-25 and only its top half clears 20: a wide injection would be
-#: recovered or missed depending on where in the window the draw landed,
-#: which is useless as a health signal and would trip miss_alert_streak.
+#: The bot still refuses wide widths, because most of its target-S/N
+#: window sits below 20 (14-25 Euclidean since 2026-12-14: 29% of draws
+#: clear 20): a wide injection would be recovered or missed depending on
+#: where in the window the draw landed, which is useless as a health
+#: signal and would trip miss_alert_streak.
 #: Consequence worth knowing: NOTHING currently exercises the escape on
 #: sky. Validating it needs a wide width AND target_snr_min raised above
 #: this value, which is an injection-campaign decision (each new (DM,
@@ -237,7 +239,7 @@ def _parse_width_choices(
     :data:`MAX_C1C2_WIDTH_SEARCH_SAMPLES` are DROPPED with a warning.
     Since 2026-09-22 that cap has a brightness escape
     (:data:`C1C2_WIDTH_SNR_ESCAPE`), so such a width is only a
-    guaranteed miss BELOW that SNR -- and the bot's 15-25 target window
+    guaranteed miss BELOW that SNR -- and the bot's target window
     straddles it, which would make recovery a coin flip rather than a
     health signal. They stay dropped for that reason, not because C2
     can never see them.
@@ -261,7 +263,9 @@ def _parse_width_choices(
                 "recovery would be a coin flip rather than a health "
                 "signal",
                 w, search_samples(w, native_per_sample), cap_search_samples,
-                C1C2_WIDTH_SNR_ESCAPE, "15-25 by default")
+                C1C2_WIDTH_SNR_ESCAPE, "{}-{}".format(
+                    d.get("target_snr_min", 15.0),
+                    d.get("target_snr_max", 25.0)))
             continue
         out.append(w)
     if not out:
@@ -301,7 +305,7 @@ class InjectBotConfig:
     #: "uniform" over [min, max], or "euclidean": N(>S) proportional to
     #: S^-1.5 (Euclidean fluence counts; S/N is proportional to fluence
     #: at fixed width), truncated to [min, max]. 2026-12-04 (user):
-    #: euclidean from 8.5 sigma, 1 sigma below the ~9.5 C1 floor.
+    #: euclidean from 8.5 sigma; 2026-12-14 (user): from 14 (2x yaml).
     target_snr_distribution: str = "uniform"
     #: A miss whose target S/N is below this says nothing about pipeline
     #: health (it is a completeness measurement): it neither extends nor
@@ -428,6 +432,13 @@ class InjectBotConfig:
                          MAX_C1C2_WIDTH_SEARCH_SAMPLES) or
                   MAX_C1C2_WIDTH_SEARCH_SAMPLES)
         dms = d.get("dm_choices", [500.0, 1000.0, 1500.0, 2000.0])
+        snr_lo = float(d.get("target_snr_min", 15.0))
+        snr_hi = float(d.get("target_snr_max", 25.0))
+        if not snr_lo < snr_hi:
+            # sample_target_snr would silently draw from [hi, lo].
+            raise ValueError(
+                f"inject_bot.target_snr_min ({snr_lo:g}) must be below "
+                f"target_snr_max ({snr_hi:g})")
         return cls(
             enabled=bool(d.get("enabled", False)),
             channel=str(d.get("channel", "")),
@@ -442,8 +453,8 @@ class InjectBotConfig:
             min_healthy_chgroups=int(
                 d.get("min_healthy_chgroups", 15)),
             dm_choices=tuple(float(x) for x in dms),
-            target_snr_min=float(d.get("target_snr_min", 15.0)),
-            target_snr_max=float(d.get("target_snr_max", 25.0)),
+            target_snr_min=snr_lo,
+            target_snr_max=snr_hi,
             target_snr_distribution=_parse_snr_distribution(
                 d.get("target_snr_distribution", "uniform")),
             miss_streak_snr_min=float(d.get("miss_streak_snr_min", 0.0)),
@@ -556,8 +567,10 @@ def sample_target_snr(rng: random.Random, lo: float, hi: float,
     ``euclidean``: N(>S) proportional to S^-1.5 (Euclidean fluence counts;
     at fixed width S/N is proportional to fluence), truncated to
     [lo, hi] by inverse-CDF: with a = (hi/lo)^-1.5 and v uniform in
-    (a, 1], S = lo * v^(-2/3). From lo = 8.5 to hi = 25 half the
-    draws are below 12 and 29% above 15."""
+    (a, 1], S = lo * v^(-2/3). From lo = 14 to hi = 25 (the 2x config
+    since 2026-12-14) half the draws are below 17.6 and 29% above 20.
+    Needs lo < hi for a real range (``InjectBotConfig.from_dict``
+    enforces it); lo >= hi falls back to ``rng.uniform``."""
     if distribution == "uniform" or hi <= lo:
         return rng.uniform(lo, hi)
     if distribution != "euclidean":
@@ -1325,9 +1338,10 @@ class InjectBot:
             )
             # Cube count is printed ONLY when incomplete: a recovered
             # shot archived with < 8 cubes flags dump-path trouble;
-            # a healthy 8/8 stays silent.
+            # a healthy 8/8 stays silent. 0 is not incomplete: a 2x
+            # event is cutouts and never has cubes.
             cubes = record.get("cubes")
-            if isinstance(cubes, int) and cubes < 8:
+            if isinstance(cubes, int) and 0 < cubes < 8:
                 line += f" | cubes {cubes}/8"
             return line
         if (
@@ -1889,7 +1903,10 @@ class InjectBot:
                     wslot["injected"] += 1
                 if outcome == Outcome.RECOVERED:
                     wslot["recovered"] += 1
-            if r.get("snr_ratio") is not None:
+            # Ratios over RECOVERED shots only: a miss's matched C1 row
+            # (missed_c2) is not a trustworthy measurement of the shot.
+            if (outcome == Outcome.RECOVERED
+                    and _as_float(r.get("snr_ratio")) is not None):
                 ratios.append(float(r["snr_ratio"]))
                 if width is not None:
                     ratios_by_width.setdefault(
@@ -1910,16 +1927,15 @@ class InjectBot:
             "missed_widths": missed_widths,
         }
         if ratios:
-            ratios.sort()
-            stats["snr_ratio_median"] = ratios[len(ratios) // 2]
-            stats["snr_ratio_min"] = ratios[0]
-            stats["snr_ratio_max"] = ratios[-1]
+            stats["snr_ratio_median"] = statistics.median(ratios)
+            stats["snr_ratio_min"] = min(ratios)
+            stats["snr_ratio_max"] = max(ratios)
         if ratios_by_width:
             # Per-width calibration health: K is measured per
             # (DM, width), so a width whose median ratio sits away
             # from 1.0 has a bad bucket, not a bad model.
             stats["snr_ratio_median_by_width"] = {
-                w: sorted(v)[len(v) // 2]
+                w: statistics.median(v)
                 for w, v in ratios_by_width.items()
             }
         return stats

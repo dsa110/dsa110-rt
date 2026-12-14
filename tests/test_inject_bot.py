@@ -729,6 +729,8 @@ def test_summary_stats_counts_and_attribution(tmp_path):
     assert stats["by_outcome"][Outcome.MISSED_C2] == 1
     assert stats["by_dm"]["500"] == {"injected": 1, "recovered": 1}
     assert stats["by_dm"]["1500"] == {"injected": 1, "recovered": 0}
+    # Ratios are a true median over RECOVERED shots only.
+    assert stats["snr_ratio_median"] == pytest.approx(0.95)
     text = s._summary_text(stats)
     assert "4 injected, 2 recovered" in text
     assert "missed_search_or_c1" in text.replace(" ", "_") or "missed" in text
@@ -1466,3 +1468,16 @@ def test_annulus_shot_posts_the_dashboard_annulus_flag(tmp_path):
     assert dash.inject_calls[0]["annulus"] == "1"
     rec, dash, _ = _fire_once(tmp_path / "b", healthy_docs(now))
     assert "annulus" not in dash.inject_calls[0] and "annulus" not in rec
+
+
+def test_config_rejects_an_empty_target_snr_range(tmp_path):
+    with pytest.raises(ValueError, match="target_snr_min"):
+        make_config(tmp_path, target_snr_min=25.0, target_snr_max=14.0)
+    with pytest.raises(ValueError, match="target_snr_min"):
+        make_config(tmp_path, target_snr_min=20.0, target_snr_max=20.0)
+
+
+def test_cutout_events_do_not_print_zero_cubes(tmp_path):
+    rec, notifier, _, _ = _run_recovered_cycle(tmp_path, ncubes=0)
+    assert rec["outcome"] == Outcome.RECOVERED
+    assert "cubes" not in notifier.updates[0]["attachments"][0]["text"]
