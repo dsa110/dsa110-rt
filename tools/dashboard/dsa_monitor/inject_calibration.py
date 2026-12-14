@@ -307,11 +307,26 @@ class CalibrationEntry:
     #: suspect. Recorded with the family tag only (today's payloads keep
     #: their exact keys).
     filter_id: str = ""
+    #: Recal-guard memory, written by the inject bot's guard
+    #: (dsart.inject.bot ``ensure_k_fresh``) when it rejects a re-probe
+    #: whose K moved by more than its factor and restores the old entry:
+    #: the K that probe measured, and when. The guard accepts the next
+    #: probe that reproduces it (K_RECAL_CONFIRM_TOL), so it must survive
+    #: the round trip through ``GET /control/inject_calibrations``; until
+    #: 2026-12-14 it was dropped here and buckets stayed stuck on the
+    #: rejected-against K forever (dm0500, dm1500@w0008). Only serialised
+    #: when set, so every other payload is unchanged. A fresh probe writes
+    #: a new entry without them, which clears the memory.
+    rejected_K: Optional[float] = None
+    rejected_at_unix: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         for k in ("k_family", "filter_id"):
             if not d.get(k):
+                d.pop(k, None)
+        for k in ("rejected_K", "rejected_at_unix"):
+            if d.get(k) is None:
                 d.pop(k, None)
         return d
 
@@ -333,7 +348,21 @@ class CalibrationEntry:
             actor=str(d.get("actor", "unknown")),
             k_family=str(d.get("k_family", "") or ""),
             filter_id=str(d.get("filter_id", "") or ""),
+            # Tolerant: a malformed guard field must never hide the
+            # bucket itself (list_all drops entries that raise).
+            rejected_K=_optional_positive_float(d.get("rejected_K")),
+            rejected_at_unix=_optional_positive_float(
+                d.get("rejected_at_unix")),
         )
+
+
+def _optional_positive_float(v: Any) -> Optional[float]:
+    """``float(v)`` when it is a finite number > 0, else None."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0.0 else None
 
 
 class CalibrationStore:

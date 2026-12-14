@@ -221,6 +221,46 @@ class TestCalibrationStore:
         out = cs.list_all()
         assert [e.bucket for e in out] == ["dm0150", "dm0500", "dm1500"]
 
+    def test_recal_guard_fields_round_trip(self):
+        # The inject bot's recal guard writes rejected_K / rejected_at_unix
+        # into the bucket; they must survive get / list_all (the bot reads
+        # them back through GET /control/inject_calibrations).
+        store = FakeStore()
+        cs = ic.CalibrationStore(store)
+        entry = ic.CalibrationEntry(
+            bucket="dm0500", dm_pc_cm3_rounded=500, width_samples=4,
+            K=139175.9, last_fluence_jy_ms=1.5e-4, last_observed_snr=10.5,
+            last_inj_id="cal_probe_dm500_w4_t1", last_calibrated_at_unix=2.0,
+            actor="inject_bot_recal_guard",
+            rejected_K=438363.7, rejected_at_unix=1797208467.4,
+        )
+        cs.put(entry)
+        assert store.kv[ic.CALIBRATION_PREFIX + "dm0500"]["rejected_K"] == 438363.7
+        assert cs.get(dm_pc_cm3=500.0) == entry
+        (listed,) = cs.list_all()
+        assert listed.rejected_K == 438363.7
+        assert listed.rejected_at_unix == 1797208467.4
+        assert listed.to_dict()["rejected_K"] == 438363.7
+
+    def test_recal_guard_fields_are_optional(self):
+        # Docs without them (every probe-written entry) parse as before,
+        # and their payload keeps its exact keys.
+        e = ic.CalibrationEntry(
+            bucket="dm0500", dm_pc_cm3_rounded=500, width_samples=4,
+            K=7.5, last_fluence_jy_ms=1e-4, last_observed_snr=12.0,
+            last_inj_id="x", last_calibrated_at_unix=1.0,
+        )
+        d = e.to_dict()
+        assert "rejected_K" not in d and "rejected_at_unix" not in d
+        back = ic.CalibrationEntry.from_dict(d)
+        assert back.rejected_K is None and back.rejected_at_unix is None
+        # A malformed guard field never hides the bucket itself.
+        store = FakeStore()
+        store.kv[ic.CALIBRATION_PREFIX + "dm0500"] = dict(
+            d, rejected_K="junk", rejected_at_unix=None)
+        (listed,) = ic.CalibrationStore(store).list_all()
+        assert listed.K == 7.5 and listed.rejected_K is None
+
 
 # ---------------------------------------------------------------------------
 # publish_active_inject + get_match_event
@@ -1593,3 +1633,108 @@ class TestInjectCalibrateRouteLadderField:
         assert body["fluence_requested"] == pytest.approx(2.8e-3)
         assert body["fluence_used"] == pytest.approx(4.0e-4)
         assert seen["fluence_jy_ms"] == pytest.approx(4.0e-4)
+
+
+# ---------------------------------------------------------------------------
+# GET /control/inject_calibrations carries the recal-guard memory, and the
+# inject bot's guard (which reads it through that endpoint) can therefore
+# accept a repeat of the K it rejected (2026-12-14 stuck-K fix).
+# ---------------------------------------------------------------------------
+
+
+def _guard_doc(bucket: str, *, K: float, rejected_K: float,
+               t: float) -> Dict[str, Any]:
+    """A bucket exactly as the bot's recal guard writes it to etcd (field
+    names checked against the live /cnf/inject/snr_calibration docs)."""
+    return {
+        "K": K, "actor": "inject_bot_recal_guard", "bucket": bucket,
+        "dm_pc_cm3_rounded": 500, "filter_id": "q32", "k_family": "2x",
+        "last_calibrated_at_unix": t, "last_fluence_jy_ms": 1.5e-4,
+        "last_inj_id": "cal_probe_dm500_w4_t1", "last_observed_snr": 10.5,
+        "last_target_snr": None, "rejected_K": rejected_K,
+        "rejected_at_unix": t, "width_samples": 4,
+    }
+
+
+def test_inject_calibrations_endpoint_serves_rejected_k(flask_client):
+    client, _app, fake = flask_client
+    fake.kv[ic.CALIBRATION_PREFIX + "dm0500"] = _guard_doc(
+        "dm0500", K=139175.9, rejected_K=438363.7, t=1797208467.4)
+    r = client.get("/control/inject_calibrations")
+    assert r.status_code == 200
+    (entry,) = r.get_json()["entries"]
+    assert entry["K"] == pytest.approx(139175.9)
+    assert entry["rejected_K"] == pytest.approx(438363.7)
+    assert entry["rejected_at_unix"] == pytest.approx(1797208467.4)
+    assert entry["k_family"] == "2x"
+
+
+def _bot_on_the_real_endpoint(flask_client, tmp_path, probe_ks):
+    """An InjectBot whose GET goes through the real Flask route (and so
+    through CalibrationEntry serialisation) and whose etcd writes land in
+    the same fake store; the calibrate POST writes a fresh probe entry via
+    CalibrationStore.put, as fire_calibration_probe does."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from dsart.inject import bot as B
+
+    client, _app, fake = flask_client
+    base = "http://dash"
+
+    def http_get(url):
+        r = client.get(url[len(base):])
+        return r.status_code, r.get_json()
+
+    probes = list(probe_ks)
+
+    def http_post_form(url, fields):
+        assert url == base + "/control/inject_calibrate", url
+        dm, w = float(fields["dm_pc_cm3"]), int(fields["width_samples"])
+        k = probes.pop(0)
+        ic.CalibrationStore(fake).put(ic.CalibrationEntry(
+            bucket=ic.bucket_key(dm, w), dm_pc_cm3_rounded=int(dm),
+            width_samples=w, K=k, last_fluence_jy_ms=1e-4,
+            last_observed_snr=15.0, last_inj_id="cal_probe",
+            last_calibrated_at_unix=time.time(), actor="inject_bot"))
+        return 200, {"ok": True, "K": k}
+
+    cfg = B.InjectBotConfig.from_dict(dict(
+        enabled=True, dashboard_base_url=base,
+        state_path=str(tmp_path / "state.json"),
+        results_path=str(tmp_path / "results.jsonl"),
+        weights_applied_dir="", width_choices=[4]))
+    bot = B.InjectBot(cfg, store=fake, notifier=object(),
+                      http_get=http_get, http_post_form=http_post_form)
+    return bot, fake
+
+
+def test_bot_recal_guard_accepts_a_repeat_through_the_endpoint(
+        flask_client, tmp_path):
+    """End to end on the live path: the guard rejects a 3x jump and writes
+    rejected_K to etcd; at the next recal it reads the bucket back through
+    GET /control/inject_calibrations, sees rejected_K, and accepts the
+    repeat probe. Before the fix the endpoint dropped rejected_K and the
+    second probe was rejected too, forever."""
+    bot, fake = _bot_on_the_real_endpoint(
+        flask_client, tmp_path, probe_ks=[438363.7, 450000.0])
+    key = ic.CALIBRATION_PREFIX + "dm0500"
+    old = time.time() - 4 * 86400.0          # stale: forces a recal
+    ic.CalibrationStore(fake).put(ic.CalibrationEntry(
+        bucket="dm0500", dm_pc_cm3_rounded=500, width_samples=4,
+        K=139175.9, last_fluence_jy_ms=1.5e-4, last_observed_snr=10.5,
+        last_inj_id="seed", last_calibrated_at_unix=old, actor="seed"))
+
+    usable, info = bot.ensure_k_fresh(500.0, width_samples=4)
+    assert usable and info.get("recal_anomalous") is True
+    assert fake.kv[key]["K"] == pytest.approx(139175.9)      # restored
+    assert fake.kv[key]["rejected_K"] == pytest.approx(438363.7)
+
+    fake.kv[key]["last_calibrated_at_unix"] = old           # stale again
+    usable, info = bot.ensure_k_fresh(500.0, width_samples=4)
+    assert usable
+    assert info.get("recal_confirmed_repeat") is True
+    assert "recal_anomalous" not in info
+    assert info["K"] == pytest.approx(450000.0)
+    assert fake.kv[key]["K"] == pytest.approx(450000.0)     # probe's entry stands
+    assert "rejected_K" not in fake.kv[key]                 # memory cleared
