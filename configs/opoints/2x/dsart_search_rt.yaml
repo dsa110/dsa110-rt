@@ -1079,6 +1079,23 @@ c3:
     expected_cubes: 8    # "cubes 8/8" half of the readiness gate (mirrors c3.expected_cube_count)
     dashboard_base_url: "http://localhost:5778"   # dsa_monitor web UI; KEEP messages link to /bursts/<name> (verified tools/dashboard/dsa_monitor/app.py:823-824); localhost assumes the reader's normal SSH port-forward to h23
     post_map_db: "~/.dsa_monitor/slack_candidate_posts.db"   # event -> (channel, ts) index consumed by slack_annotation_relay.py to thread classification updates onto the card message
+    # "Likely a pulsar" label on the card's main message (2026-12-14). Label
+    # only: never changes triggering, the veto, voltage collection,
+    # injections or annotations. A KEEP whose sky position (l/m + pointing
+    # dec -> ICRS, the card's RA/Dec) lies within radius_arcmin of an ATNF
+    # psrcat v1.59 pulsar AND whose detection DM (peak C1_window row, the DM
+    # the card quotes) is within max(dm_tol_abs, dm_tol_frac * DM_psr) of the
+    # catalogue DM gets "<emoji> likely a pulsar: <B name, else J name>
+    # (<sep>' away, catalogue DM <dm>) |" before the dashboard link, and a
+    # "known_pulsar" record in C3_decision.json. No detection DM or no
+    # position -> no label. Catalogue: src/dsart/services/data/
+    # known_pulsars.json (frozen; regenerate with tools/ops/gen_known_pulsars.py).
+    known_pulsar:
+      enabled: true          # false: cards exactly as before
+      emoji: ":pulsar:"      # Slack shortcode before the label; "" omits it
+      radius_arcmin: 5.0     # card positions are +-1' (1 sigma); B1933+16 KEEPs land 1.7-2.1' off
+      dm_tol_abs: 15.0       # pc cm^-3; detection DMs sit on the coarse DM grid (B1933+16: 156.9/159.7 vs 158.5)
+      dm_tol_frac: 0.05      # x catalogue DM, when larger than dm_tol_abs (DM > 300)
   collect_timeout_s: 1800.0          # 30 min: corr retention holds ~15 s in RAM but stages to NVMe on trigger
   collect_poll_s: 15.0
   collect_min_fragments: 8           # legacy dsa110-T3 MIN_CT — proceed once >=8/16 fragments land
