@@ -28,6 +28,7 @@ if DSART_SRC not in sys.path:
     sys.path.insert(0, DSART_SRC)
 
 from dsart.inject import bot as isent  # noqa: E402
+from dsart.inject import daily_summary  # noqa: E402
 from dsart.inject.bot import (  # noqa: E402
     InjectBot,
     Outcome,
@@ -197,6 +198,8 @@ def make_bot(cfg, store, dash, notifier=None, now=None, dm=1000.0):
     # flip the missed_c2 wording.
     s._c2_trigger_reader = lambda t0, t1: []
     s._c2_discard_reader = lambda t0, t1: []
+    s._c2_suppression_reader = lambda t0, t1: []
+    s._c2_cluster_reader = lambda t0, t1: []
     return s, clock
 
 
@@ -210,6 +213,7 @@ def add_match_doc(store, inj_id, *, snr=19.0, dm=1000.0, l=0.011, m=-0.004):
             "observed_m_rad": m,
             "observed_search_node_id": 9,
             "observed_gpu_half": 1,
+            "observed_width_samples": 4,
         },
         "n_matches": 4,
         "active": {
@@ -513,7 +517,6 @@ def test_summary_reports_completeness_by_target_snr(tmp_path):
     assert st["by_target_snr"] == {"15-20": {"injected": 2, "recovered": 1},
                                    "<9.5": {"injected": 1, "recovered": 0},
                                    "9.5-11": {"injected": 1, "recovered": 1}}
-    assert "per target S/N: <9.5: 0/1 | 9.5-11: 1/1 | 15-20: 1/2" in s._summary_text(st)
 
 # ---------------------------------------------------------------------------
 # Full cycles: recovery + attribution
@@ -731,9 +734,9 @@ def test_summary_stats_counts_and_attribution(tmp_path):
     assert stats["by_dm"]["1500"] == {"injected": 1, "recovered": 0}
     # Ratios are a true median over RECOVERED shots only.
     assert stats["snr_ratio_median"] == pytest.approx(0.95)
-    text = s._summary_text(stats)
-    assert "4 injected, 2 recovered" in text
-    assert "missed_search_or_c1" in text.replace(" ", "_") or "missed" in text
+    text = s.build_summary(_rows_for_summary(now), now + 1.0).text
+    assert "2 of 4 recovered." in text
+    assert "1 cycle not fired: pipeline was not searching" in text
 
 
 def test_summary_plots_render_as_separate_figures(tmp_path):
@@ -766,10 +769,21 @@ def test_daily_summary_once_per_day_gate(tmp_path):
     assert result["ok"]
     assert result["n_uploaded"] == 3
     # Stats text posted top-level; every figure threaded under it.
-    assert "injected" in notifier.texts[-1]["text"]
+    # The text goes out first with its verdict colour bar; the figures
+    # follow as TOP-LEVEL messages (no thread), in a fixed order, each
+    # with a short comment.
+    posted = notifier.texts[-1]
+    assert posted["text"].startswith("*Injection check · 24 h to ")
+    assert posted["thread_ts"] is None
+    (bar,) = posted["attachments"]
+    assert bar["color"] in daily_summary.VERDICT_COLORS.values()
+    assert bar["text"] == result["verdict_line"]
+    assert bar["text"].startswith(result["verdict"] + " — ")
     assert len(notifier.files) == 3
-    summary_ts = f"ts{len(notifier.texts)}"
-    assert all(f["thread_ts"] == summary_ts for f in notifier.files)
+    assert all(f["thread_ts"] is None for f in notifier.files)
+    assert [os.path.basename(f["path"]) for f in notifier.files] == [
+        "snr_recovery.png", "outcomes.png", "accuracy.png"]
+    assert all(f["initial_comment"] for f in notifier.files)
     assert not s.summary_due()  # stamped for today
 
 
@@ -889,16 +903,15 @@ def test_summary_includes_width_breakdown(tmp_path):
     assert stats["by_width"]["512"] == {"injected": 2, "recovered": 1}
     assert stats["snr_ratio_median_by_width"]["512"] == 0.71
     assert stats["missed_widths"][Outcome.MISSED_SEARCH_OR_C1] == ["512"]
-    text = s._summary_text(stats)
-    assert "per width (native, boxcar)" in text
-    assert "w32 (~1 sa): 2/2" in text
-    assert "w512 (~16 sa): 1/2" in text
-    # The per-width observed/target line is the calibration health
-    # check: a width sitting away from 1.0 has a bad bucket.
-    assert "observed/target by width:" in text
-    assert "w512: 0.71" in text
-    # A miss names its width, not just its DM.
-    assert "DM 1000/w512" in text
+    # The daily text reports widths in ms; the 0.71 setting is flagged.
+    end = 1797264000.0
+    for i, r in enumerate(rows):
+        r["ts_unix"] = end - 3600.0 * (i + 1)
+        r["target_snr"] = 20.0
+    text = s.build_summary(rows, end).text
+    assert "By width:  1.05 ms 2/2 · 16.8 ms 1/2" in text
+    # A miss names its width in ms, not native samples.
+    assert "DM 1000, 16.8 ms, injected S/N 20.0" in text
 
 
 def test_missed_c2_names_holdoff_suspect(tmp_path):
@@ -1470,6 +1483,369 @@ def test_annulus_shot_posts_the_dashboard_annulus_flag(tmp_path):
     assert "annulus" not in dash.inject_calls[0] and "annulus" not in rec
 
 
+# ---------------------------------------------------------------------------
+# Daily injection check (dsart.inject.daily_summary; layout approved by the
+# operator 2026-12-14)
+# ---------------------------------------------------------------------------
+
+#: 2026-12-14 16:00 UTC, the window end of these tests.
+SUMMARY_END = 1797264000.0
+CRIT_2X = os.path.join(
+    REPO_ROOT, "configs", "opoints", "2x", "c2_trigger_criteria.yaml")
+SEARCH_2X = os.path.join(
+    REPO_ROOT, "configs", "opoints", "2x", "dsart_search_rt.yaml")
+#: 2x op-point: 16 native samples per C1 sample.
+CRIT = daily_summary.load_c2_criteria(
+    CRIT_2X, sample_ms=16 * daily_summary.NATIVE_SAMPLE_MS)
+
+
+def _summary_cfg(tmp_path, **over):
+    base = dict(
+        target_snr_min=14.0, target_snr_max=25.0,
+        target_snr_distribution="euclidean", miss_streak_snr_min=14.0,
+        miss_alert_streak=5, c1_snr_min=9.55, native_per_search_sample=16,
+        dm_choices=[150.0, 500.0, 1000.0, 1500.0],
+        width_choices=[4, 32, 128, 256, 512])
+    base.update(over)
+    return make_config(tmp_path, **base)
+
+
+def _shot(hhmm, outcome=Outcome.RECOVERED, *, dm=500.0, w=32, target=18.0,
+          measured="auto", day_offset=0, **extra):
+    """One JSONL record at ``hhmm`` UTC on 2026-12-14 (before 16:00) or,
+    for hhmm >= 16:00, on 12-13; ``day_offset`` days earlier still."""
+    h, m = (int(x) for x in hhmm.split(":"))
+    ts = SUMMARY_END + (h - 16) * 3600.0 + m * 60.0 - 86400.0 * day_offset
+    if h >= 16:                 # the window opens at 16:00 the day before
+        ts -= 86400.0
+    row = {"ts_unix": ts, "outcome": outcome, "dm_pc_cm3": dm,
+           "width_samples": w, "target_snr": target}
+    if measured == "auto":
+        measured = target * 1.0 if outcome == Outcome.RECOVERED else None
+    if measured is not None:
+        row["observed_snr"] = measured
+        row["snr_ratio"] = measured / target
+    if outcome in (Outcome.NOT_SEARCHING, Outcome.FIRE_FAILED,
+                   Outcome.GUARD_REJECTED):
+        for k in ("dm_pc_cm3", "width_samples", "target_snr"):
+            row.pop(k, None)
+    row.update(extra)
+    return row
+
+
+def _build(tmp_path, rows, *, criteria=CRIT, diagnose=None, **cfg_over):
+    return daily_summary.build_daily_summary(
+        rows, _summary_cfg(tmp_path, **cfg_over), SUMMARY_END,
+        criteria=criteria, diagnose=diagnose)
+
+
+def test_summary_shot_helper_times():
+    r = _shot("07:40")
+    assert time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["ts_unix"])) \
+        == "2026-12-14 07:40"
+    r = _shot("16:35")
+    assert time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["ts_unix"])) \
+        == "2026-12-13 16:35"
+    assert time.strftime("%Y-%m-%d", time.gmtime(
+        _shot("09:00", day_offset=3)["ts_unix"])) == "2026-12-11"
+
+
+def test_summary_outcome_names_mirror_the_bot():
+    assert daily_summary.RECOVERED == Outcome.RECOVERED
+    assert daily_summary.MISSES == Outcome.MISSES
+    assert {daily_summary.NOT_SEARCHING, daily_summary.FIRE_FAILED,
+            daily_summary.GUARD_REJECTED} == {
+        Outcome.NOT_SEARCHING, Outcome.FIRE_FAILED, Outcome.GUARD_REJECTED}
+
+
+def test_c2_criteria_parsed_from_the_real_2x_yaml():
+    assert CRIT.error == ""
+    assert CRIT.bands == ((0.0, 8.3, 11.0), (8.3, 16.8, 14.0))
+    assert CRIT.galactic_snr == 35.0 and CRIT.galactic_fraction == 0.75
+    assert CRIT.holdoff_s == 30.0
+    assert CRIT.floor(0.13) == 11.0 and CRIT.floor(4.19) == 11.0
+    assert CRIT.floor(8.39) == 14.0 and CRIT.floor(16.78) == 14.0
+    assert CRIT.floor(None) == 11.0
+
+
+def test_summary_config_lines_come_from_the_live_config(tmp_path):
+    from dsart.x2.opoint_runtime import ActiveOpPoint
+    cfg = InjectBotConfig.from_yaml(
+        SEARCH_2X, active=ActiveOpPoint("2x-gridded-ns2-cint4", "cli"))
+    assert cfg.c1_snr_min == 9.55
+    assert cfg.c2_trigger_criteria_path.endswith(
+        "configs/opoints/2x/c2_trigger_criteria.yaml")
+    assert cfg.c2_cluster_csv_dir == "/dataz/dsa110/operations/C2/cluster_output"
+    assert cfg.c1_reliable_snr == isent.C1_RELIABLE_SNR == 12.3
+    # the legacy (no op-point) path reads the same blocks
+    assert InjectBotConfig.from_yaml(SEARCH_2X).c1_snr_min == 9.55
+    text = daily_summary.build_daily_summary(
+        [_shot("10:00")], cfg, SUMMARY_END, criteria=CRIT).text
+    assert "Injected S/N range:   14–25 (Euclidean)" in text
+    assert ("C2 trigger criteria:  S/N ≥ 11 for width ≤ 8.3 ms  ·  "
+            "S/N ≥ 14 for width 8.3–16.8 ms") in text
+    assert "C1 search threshold:  S/N ≥ 9.55" in text
+
+
+def test_summary_survives_an_unreadable_criteria_file(tmp_path):
+    bad = daily_summary.load_c2_criteria(
+        str(tmp_path / "missing.yaml"), sample_ms=0.524)
+    assert bad.error and bad.bands == daily_summary.DEFAULT_C2_CRITERIA.bands
+    s = _build(tmp_path, [_shot("10:00")], criteria=bad)
+    assert "C2 trigger criteria:  could not read" in s.text
+    assert "misses judged against S/N ≥ 11" in s.text
+    junk = tmp_path / "junk.yaml"
+    junk.write_text("trigger_classes: [1, 2]\n")
+    assert daily_summary.load_c2_criteria(str(junk), sample_ms=0.5).error
+
+
+def test_summary_all_recovered_day_is_healthy(tmp_path):
+    rows = [_shot("17:30", dm=150.0, w=4), _shot("02:10", dm=500.0, w=256),
+            _shot("09:45", dm=1000.0, w=512, target=21.0, measured=20.0)]
+    s = _build(tmp_path, rows)
+    assert s.verdict == "HEALTHY" and s.color == "#2E7D32"
+    assert s.verdict_line == "HEALTHY — 3 of 3 recovered."
+    assert s.text.splitlines()[0] == \
+        "*Injection check · 24 h to 16:00 UTC, Dec 14*"
+    for absent in ("Needs a look", "Expected misses", "not fired",
+                   "calibration warning"):
+        assert absent not in s.text
+    assert "By DM:     150: 1/1 · 500: 1/1 · 1000: 1/1" in s.text
+    assert "By width:  0.13 ms 1/1 · 8.4 ms 1/1 · 16.8 ms 1/1" in s.text
+    assert "Recovered when above C2:   3 of 3 today (100%)  ·  7-day n/a" \
+        in s.text
+
+
+def test_summary_expected_misses_keep_the_day_healthy(tmp_path):
+    rows = [
+        _shot("17:30"), _shot("18:30"),
+        # measured under the wide (8.4 ms) C2 criterion of 14
+        _shot("06:34", Outcome.MISSED_C2, dm=500.0, w=256, target=14.2,
+              measured=13.5),
+        # never seen by C1, injected below 12.3
+        _shot("08:37", Outcome.MISSED_SEARCH_OR_C1, dm=1000.0, w=4,
+              target=11.0),
+    ]
+    s = _build(tmp_path, rows)
+    assert s.verdict == "HEALTHY", s.stats
+    assert s.verdict_line == (
+        "HEALTHY — 2 of 4 recovered. All 2 misses were expected "
+        "(1 below the C2 trigger criteria, 1 too faint for the search).")
+    assert "*Expected misses (2)*" in s.text
+    assert "• 1 passed C1 but measured below C2" in s.text
+    assert ("06:34  DM 500, 8.4 ms, injected S/N 14.2 — measured 13.5, "
+            "under C2 (needs S/N ≥ 14 at this width)") in s.text
+    assert "• 1 never seen by C1, injected below S/N 12.3" in s.text
+    assert "Needs a look" not in s.text
+    # only C2-type expected misses: the plain clause
+    s = _build(tmp_path, rows[:3])
+    assert s.verdict_line.endswith(
+        "The miss was below the C2 trigger criteria.")
+    s = _build(tmp_path, rows + [_shot("07:40", Outcome.MISSED_SEARCH_OR_C1,
+                                       target=19.0)])
+    assert s.verdict_line == (
+        "CHECK — 2 of 5 recovered. 2 of the 3 misses were expected "
+        "(1 below the C2 trigger criteria, 1 too faint for the search).")
+
+
+def test_summary_observed_width_sets_the_c2_criterion(tmp_path):
+    # injected 4.2 ms but C1 measured it 16 C1 samples (8.4 ms) wide: the
+    # wide criterion (14) applies, so 12.5 is an expected miss
+    row = _shot("06:34", Outcome.MISSED_C2, w=128, target=15.0,
+                measured=12.5, observed_width_samples=16)
+    s = _build(tmp_path, [row])
+    assert ("measured 12.5 at 8.4 ms width, under C2 (needs S/N ≥ 14 at "
+            "this width)") in s.text
+    # without the observed width it is judged at 4.2 ms (11): a miss to look at
+    row.pop("observed_width_samples")
+    s = _build(tmp_path, [row])
+    assert "enough for C2 (needs S/N ≥ 11 at this width)" in s.text
+    assert s.verdict == "CHECK"
+
+
+def test_summary_unexplained_miss_needs_a_look(tmp_path):
+    rows = [_shot("17:30"), _shot("07:40", Outcome.MISSED_SEARCH_OR_C1,
+                                  dm=500.0, w=512, target=19.07)]
+    s = _build(tmp_path, rows)
+    assert s.verdict == "CHECK" and s.color == "#F9A825"
+    assert "*Needs a look (1)*" in s.text
+    assert ("• 07:40  DM 500, 16.8 ms, injected S/N 19.1 — never seen by the "
+            "search (C1), no cause found") in s.text
+
+
+def test_summary_miss_causes(tmp_path):
+    above = dict(dm=1000.0, w=32, target=16.0, measured=15.0)
+    rows = [
+        _shot("17:30"),
+        _shot("18:00", Outcome.MISSED_C2, holdoff_suspect="261213abcd", **above),
+        _shot("19:00", Outcome.MISSED_C2, discarded_event="261213efgh",
+              discarded_cubes="1/8", **above),
+        _shot("20:00", Outcome.MISSED_C2, **above),
+        _shot("21:00", Outcome.MISSED_C2, **above),
+        _shot("22:00", Outcome.MISSED_C3, event="261213ijkl", **above),
+    ]
+    found = {rows[3]["ts_unix"]: ("rate_limited",
+                                  "C2 rate limiter was tripped (RFI flood)")}
+
+    def diagnose(r):
+        if r["ts_unix"] == rows[4]["ts_unix"]:
+            raise RuntimeError("journal unreadable")
+        return found.get(r["ts_unix"])
+
+    s = _build(tmp_path, rows, diagnose=diagnose)
+    head = ("DM 1000, 1.05 ms, injected S/N 16.0 — measured 15.0, enough for "
+            "C2 (needs S/N ≥ 11 at this width) but not saved: ")
+    assert f"18:00  {head}blocked by the 30 s cool-down after event 261213abcd" \
+        in s.text
+    assert f"19:00  {head}event discarded: only 1/8 cube dumps arrived" in s.text
+    assert f"20:00  {head}C2 rate limiter was tripped (RFI flood)" in s.text
+    assert f"21:00  {head}no cause found" in s.text
+    assert "22:00  DM 1000, 1.05 ms, injected S/N 16.0 — measured 15.0, saved " \
+        "as 261213ijkl but C3 did not keep it, no cause found" in s.text
+    assert s.verdict in ("CHECK", "PROBLEM")
+
+
+def test_summary_cooldown_and_galactic_misses_alone_stay_healthy(tmp_path):
+    rows = [_shot(f"{h:02d}:10") for h in range(0, 12)] + [
+        _shot("13:00", Outcome.MISSED_C2, dm=150.0, w=32, target=20.0,
+              measured=19.0, holdoff_suspect="261214zzzz"),
+        _shot("14:00", Outcome.MISSED_C2, dm=150.0, w=32, target=20.0,
+              measured=19.0)]
+    gal = ("galactic", "Galactic DM rule: needs S/N ≥ 35 at this time")
+    s = _build(tmp_path, rows,
+               diagnose=lambda r: gal if r["ts_unix"] == rows[-1]["ts_unix"]
+               else None)
+    assert "Galactic DM rule: needs S/N ≥ 35 at this time" in s.text
+    assert "cool-down" in s.text
+    assert s.verdict == "HEALTHY", s.stats
+
+
+def test_summary_low_recovery_above_c2_is_a_problem(tmp_path):
+    # 5 of 10 measured above C2 recovered: p = P(X <= 5 | 10, 0.88) ~ 0.003,
+    # PROBLEM even though every miss has a non-downgrading cause
+    rows = [_shot(f"0{h}:00") for h in range(5)] + [
+        _shot(f"1{h}:00", Outcome.MISSED_C2, target=18.0, measured=17.0,
+              holdoff_suspect="261214cool") for h in range(5)]
+    s = _build(tmp_path, rows, miss_alert_streak=0)
+    assert s.stats["above_c2_today"] == [5, 10]
+    assert s.stats["binomial_p"] == pytest.approx(
+        daily_summary.binomial_cdf(5, 10, 0.88))
+    assert s.stats["binomial_p"] < 0.01
+    assert s.verdict == "PROBLEM" and s.color == "#C62828"
+    assert daily_summary.binomial_cdf(10, 10, 0.88) == pytest.approx(1.0)
+    assert daily_summary.binomial_cdf(0, 2, 0.5) == pytest.approx(0.25)
+
+
+def test_summary_miss_streak_is_a_problem(tmp_path):
+    rows = [_shot("17:00")] + [
+        _shot(f"0{h}:00", Outcome.MISSED_SEARCH_OR_C1, target=19.0)
+        for h in range(5)]
+    s = _build(tmp_path, rows)
+    assert s.verdict == "PROBLEM"
+    assert "miss streak" in s.stats["problems"]
+    # faint misses neither extend nor reset the streak (miss_streak_snr_min)
+    faint = [dict(r, target_snr=13.0) for r in rows[1:]]
+    s = _build(tmp_path, [rows[0]] + faint)
+    assert "miss streak" not in s.stats["problems"]
+
+
+def test_summary_not_fired_cycles(tmp_path):
+    rows = [_shot("12:00"), _shot("13:00")] + [
+        _shot(t, Outcome.NOT_SEARCHING,
+              reason="corr_fast_stale: chgroups=0,1")
+        for t in ("16:35", "17:32", "18:37", "19:34")] + [
+        _shot("20:34"), _shot("21:39"), _shot("22:33"), _shot("23:37"),
+        _shot("15:35", Outcome.NOT_SEARCHING)]
+    s = _build(tmp_path, rows)
+    lines = s.text.splitlines()
+    assert lines[2] == "CHECK — 6 of 6 recovered."
+    assert lines[3] == ("5 cycles not fired: pipeline was not searching "
+                        "(16:35–19:34, 15:35)")
+    assert s.verdict == "CHECK"
+    # a failed fire is listed separately
+    rows.append(_shot("03:12", Outcome.FIRE_FAILED, reason="no usable K"))
+    s = _build(tmp_path, rows)
+    assert ("6 cycles not fired: pipeline was not searching (5: 16:35–19:34, "
+            "15:35); the injection could not be fired (1: 03:12)") in s.text
+    # more than half the cycles not searching -> PROBLEM
+    s = _build(tmp_path, [_shot("10:00")] + [
+        _shot(f"0{h}:00", Outcome.NOT_SEARCHING) for h in range(3)])
+    assert s.verdict == "PROBLEM"
+    assert "1 of 1 recovered" in s.verdict_line
+
+
+def test_summary_calibration_warning(tmp_path):
+    rows = [
+        _shot("00:34", dm=500.0, w=4, target=22.14, measured=68.47,
+              k_info={"recal_anomalous": True, "K": 139175.9,
+                      "rejected_K": 438363.7}),
+        _shot("13:32", dm=1000.0, w=128, target=15.5, measured=25.4),
+        _shot("05:00", dm=150.0, w=32, target=20.0, measured=10.0),
+        _shot("06:00", dm=150.0, w=64, target=20.0, measured=21.0),
+    ]
+    s = _build(tmp_path, rows)
+    assert "*Injection S/N calibration warning*" in s.text
+    assert ("• DM 150 at 1.05 ms came out 2.0× too faint; DM 500 at 0.13 ms "
+            "came out 3.1× too bright; DM 1000 at 4.2 ms came out 1.6× too "
+            "bright") in s.text
+    assert ("• K recalibration rejected for DM 500 at 0.13 ms (00:34): the "
+            "probe measured 3.1× higher than the stored K, which was kept") \
+        in s.text
+    assert s.verdict == "CHECK"
+    # the 7-day comparison: true median over recovered shots only
+    assert "median 1.34 today" in s.text
+
+
+def test_summary_compares_with_the_previous_seven_days(tmp_path):
+    rows = [_shot("10:00", target=20.0, measured=21.0)]
+    base = [_shot("10:00", day_offset=d, target=20.0, measured=20.0)
+            for d in range(1, 8)]
+    base.append(_shot("11:00", Outcome.MISSED_C2, day_offset=2, target=20.0,
+                      measured=19.0))
+    base.append(_shot("11:00", day_offset=9))    # older than 7 days: ignored
+    s = _build(tmp_path, rows + base)
+    assert ("• Recovered when above C2:   1 of 1 today (100%)  ·  "
+            "7-day 88%") in s.text
+    assert "• Measured / injected S/N:   median 1.05 today  ·  7-day 1.00" \
+        in s.text
+    assert s.stats["above_c2_baseline"] == [7, 8]
+
+
+def test_summary_no_cycles_at_all(tmp_path):
+    s = _build(tmp_path, [])
+    assert s.verdict == "CHECK"
+    assert s.verdict_line == "CHECK — no injection cycles ran in this window."
+    assert "By DM:     no shots fired" in s.text
+
+
+def test_summary_terminology(tmp_path):
+    import re
+    rows = [
+        _shot("17:00", dm=500.0, w=4, target=22.0, measured=68.0,
+              k_info={"recal_anomalous": True, "K": 1.0, "rejected_K": 3.0}),
+        _shot("18:00", Outcome.MISSED_C2, w=256, target=14.5, measured=13.0),
+        _shot("19:00", Outcome.MISSED_C2, w=4, target=16.0, measured=15.0,
+              holdoff_suspect="261213abcd"),
+        _shot("20:00", Outcome.MISSED_SEARCH_OR_C1, w=512, target=19.0),
+        _shot("21:00", Outcome.MISSED_SEARCH_OR_C1, w=8, target=10.0),
+        _shot("22:00", Outcome.MISSED_C3, w=16, event="261213efgh"),
+        _shot("23:00", Outcome.NOT_SEARCHING), _shot("01:00", Outcome.FIRE_FAILED),
+        _shot("02:00", Outcome.GUARD_REJECTED),
+    ]
+    text = _build(tmp_path, rows).text
+    low = text.lower()
+    for word in ("trigger bar", "narrow", "wide", "missed_c2",
+                 "missed_search_or_c1", "not_searching", "fire_failed",
+                 "native"):
+        assert word not in low, word
+    assert not re.search(r"\bw\d+\b", text)
+    assert not re.search(r"\bsa\b", low)
+    # every width is in ms
+    for w in re.findall(r"(\d+(?:\.\d+)?) ms", text):
+        assert float(w) in (0.13, 0.26, 0.52, 1.05, 2.1, 4.2, 8.3, 8.4,
+                            16.8), w
+
+
 def test_config_rejects_an_empty_target_snr_range(tmp_path):
     with pytest.raises(ValueError, match="target_snr_min"):
         make_config(tmp_path, target_snr_min=25.0, target_snr_max=14.0)
@@ -1477,7 +1853,159 @@ def test_config_rejects_an_empty_target_snr_range(tmp_path):
         make_config(tmp_path, target_snr_min=20.0, target_snr_max=20.0)
 
 
+# ----- the bot side: lookups, posting, figures -------------------------------
+
+
+def test_c2_suppression_journal_lines_are_parsed(monkeypatch):
+    import subprocess
+
+    journal = "\n".join([
+        "1797183244.456097 lxd110h23 dsart_c2[24182]: 2026-12-13 17:34:04,456 "
+        "WARNING dsart.services.coincidencer: DUMP DM-COMB-VETOED "
+        "class=bright_frb_extragalactic name=261213hzvl n=1 snr_max=12.68 "
+        "dm_med=252.71 l=0.0198531 m=-0.000654498 -- broadband comb",
+        "1797183250.1 lxd110h23 dsart_c2[1]: x WARNING y: DUMP RATE-LIMITED "
+        "class=faint_frb_extragalactic name=261213aaaa n=3 snr_max=11.50 "
+        "dm_med=1001.20 (cluster rate 900 >= 800 / 60s) -- skipping broadcast",
+        "1797183251.2 h dsart_c2[1]: x INFO y: WOULD-FIRE class=bright_frb_"
+        "extragalactic action=dump_all_gpus n=2 snr_max=20.00 dm_med=500.00 "
+        "suppressed=muted (elevation cal)",
+        "1797183252.3 h dsart_c2[1]: x INFO y: DUMP DEDUP-SUPPRESSED class=b "
+        "n=2 snr_max=17.62 dm_med=147.05 -- cluster already dumped",
+        "1797183253.4 h dsart_c2[1]: x INFO y: DUMP class=b name=261213bbbb "
+        "n=2 snr_max=17.62 dm_med=147.05 broadcast=8/8",
+    ])
+
+    class R:
+        stdout = journal
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: R())
+    got = InjectBot._read_c2_suppressions(0.0, 1.0)
+    assert got == [(1797183244.456097, "DM-COMB-VETOED", 252.71),
+                   (1797183250.1, "RATE-LIMITED", 1001.2),
+                   (1797183251.2, "muted", 500.0)]
+
+
+def test_c2_miss_diagnosis_from_journal_and_cluster_csv(tmp_path):
+    csv_dir = tmp_path / "c2csv"
+    csv_dir.mkdir()
+    cfg = make_config(tmp_path, c2_cluster_csv_dir=str(csv_dir))
+    s, _ = make_bot(cfg, FakeStore(), FakeDash(time.time()))
+    fired = SUMMARY_END - 3600.0
+    rec = {"fired_at_unix": fired, "ts_unix": fired - 1.0,
+           "dm_pc_cm3": 1000.0, "observed_dm_pc_cm3": 1003.0}
+    s._c2_suppression_reader = lambda t0, t1: [
+        (fired + 10.0, "RATE-LIMITED", 600.0),      # another DM: ignored
+        (fired + 12.0, "RATE-LIMITED", 1004.0)]
+    assert s._diagnose_c2_miss(rec, CRIT) == (
+        "rate_limited", "C2 rate limiter was tripped (RFI flood)")
+    # Galactic rule from the real CSV reader: row in the hour's file
+    s._c2_suppression_reader = lambda t0, t1: []
+    s._c2_cluster_reader = s._read_c2_cluster_rows
+    hour = time.strftime("%Y%m%d_%H", time.gmtime(fired))
+    mjd = 40587.0 + (fired + 8.0) / 86400.0
+    (csv_dir / f"c2_{hour}.csv").write_text(
+        "mjd_peak,snr_max,dm_median,dm_galactic_fraction,trigger_class,trigger\n"
+        f"{mjd:.11f},18.0,1001.0,0.62,log_only,\n"
+        f"{mjd:.11f},9.0,250.0,0.1,log_only,\n")
+    assert s._diagnose_c2_miss(rec, CRIT) == (
+        "galactic", "Galactic DM rule: needs S/N ≥ 35 at this time")
+    # extragalactic cluster: no cause from C2's records
+    (csv_dir / f"c2_{hour}.csv").write_text(
+        "mjd_peak,snr_max,dm_median,dm_galactic_fraction,trigger_class,trigger\n"
+        f"{mjd:.11f},18.0,1001.0,3.1,log_only,\n")
+    assert s._diagnose_c2_miss(rec, CRIT) is None
+    # no CSV dir configured: no lookup at all
+    s2, _ = make_bot(make_config(tmp_path), FakeStore(), FakeDash(time.time()))
+    s2._c2_suppression_reader = lambda t0, t1: []
+    s2._c2_cluster_reader = s2._read_c2_cluster_rows
+    assert s2._diagnose_c2_miss(rec, CRIT) is None
+
+
+def test_failed_summary_text_holds_the_figures_back(tmp_path):
+    pytest.importorskip("matplotlib")
+    now = time.time()
+    cfg = make_config(tmp_path, summary_hour_utc=0)
+
+    class DownNotifier(FakeNotifier):
+        def post_text(self, text, **kw):
+            super().post_text(text, **kw)
+            return {"ok": False, "error": "slack down"}
+
+    notifier = DownNotifier()
+    s, _ = make_bot(cfg, FakeStore(healthy_docs(now)), FakeDash(now),
+                    notifier, now=now)
+    for r in _rows_for_summary(now):
+        s._append_result(r)
+    result = s.post_daily_summary()
+    assert not result["ok"]
+    assert notifier.files == []            # nothing posted top-level
+    assert s.summary_due()                 # retried next cycle
+
+
+def test_one_failed_figure_does_not_block_the_others(tmp_path):
+    pytest.importorskip("matplotlib")
+    now = time.time()
+    cfg = make_config(tmp_path, summary_hour_utc=0)
+
+    class FlakyFiles(FakeNotifier):
+        def post_file(self, path, **kw):
+            if str(path).endswith("snr_recovery.png"):
+                raise RuntimeError("upload exploded")
+            return super().post_file(path, **kw)
+
+    notifier = FlakyFiles()
+    s, _ = make_bot(cfg, FakeStore(healthy_docs(now)), FakeDash(now),
+                    notifier, now=now)
+    for r in _rows_for_summary(now):
+        s._append_result(r)
+    result = s.post_daily_summary()
+    assert result["ok"] and result["n_uploaded"] == 2
+    assert [os.path.basename(f["path"]) for f in notifier.files] == [
+        "outcomes.png", "accuracy.png"]
+    assert not s.summary_due()
+
+
+def test_recovery_records_the_matched_width(tmp_path):
+    rec, _, _, _ = _run_recovered_cycle(tmp_path)
+    assert rec["observed_width_samples"] == 4.0
+
+
 def test_cutout_events_do_not_print_zero_cubes(tmp_path):
     rec, notifier, _, _ = _run_recovered_cycle(tmp_path, ncubes=0)
     assert rec["outcome"] == Outcome.RECOVERED
     assert "cubes" not in notifier.updates[0]["attachments"][0]["text"]
+
+
+def test_summary_false_match(tmp_path):
+    # 2026-12-11 04:41 / 2026-11-26 08:50: the matcher's best row was an
+    # unrelated candidate ~1-2 deg away, so its S/N is not the shot's
+    faint = _shot("04:41", Outcome.MISSED_C2, dm=150.0, w=8, target=8.69,
+                  measured=12.33, offset_arcsec=6251.1,
+                  holdoff_suspect="261211eqdn")
+    s = _build(tmp_path, [_shot("10:00"), faint])
+    assert s.verdict == "HEALTHY", s.stats
+    assert ("◦ 04:41  DM 150, 0.26 ms, injected S/N 8.7 — matched only an "
+            "unrelated candidate 1.7° away") in s.text
+    bright = _shot("08:50", Outcome.MISSED_C2, dm=500.0, w=32, target=16.93,
+                   measured=34.44, offset_arcsec=1910.0)
+    s = _build(tmp_path, [_shot("10:00"), bright])
+    assert s.verdict == "CHECK"
+    assert ("• 08:50  DM 500, 1.05 ms, injected S/N 16.9 — the search's only "
+            "match was an unrelated candidate 0.5° away (S/N 34.4), no cause "
+            "found") in s.text
+    assert s.stats["above_c2_today"] == [1, 1]     # the false match is out
+
+
+def test_summary_survives_malformed_miss_records(tmp_path):
+    # a false match without a measured S/N, and junk in every numeric field:
+    # each reads as a miss to look at, and the summary still builds
+    no_snr = _shot("08:50", Outcome.MISSED_C2, target=16.9, measured=None,
+                   offset_arcsec=1910.0)
+    junk = _shot("09:10", Outcome.MISSED_C2, dm="?", w="wide", target="x",
+                 observed_snr="nan", observed_width_samples=[1],
+                 offset_arcsec={})
+    s = _build(tmp_path, [_shot("10:00"), no_snr, junk])
+    assert s.verdict == "CHECK"
+    assert "0.5° away, no cause found" in s.text
+    assert s.text.count("• 0") == 2 and "1 of 3 recovered" in s.text

@@ -31,10 +31,12 @@ jittered) it:
    ``/mon/dsart/inject/matches/<inj_id>`` doc and the archived event
    settle;
 5. appends one JSON line per attempt to ``results_path`` and, once a
-   day at ``summary_hour_utc``, posts a summary text (counts, per-stage
-   miss attribution, SNR recovery stats) with the publication-style
-   summary figures threaded under it — the only images this service
-   ever uploads.
+   day at ``summary_hour_utc``, posts the daily injection check
+   (:mod:`dsart.inject.daily_summary`: verdict, every miss classified as
+   expected or needs-a-look, a 7-day comparison, calibration warnings)
+   followed by the publication-style summary figures as top-level
+   messages in the same channel — the only images this service ever
+   uploads.
 
 Loss-stage attribution (see ``Outcome``):
 
@@ -76,6 +78,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
+from dsart.inject import daily_summary
 from dsart.services.slack_notify import SlackNotifier, SlackNotifyConfig
 
 LOG = logging.getLogger("dsart.inject.bot")
@@ -167,6 +170,12 @@ SEARCH_HALVES: Tuple[Tuple[int, int], ...] = (
 #: Recal guard: a probe whose K lies within this fraction of the K the guard
 #: rejected last time confirms it (probe-to-probe scatter is ~20 %).
 K_RECAL_CONFIRM_TOL = 0.25
+
+#: Injected S/N from which C1 detection is reliable: 95% of shots at or
+#: above it are seen by the search (operator value 2026-12-14). In the daily
+#: summary a shot never seen by C1 below it is an expected miss, above it
+#: one to look at (config ``inject_bot.c1_reliable_snr``).
+C1_RELIABLE_SNR = 12.3
 
 #: Heartbeat staleness bounds (inject_calibration.DEFAULT_CORR_FAST_MAX_AGE_S
 #: / DEFAULT_SEARCH_MAX_AGE_S).
@@ -364,6 +373,16 @@ class InjectBotConfig:
     recovery_poll_s: float = 10.0
 
     summary_hour_utc: int = 16
+    #: Daily summary inputs read from the rest of the same config file
+    #: (``from_yaml``; an ``inject_bot`` key of the same name overrides):
+    #: the C1 threshold (``c1.snr_min``), the C2 trigger-criteria yaml
+    #: (``coinc.trigger_criteria_path``) and C2's hourly cluster CSVs
+    #: (``coinc.csv_dir_c2``, read for the Galactic-DM-rule diagnosis).
+    c1_snr_min: Optional[float] = None
+    c2_trigger_criteria_path: str = ""
+    c2_cluster_csv_dir: str = ""
+    #: See C1_RELIABLE_SNR.
+    c1_reliable_snr: float = C1_RELIABLE_SNR
 
     #: Daily janitor: after the summary posts, delete the ``cubes/``
     #: directory of the bot's OWN old injection events (Level3 tagged
@@ -488,6 +507,12 @@ class InjectBotConfig:
             recovery_timeout_s=float(d.get("recovery_timeout_s", 720.0)),
             recovery_poll_s=float(d.get("recovery_poll_s", 10.0)),
             summary_hour_utc=int(d.get("summary_hour_utc", 16)),
+            c1_snr_min=_as_float(d.get("c1_snr_min")),
+            c2_trigger_criteria_path=str(
+                d.get("c2_trigger_criteria_path") or ""),
+            c2_cluster_csv_dir=str(d.get("c2_cluster_csv_dir") or ""),
+            c1_reliable_snr=float(
+                d.get("c1_reliable_snr", C1_RELIABLE_SNR)),
             cleanup_enabled=bool(d.get("cleanup_enabled", True)),
             cleanup_min_age_s=float(d.get("cleanup_min_age_s", 172800.0)),
             cleanup_max_per_run=int(d.get("cleanup_max_per_run", 200)),
@@ -516,10 +541,17 @@ class InjectBotConfig:
         read from the same file's ``c1`` block. None = today's constants."""
         with Path(path).open("r", encoding="utf-8") as fh:
             doc = yaml.safe_load(fh) or {}
-        if active is None:
-            return cls.from_dict(doc.get("inject_bot"))
-        from dsart.x2.opoint_runtime import k_family_of
         bot = dict(doc.get("inject_bot") or {})
+        # The daily summary quotes the live C1 / C2 settings of this file.
+        c1_block = doc.get("c1") or {}
+        coinc = doc.get("coinc") or {}
+        bot.setdefault("c1_snr_min", c1_block.get("snr_min"))
+        bot.setdefault("c2_trigger_criteria_path",
+                       coinc.get("trigger_criteria_path"))
+        bot.setdefault("c2_cluster_csv_dir", coinc.get("csv_dir_c2"))
+        if active is None:
+            return cls.from_dict(bot)
+        from dsart.x2.opoint_runtime import k_family_of
         if not bot.get("plan_path") and getattr(active, "plan_path", None):
             bot["plan_path"] = active.plan_path
         return cls.from_dict(
@@ -651,11 +683,20 @@ class InjectBot:
             Callable[[float, float], List[Tuple[float, str]]]] = None,
         c2_discard_reader: Optional[
             Callable[[float, float], List[Tuple[float, str, str]]]] = None,
+        c2_suppression_reader: Optional[
+            Callable[[float, float],
+                     List[Tuple[float, str, Optional[float]]]]] = None,
+        c2_cluster_reader: Optional[
+            Callable[[float, float], List[Dict[str, str]]]] = None,
     ) -> None:
         self._cfg = config
         self._store = store
         self._c2_trigger_reader = c2_trigger_reader or self._read_c2_triggers
         self._c2_discard_reader = c2_discard_reader or self._read_c2_discards
+        self._c2_suppression_reader = (
+            c2_suppression_reader or self._read_c2_suppressions)
+        self._c2_cluster_reader = (
+            c2_cluster_reader or self._read_c2_cluster_rows)
         self._notifier = notifier or SlackNotifier(SlackNotifyConfig(
             enabled=bool(config.enabled and config.channel),
             channel=config.channel,
@@ -1537,6 +1578,11 @@ class InjectBot:
         out["observed_m_rad"] = _as_float(best.get("observed_m_rad"))
         out["observed_search_node_id"] = best.get("observed_search_node_id")
         out["observed_gpu_half"] = best.get("observed_gpu_half")
+        # Matched C1 row's width, C1 samples (native_per_search_sample
+        # native each): the daily summary judges a miss against the C2
+        # criterion for the width C2 saw.
+        out["observed_width_samples"] = _as_float(
+            best.get("observed_width_samples"))
         out["n_matches"] = match_doc.get("n_matches")
         inj = match_doc.get("active") or {}
         self._compute_deltas(out, inj)
@@ -1703,6 +1749,146 @@ class InjectBot:
             if m:
                 discards.append((float(m.group(1)), m.group(2), m.group(3)))
         return discards
+
+    #: C2 journal lines that suppress a trigger-eligible cluster, as
+    #: ``(cause key, words for the daily summary)``. DUMP <KIND> lines
+    #: (coincidencer._fire) first, then the WOULD-FIRE / WOULD-DUMP
+    #: ``suppressed=<reason>`` lines. DEDUP-SUPPRESSED is not a loss (the
+    #: cluster was already dumped) and is not listed.
+    _C2_SUPPRESSIONS: Dict[str, Tuple[str, str]] = {
+        "RATE-LIMITED": (
+            "rate_limited", "C2 rate limiter was tripped (RFI flood)"),
+        "RATE-CAPPED": ("rate_capped", "C2 dump-rate cap was reached"),
+        "DM-COMB-VETOED": (
+            "comb_veto", "C2 vetoed it as broadband RFI (DM comb)"),
+        "SIDEREAL-VETOED": (
+            "sidereal_veto",
+            "C2 vetoed it as a stationary source (sidereal veto)"),
+        "muted": ("muted", "C2 was muted"),
+        "startup_grace": (
+            "startup_grace", "C2 was in its start-up grace period"),
+        "dumps_disabled": ("dumps_disabled", "C2 dumps were switched off"),
+    }
+
+    @staticmethod
+    def _read_c2_suppressions(
+        t0: float, t1: float,
+    ) -> List[Tuple[float, str, Optional[float]]]:
+        """C2 trigger suppressions in ``[t0, t1]`` as ``(unix_ts, kind,
+        dm_med)``, ``kind`` a key of :attr:`_C2_SUPPRESSIONS`, from the
+        same dsart_c2 journal :meth:`_read_c2_triggers` reads ("DUMP
+        RATE-LIMITED class=... dm_med=...", "WOULD-FIRE ...
+        suppressed=muted"). Best-effort: any failure returns []."""
+        import re
+        import subprocess
+        try:
+            out = subprocess.run(
+                ["journalctl", "--user", "-u", "dsart_c2",
+                 "--since", "@%d" % int(t0), "--until", "@%d" % (int(t1) + 1),
+                 "--no-pager", "-o", "short-unix"],
+                capture_output=True, text=True, timeout=15,
+            ).stdout
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("journalctl read failed: %s", exc)
+            return []
+        found: List[Tuple[float, str, Optional[float]]] = []
+        for line in out.splitlines():
+            m_ts = re.match(r"^(\d+\.\d+)", line)
+            if not m_ts:
+                continue
+            m_kind = re.search(
+                r"DUMP (RATE-LIMITED|RATE-CAPPED|DM-COMB-VETOED|"
+                r"SIDEREAL-VETOED) class=", line)
+            kind = m_kind.group(1) if m_kind else None
+            if kind is None and re.search(r"WOULD-(?:FIRE|DUMP) class=", line):
+                m_why = re.search(r"suppressed=(\w+)", line)
+                kind = m_why.group(1) if m_why else None
+            if kind not in InjectBot._C2_SUPPRESSIONS:
+                continue
+            m_dm = re.search(r"dm_med=([0-9.]+)", line)
+            found.append((float(m_ts.group(1)), kind,
+                          float(m_dm.group(1)) if m_dm else None))
+        return found
+
+    def _read_c2_cluster_rows(
+        self, t0: float, t1: float,
+    ) -> List[Dict[str, str]]:
+        """C2's hourly cluster CSV rows (``coinc.csv_dir_c2``,
+        ``c2_YYYYMMDD_HH.csv``; one row per cluster decision, log_only
+        included) whose ``mjd_peak`` lies in ``[t0, t1]``. Read-only and
+        best-effort: a missing directory or file yields []."""
+        import csv
+        root = self._cfg.c2_cluster_csv_dir
+        if not root:
+            return []
+        hours = sorted({
+            datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%d_%H")
+            for t in (t0, t1)})
+        rows: List[Dict[str, str]] = []
+        for hour in hours:
+            path = Path(root) / f"c2_{hour}.csv"
+            try:
+                with path.open("r", encoding="utf-8", newline="") as fh:
+                    for row in csv.DictReader(fh):
+                        mjd = _as_float(row.get("mjd_peak"))
+                        if mjd is None:
+                            continue
+                        t = (mjd - 40587.0) * 86400.0
+                        if t0 <= t <= t1:
+                            rows.append(row)
+            except (OSError, csv.Error, ValueError):
+                continue
+        return rows
+
+    def _diagnose_c2_miss(
+        self, record: Mapping[str, Any],
+        criteria: "daily_summary.C2Criteria",
+    ) -> Optional["daily_summary.Diagnosis"]:
+        """Why a shot the search measured at or above C2 left no event,
+        from C2's own records: a suppression line in its journal (rate
+        limiter, dump-rate cap, vetoes, mute) or, from its cluster CSV, the
+        Galactic DM rule (the cluster's DM / NE2001 max-LOS DM below the
+        extragalactic classes' fraction: only the Galactic class, at a
+        much higher S/N, could fire). A line or row counts when it is in
+        the minute and a half after the shot at the shot's DM (measured or
+        injected, within max(10, 1%) pc/cc). Best-effort: None when
+        nothing matches; the caller treats exceptions the same way."""
+        fired = _as_float(record.get("fired_at_unix")) or _as_float(
+            record.get("ts_unix"))
+        if fired is None:
+            return None
+        dms = [d for d in (_as_float(record.get("observed_dm_pc_cm3")),
+                           _as_float(record.get("dm_pc_cm3")))
+               if d is not None]
+        if not dms:
+            return None
+
+        def near(dm: Optional[float]) -> bool:
+            return dm is not None and any(
+                abs(dm - d) <= max(10.0, 0.01 * d) for d in dms)
+
+        t0, t1 = fired - 5.0, fired + 90.0
+        for _ts, kind, dm in self._c2_suppression_reader(t0, t1):
+            if near(dm) and kind in self._C2_SUPPRESSIONS:
+                return self._C2_SUPPRESSIONS[kind]
+        frac_min = criteria.galactic_fraction
+        if frac_min is None or criteria.galactic_snr is None:
+            return None
+        best = None
+        for row in self._c2_cluster_reader(t0, t1):
+            if not near(_as_float(row.get("dm_median"))):
+                continue
+            snr = _as_float(row.get("snr_max")) or 0.0
+            if best is None or snr > best[0]:
+                best = (snr, row)
+        if best is None:
+            return None
+        row = best[1]
+        frac = _as_float(row.get("dm_galactic_fraction"))
+        if frac is not None and frac < frac_min and not row.get("trigger"):
+            return ("galactic", "Galactic DM rule: needs S/N ≥ {:g} at this "
+                    "time".format(criteria.galactic_snr))
+        return None
 
     def cleanup_old_injection_cubes(self) -> Dict[str, Any]:
         """Daily janitor: delete the bulk ``cubes/`` payload of the
@@ -1940,78 +2126,51 @@ class InjectBot:
             }
         return stats
 
-    def _summary_text(self, stats: Mapping[str, Any]) -> str:
-        day = datetime.fromtimestamp(
-            self._time(), timezone.utc).strftime("%B %-d %Y")
-        lines = [
-            f"test injections: 24 h summary, {day}",
-            "{inj} injected, {rec} recovered".format(
-                inj=stats.get("injected", 0), rec=stats.get("recovered", 0)),
-        ]
-        by_dm = stats.get("by_dm") or {}
-        if by_dm:
-            lines.append("per DM: " + " | ".join(
-                f"DM {dm}: {v['recovered']}/{v['injected']}"
-                for dm, v in sorted(by_dm.items(), key=lambda kv: float(kv[0]))
-            ))
-        by_width = stats.get("by_width") or {}
-        if by_width:
-            lines.append("per width (native, boxcar): " + " | ".join(
-                "w{w} (~{sa:g} sa): {rec}/{inj}".format(
-                    w=w, sa=round(search_samples(
-                        int(w), self._cfg.native_per_search_sample), 2),
-                    rec=v["recovered"], inj=v["injected"])
-                for w, v in sorted(
-                    by_width.items(), key=lambda kv: int(kv[0]))
-            ))
-        by_snr = stats.get("by_target_snr") or {}
-        if by_snr:
-            lines.append("per target S/N: " + " | ".join(
-                f"{k}: {by_snr[k]['recovered']}/{by_snr[k]['injected']}"
-                for k in _SNR_BIN_LABELS if k in by_snr))
-        by_outcome = dict(stats.get("by_outcome") or {})
-        missed_dms = dict(stats.get("missed_dms") or {})
-        missed_widths = dict(stats.get("missed_widths") or {})
-        misses = {
-            k: v for k, v in by_outcome.items() if k in Outcome.MISSES and v
-        }
-        if misses:
-            parts = []
-            for k, v in sorted(misses.items()):
-                dms = missed_dms.get(k) or []
-                ws = missed_widths.get(k) or []
-                if dms and ws and len(dms) == len(ws):
-                    at = " (" + ", ".join(
-                        f"DM {d}/w{w}" for d, w in zip(dms, ws)) + ")"
-                elif dms:
-                    at = f" (DM {', '.join(dms)})"
-                else:
-                    at = ""
-                parts.append(f"{v} {k}{at}")
-            lines.append("missed: " + "; ".join(parts))
-        skipped = by_outcome.get(Outcome.NOT_SEARCHING, 0)
-        failed = (
-            by_outcome.get(Outcome.FIRE_FAILED, 0)
-            + by_outcome.get(Outcome.GUARD_REJECTED, 0)
-        )
-        if skipped or failed:
-            lines.append(
-                f"{skipped} not attempted (pipeline not searching), "
-                f"{failed} fire failures")
-        if stats.get("snr_ratio_median") is not None:
-            lines.append(
-                "observed/target SNR: median {med:.2f} "
-                "(range {lo:.2f}-{hi:.2f})".format(
-                    med=stats["snr_ratio_median"],
-                    lo=stats["snr_ratio_min"], hi=stats["snr_ratio_max"]))
-        by_w_ratio = stats.get("snr_ratio_median_by_width") or {}
-        if by_w_ratio:
-            lines.append("observed/target by width: " + " | ".join(
-                f"w{w}: {v:.2f}"
-                for w, v in sorted(
-                    by_w_ratio.items(), key=lambda kv: int(kv[0]))
-            ))
-        return "\n".join(lines)
+    def build_summary(
+        self, rows: Sequence[Mapping[str, Any]], window_end_unix: float,
+    ) -> "daily_summary.DailySummary":
+        """The daily injection check for the 24 h ending at
+        ``window_end_unix`` (:func:`daily_summary.build_daily_summary`,
+        with this bot's config, the live C2 criteria file and the C2
+        journal / cluster-CSV miss diagnosis). Never raises: if the
+        builder itself fails, a short fallback message says so, so the
+        daily post still goes out."""
+        cfg = self._cfg
+        sample_ms = (cfg.native_per_search_sample
+                     * daily_summary.NATIVE_SAMPLE_MS)
+        criteria = daily_summary.load_c2_criteria(
+            cfg.c2_trigger_criteria_path, sample_ms=sample_ms)
+        if criteria.error:
+            LOG.warning("daily summary: C2 criteria %s unusable: %s",
+                        criteria.source or "(unset)", criteria.error)
+        try:
+            return daily_summary.build_daily_summary(
+                rows, cfg, window_end_unix, criteria=criteria,
+                diagnose=lambda r: self._diagnose_c2_miss(r, criteria))
+        except Exception as exc:  # noqa: BLE001 -- the post must go out
+            LOG.exception("daily summary build failed")
+            end = datetime.fromtimestamp(window_end_unix, timezone.utc)
+            fired = [r for r in rows
+                     if window_end_unix - 86400.0
+                     <= (_as_float(r.get("ts_unix")) or 0.0) < window_end_unix
+                     and r.get("outcome") in (Outcome.RECOVERED,)
+                     + Outcome.MISSES]
+            n_rec = sum(1 for r in fired
+                        if r.get("outcome") == Outcome.RECOVERED)
+            verdict = daily_summary.VERDICT_CHECK
+            line = f"{verdict} — {n_rec} of {len(fired)} recovered."
+            text = (
+                f"*Injection check · 24 h to {end:%H:%M} UTC, "
+                f"{end:%b} {end.day}*\n\n{line}\n"
+                f"(the full summary could not be built: "
+                f"{type(exc).__name__}; see the inject bot journal)")
+            return daily_summary.DailySummary(
+                text=text, verdict=verdict,
+                color=daily_summary.VERDICT_COLORS[verdict],
+                verdict_line=line,
+                window_start_unix=window_end_unix - 86400.0,
+                window_end_unix=window_end_unix,
+                stats={"error": f"{type(exc).__name__}: {exc}"})
 
     # ----- daily summary figures ---------------------------------------------
 
@@ -2297,40 +2456,82 @@ class InjectBot:
                     "summary figure render failed: %s", exc, exc_info=True)
         return out
 
+    #: Summary figures, in the order they follow the text in the channel,
+    #: each with a short plain comment.
+    _FIGURE_ORDER = ("snr_recovery.png", "outcomes.png", "accuracy.png")
+    _FIGURE_COMMENTS = {
+        "snr_recovery.png": "Measured vs injected S/N (open markers: missed)",
+        "outcomes.png": "What happened to each injection cycle",
+        "accuracy.png": "Position and DM error of the recovered injections",
+    }
+
     def post_daily_summary(self) -> Dict[str, Any]:
-        """Compute stats, render the separate summary figures, post the
-        stats text and thread the figures under it; stamps state so it
-        runs once per UTC day. Never raises."""
+        """Post the daily injection check (:meth:`build_summary`, 24 h
+        ending now) with its verdict colour bar, then the summary figures
+        as top-level messages in the same channel right after it, in
+        :attr:`_FIGURE_ORDER` (no thread). The figures go out only once
+        the text has posted, and the day is stamped as soon as it has: a
+        failed text post is retried whole at the next cycle, and a failed
+        figure upload never repeats the text or blocks the other figures.
+        Never raises."""
         now = self._time()
-        rows = self.load_results_since(now - 86400.0)
-        stats = self.compute_summary_stats(rows)
-        text = self._summary_text(stats)
+        rows = self.load_results_since(
+            now - (daily_summary.COMPARE_DAYS + 1) * 86400.0)
+        window = [r for r in rows
+                  if now - 86400.0 <= (_as_float(r.get("ts_unix")) or 0.0)
+                  < now]
+        try:
+            stats = self.compute_summary_stats(window)
+        except Exception:  # noqa: BLE001 -- legacy stats are informational
+            LOG.exception("summary stats failed")
+            stats = {}
+        summary = self.build_summary(rows, now)
         day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
         out_dir = Path(self._cfg.summary_dir).expanduser() / day
-        figures = self.render_summary_plots(
-            rows, out_dir, window_end_unix=now)
+        try:
+            figures = self.render_summary_plots(
+                window, out_dir, window_end_unix=now)
+        except Exception:  # noqa: BLE001 -- the text must still post
+            LOG.exception("summary figure render failed")
+            figures = []
+        text = summary.text
         if not figures:
-            text += "\n(summary figures failed to render - see journal)"
-        resp = self._notifier.post_text(text)
-        thread_ts = resp.get("ts") if resp.get("ok") else None
-        n_uploaded = 0
-        for path, title in figures:
-            fresp = self._notifier.post_file(
-                path, title=title, thread_ts=thread_ts)
-            if fresp.get("ok"):
-                n_uploaded += 1
-            else:
-                LOG.warning("summary figure upload failed: %s", fresp)
-        if resp.get("ok"):
-            self._load_state()["last_summary_date"] = day
-            self._save_state()
-        else:
-            LOG.warning("daily summary post failed: %s", resp)
-        return {
-            "ok": bool(resp.get("ok")), "stats": stats,
-            "figures": [str(p) for p, _ in figures],
-            "n_uploaded": n_uploaded,
+            text += ("\n(summary figures failed to render; see the inject "
+                     "bot journal)")
+        attachment = {
+            "color": summary.color,
+            "text": summary.verdict_line,
+            "fallback": summary.verdict_line,
         }
+        result: Dict[str, Any] = {
+            "ok": False, "stats": stats, "verdict": summary.verdict,
+            "verdict_line": summary.verdict_line, "summary": summary.stats,
+            "figures": [str(p) for p, _ in figures], "n_uploaded": 0,
+        }
+        resp = self._notifier.post_text(text, attachments=[attachment])
+        if not resp.get("ok"):
+            LOG.warning("daily summary post failed (figures held back, "
+                        "retried next cycle): %s", resp)
+            return result
+        result["ok"] = True
+        self._load_state()["last_summary_date"] = day
+        self._save_state()
+        rank = {name: i for i, name in enumerate(self._FIGURE_ORDER)}
+        for path, title in sorted(
+                figures, key=lambda f: rank.get(Path(f[0]).name, len(rank))):
+            try:
+                fresp = self._notifier.post_file(
+                    path, title=title,
+                    initial_comment=self._FIGURE_COMMENTS.get(
+                        Path(path).name))
+            except Exception as exc:  # noqa: BLE001 -- next figure still goes
+                fresp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            if fresp.get("ok"):
+                result["n_uploaded"] += 1
+            else:
+                LOG.warning("summary figure %s upload failed: %s",
+                            Path(path).name, fresp)
+        return result
 
     # ----- loop --------------------------------------------------------------
 
@@ -2398,17 +2599,24 @@ class InjectBot:
                 "cycle done: outcome=%s inj_id=%s",
                 record.get("outcome"), record.get("inj_id"),
             )
-            if self.summary_due():
-                summary = self.post_daily_summary()
-                LOG.info("daily summary posted: ok=%s", summary.get("ok"))
-                cleaned = self.cleanup_old_injection_cubes()
-                if cleaned.get("removed"):
-                    LOG.info(
-                        "janitor: pruned cubes of %d old injection "
-                        "events (freed %.1f GB)",
-                        cleaned["removed"],
-                        cleaned["freed_bytes"] / 1e9,
-                    )
+            try:
+                if self.summary_due():
+                    summary = self.post_daily_summary()
+                    LOG.info("daily summary posted: ok=%s verdict=%s "
+                             "figures=%s/%s", summary.get("ok"),
+                             summary.get("verdict"),
+                             summary.get("n_uploaded"),
+                             len(summary.get("figures") or ()))
+                    cleaned = self.cleanup_old_injection_cubes()
+                    if cleaned.get("removed"):
+                        LOG.info(
+                            "janitor: pruned cubes of %d old injection "
+                            "events (freed %.1f GB)",
+                            cleaned["removed"],
+                            cleaned["freed_bytes"] / 1e9,
+                        )
+            except Exception:  # noqa: BLE001 -- the shot loop must survive
+                LOG.exception("daily summary / janitor failed")
             next_fire += cfg.interval_s
             now = self._time()
             if next_fire < now + 60.0:
@@ -2435,6 +2643,36 @@ def _as_float(v: Any) -> Optional[float]:
 # ---------------------------------------------------------------------------
 
 
+class _NoSlack:
+    """Notifier for dry runs: any attempt to reach Slack is an error."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError(f"dry run: Slack call {name} refused")
+
+
+def _summary_dry_run(cfg: InjectBotConfig, end: Optional[str]) -> int:
+    """Print the summary for the 24 h ending at ``end`` (default now). Reads
+    the results JSONL, the C2 criteria file, journal and cluster CSVs; posts,
+    renders and writes nothing."""
+    if end is None:
+        end_unix = time.time()
+    else:
+        try:
+            end_unix = float(end)
+        except ValueError:
+            dt = datetime.fromisoformat(end)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            end_unix = dt.timestamp()
+    bot = InjectBot(cfg, notifier=_NoSlack(), store=object())
+    rows = bot.load_results_since(
+        end_unix - (daily_summary.COMPARE_DAYS + 1) * 86400.0)
+    summary = bot.build_summary(rows, end_unix)
+    print(summary.text)
+    print(f"\n[attachment colour {summary.color}: {summary.verdict_line}]")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Hourly injection bot with Slack reporting")
@@ -2445,6 +2683,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--once", action="store_true",
         help="run a single injection cycle and exit (smoke test)")
+    parser.add_argument(
+        "--summary-dry-run", action="store_true",
+        help="print the daily summary text that would be posted and exit: "
+             "no Slack, no figures, no state written")
+    parser.add_argument(
+        "--summary-end", default=None,
+        help="with --summary-dry-run: window end, ISO UTC "
+             "(2026-12-14T16:00) or unix seconds; default now")
     from dsart.x2.opoint_runtime import add_opoint_argument, select_service_config
     add_opoint_argument(parser)
     args = parser.parse_args(argv)
@@ -2461,6 +2707,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     LOG.info("inject_bot: op-point %s (k_family %s, %d native/sample, "
              "state %s)", active.opoint_id, cfg.k_family,
              cfg.native_per_search_sample, cfg.state_path)
+    if args.summary_dry_run:
+        return _summary_dry_run(cfg, args.summary_end)
     if not cfg.enabled and not (args.summary_now or args.once):
         LOG.error(
             "inject_bot: disabled in config (inject_bot.enabled); "
