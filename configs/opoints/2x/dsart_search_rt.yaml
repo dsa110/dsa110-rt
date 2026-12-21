@@ -1314,6 +1314,14 @@ inject_bot:
   miss_streak_snr_min: 14.0
   width_samples: 4            # MUST match the K-calibration probe width
   lm_max_rad: 0.02            # inner FoV; dashboard hard limit is 0.0279
+  # 2026-12-21 (user): 10% of shots go to the fan-beam annulus (ring),
+  # (l, m) uniform over max(|l|,|m|) > 0.0279 rad (the box edge) out to
+  # 0.045 rad (annulus_lm_min_rad / annulus_lm_max_rad defaults), fired
+  # with the dashboard's annulus flag. Until then (default 0.0) no ring
+  # injection had ever run. Ring rows read ~0.71 x the box S/N for the
+  # same fluence (no primary beam applied), so ring shots miss more often
+  # than box shots by design.
+  annulus_frac: 0.1
   # 3 days, raised from 1 when multi-width injection landed. With
   # 4 DMs x 6 widths = 24 buckets and ~24 cycles/day a bucket is
   # revisited about once a day, so a 24 h limit forced a recalibration

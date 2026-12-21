@@ -240,7 +240,10 @@ def _engine(*a, **kw):
 def test_engine_emit_drops_warmup_and_logs_verdicts(tmp_path):
     """Emit mode with a real burn-in (30 cubes): every annulus candidate of the first
     cycles is NOISE_WARMUP -> logged with ``veto = "warmup"``, never in C1. Shadow mode
-    logs the same verdicts and counts would-emit."""
+    logs the same verdicts and counts would-emit. The source's own fan-beam sidelobes
+    along its row (~0.4x it) meet its box alias / lobes in that row at >= 0.75x their S/N,
+    so they are ``"ghost"`` (the gate's first rule) since the symmetric ghost rule
+    (2026-12-21); the source pixel itself is not a ghost."""
     from dsart.x2.search.candidates import ANNULUS_FLAG
     col, row = 128 + 196, 128 - 41
     burst = (col, row, 2 * 384 + 150, 0.012)
@@ -248,9 +251,13 @@ def test_engine_emit_drops_warmup_and_logs_verdicts(tmp_path):
     outs = [eng.process_cycle(k) for k in (1, 2, 3)]
     assert not any(c.flags & ANNULUS_FLAG for o in outs for c in o.candidates)
     lines = [json.loads(s) for s in (tmp_path / "annulus_half0.jsonl").read_text().splitlines()]
-    assert lines and all(r["veto"] == "warmup" and r["emit"] is False for r in lines), lines[:3]
+    assert lines and all(r["veto"] in ("warmup", "ghost") and r["emit"] is False
+                         for r in lines), lines[:3]
+    src = [r for r in lines if (r["l"], r["m"]) == (row, col)]
+    assert src and all(r["veto"] == "warmup" for r in src), src
     st = eng.annulus_status()
-    assert st["would_emit_total"] == 0 and st["vetoes_total"].get("warmup", 0) == len(lines)
+    v = st["vetoes_total"]
+    assert st["would_emit_total"] == 0 and v.get("warmup", 0) + v.get("ghost", 0) == len(lines)
     assert st["layer2"]["burnin_done"] == 0 and st["warming"]
 
 
@@ -292,3 +299,23 @@ def test_engine_emit_passes_a_clean_bright_annulus_burst(tmp_path):
     assert em and (em[0].l, em[0].m) == (row, col)
     assert res["emit"][0].annulus_status()["emitted_total"] == len(
         [r for r in res["emit"][2] if r["emit"]])
+
+
+@pytest.mark.slow
+def test_engine_emits_an_annulus_burst_next_to_the_box_edge(tmp_path):
+    """A burst 6 px outside the box's searched edge wraps into the box image at the
+    opposite edge (its FFT alias, ~0.9x its annulus S/N here) -- a box candidate in the
+    burst's own row. The symmetric ghost rule takes the near test modulo N, so the alias
+    does not veto the burst: it is emitted, not ``ghost_of`` its alias."""
+    from dsart.x2.search.candidates import ANNULUS_FLAG
+    col, row = 128 + 134, 128 - 41
+    eng, _spec = _engine("emit", tmp_path, burst=(col, row, 2 * 384 + 150, 0.012))
+    outs = [eng.process_cycle(k) for k in (1, 2, 3)]
+    c1 = [c for o in outs for c in o.candidates]
+    ann = [c for c in c1 if c.flags & ANNULUS_FLAG]
+    alias = [c for c in c1 if not c.flags & ANNULUS_FLAG and (c.l, c.m) == (row, col - 256)]
+    assert ann and (ann[0].l, ann[0].m) == (row, col), ann
+    assert alias and alias[0].snr >= 0.75 * ann[0].snr, (alias, ann)   # would veto it
+    lines = [json.loads(s) for s in (tmp_path / "annulus_half0.jsonl").read_text().splitlines()]
+    src = [r for r in lines if (r["l"], r["m"]) == (row, col)]
+    assert src and src[0]["emit"] is True and src[0]["ghost_of"] is None, src

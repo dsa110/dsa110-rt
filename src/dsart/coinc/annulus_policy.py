@@ -3,21 +3,34 @@
 The search nodes' annulus (``dsart.x2.search.annulus``) emits C1 rows flagged
 :data:`ANNULUS_FLAG` (bit 8) once ``--annulus emit`` is set; until then (``shadow``) no
 such row reaches C2 and nothing here runs. The node emit gate already applies an annulus
-threshold and RFI vetoes; this module is the C2-side cap, applied only to rows / clusters
-that are annulus-only, so box candidates and box-only clusters are never touched:
+threshold and RFI vetoes; this module is the C2-side cap, applied to annulus rows and to
+RING-LED clusters (:func:`annulus_led`: the peak -- max-S/N -- member is an annulus row,
+the member whose position ``coinc.stats.compute_stats`` gives the cluster), so box rows
+and box-led clusters are never touched.
+
+Ring-led, not annulus-only (2026-12-21): until then only annulus-ONLY clusters were held
+and capped, so a cluster with any box member took the box path -- no hold, ring cap,
+holdoff or broadband veto -- yet carried its ring peak's position and was dumped and
+re-centred there. 81 such mixed dumps 12-06..12-21, all C3-REJECTed, mostly RFI
+grating-lobe rows (e.g. 261220jqjc: ring (319, 17), box (201, 17) and (82, 17), all ~19
+sigma, one DM). A mixed cluster whose peak is a box row is a box candidate with an
+annulus ghost and stays on the box path, exactly as before.
 
 * **row cap** (:meth:`AnnulusPolicy.admit_rows`): a token bucket on annulus rows fleet-wide
   (60/min, burst 120) before the window, so an annulus flood can neither fill the graph nor
   trip ``cluster_rate_max`` (which would block BOX dumps too). Measured steady state
   2026-12-05: ~35 annulus rows/h fleet-wide after the node gate, so it binds only in floods.
-* **hold** (:meth:`defer` / :meth:`pop_due`): an annulus-only cluster is decided
-  ``hold_s`` (2.5 s) after it first appears, so the other halves' rows of a broadband
-  impulse (emitted up to the DM delay, ~2.3 s at DM 3000, after it) are in.
+* **hold** (:meth:`defer` / :meth:`pop_due`): a ring-led cluster is decided ``hold_s``
+  (2.5 s) after it first appears, so the other halves' rows of a broadband impulse
+  (emitted up to the DM delay, ~2.3 s at DM 3000, after it) are in. A held cluster that
+  meanwhile became box-led (a brighter box row joined: the box path evaluated it then) is
+  dropped at the decision; one that became ring-led again is held again.
 * **broadband veto** (:meth:`veto`): annulus rows within ``broadband_dt_s`` (label time) of
   the cluster's peak with S/N >= 0.5 x its peak, from >= 3 search halves or spanning
   > 300 pc/cc, are a broadband impulse (a real burst lights one coarse DM, i.e. one half,
-  two at a boundary); annulus-only clusters are then vetoed for ``broadband_tail_s`` (30 s).
-* **fire cap** (:meth:`fire_check` / :meth:`fire_commit`): annulus-only clusters never
+  two at a boundary); ring-led clusters are then vetoed for ``broadband_tail_s`` (30 s).
+  A ring-led cluster's own members (box ones included) count as evidence.
+* **fire cap** (:meth:`fire_check` / :meth:`fire_commit`): ring-led clusters never
   consume a trigger class's holdoff (they cannot block a box trigger); instead they have
   their own 30 s holdoff and a token bucket of ``fires_per_hour`` (2/h, burst 2). Measured
   on the 2026-12-05 shadow JSONL (3.57 fleet-hours) with the node gate + the vetoes above +
@@ -43,6 +56,7 @@ __all__ = [
     "ANNULUS_FLAG",
     "is_annulus",
     "annulus_only",
+    "annulus_led",
     "is_mixed",
     "AnnulusPolicyConfig",
     "AnnulusPolicy",
@@ -61,6 +75,21 @@ def is_annulus(entry: Any) -> bool:
 
 def annulus_only(members: Sequence[Any]) -> bool:
     return bool(members) and all(is_annulus(m) for m in members)
+
+
+def annulus_led(members: Sequence[Any]) -> bool:
+    """The cluster's peak member -- max S/N, the FIRST on a tie (``np.argmax``, as
+    ``coinc.stats.compute_stats`` picks it, whose position the cluster then carries) --
+    is an annulus row: the cluster takes the ring path (hold, broadband veto, ring fire
+    cap). True for every annulus-only cluster; for a mixed one only when it is ring-led."""
+    if not members:
+        return False
+    peak, best = members[0], float(members[0].snr)
+    for m in members[1:]:
+        s = float(m.snr)
+        if s > best:                                   # strict: the first max wins
+            peak, best = m, s
+    return is_annulus(peak)
 
 
 def is_mixed(members: Sequence[Any]) -> bool:
@@ -186,7 +215,7 @@ class AnnulusPolicy:
 
     # ------------------------------------------------------------------ hold
     def defer(self, members: Sequence[Any]) -> bool:
-        """Hold an annulus-only cluster for ``hold_s``. False if (a member of) it is
+        """Hold a ring-led cluster for ``hold_s``. False if (a member of) it is
         already held: the held record absorbs the new members, and its decision will see
         the cluster as it is then. Records keep their entries alive, so ``id()`` cannot
         be reused while they are held."""
@@ -202,9 +231,10 @@ class AnnulusPolicy:
 
     def pop_due(self, graph) -> List[List[Any]]:
         """The held clusters whose hold has expired, as their CURRENT components
-        (``graph``: the coincidencer's ``CoincidenceGraph``), each once; a cluster that
-        aged out or meanwhile gained box members (evaluated on the normal path then) is
-        dropped."""
+        (``graph``: the coincidencer's ``CoincidenceGraph``), each once, if still
+        ring-led. A cluster that aged out, or that meanwhile became box-led (a box row
+        brighter than its ring peak joined; the box path evaluated it on that batch) is
+        dropped; weaker box members just ride along."""
         if not self._pending:
             return []
         now = self._clock()
@@ -228,18 +258,19 @@ class AnnulusPolicy:
             if key in seen:
                 continue
             seen.add(key)
-            if not annulus_only(comp):
-                self.counters["held_became_mixed"] += 1
+            if not annulus_led(comp):
+                self.counters["held_became_box_led"] += 1
                 continue
             out.append(comp)
         return out
 
     # ------------------------------------------------------------------ decisions
     def veto(self, stats, members: Sequence[Any] = ()) -> Optional[str]:
-        """``"broadband"`` / ``"broadband_tail"`` / None for an annulus-only cluster
+        """``"broadband"`` / ``"broadband_tail"`` / None for a ring-led cluster
         (``stats`` its ClusterStats, ``members`` its entries). Evidence: every admitted
         annulus row (this cluster's and others') within ``broadband_dt_s`` of the peak
-        with S/N >= ``broadband_snr_frac`` x the peak."""
+        with S/N >= ``broadband_snr_frac`` x the peak, and the cluster's own members (box
+        rows too) above that floor."""
         c = self.config
         t = float(stats.t_peak_mjd) * _SECONDS_PER_DAY
         floor = c.broadband_snr_frac * float(stats.snr_max)
@@ -259,7 +290,7 @@ class AnnulusPolicy:
         return None
 
     def fire_check(self) -> Optional[str]:
-        """May an annulus-only cluster fire now? None if so, else ``"holdoff"`` /
+        """May a ring-led cluster dump now? None if so, else ``"holdoff"`` /
         ``"rate_cap"`` (counted). Consumes nothing: :meth:`fire_commit` charges the fire
         once the dump has actually gone out, so a cluster that C2's later vetoes / rate
         limits suppress leaves the ring's budget and holdoff untouched."""

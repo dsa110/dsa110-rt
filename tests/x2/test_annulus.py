@@ -160,22 +160,107 @@ def _cand(l_, m_, snr, flags, t=1000, f=0):
 
 
 def test_annulus_ghosts_rule():
-    """Cross ghosts: same column (+-1) at <= 0.75x, or same row at <= 0.5x, of a box
-    candidate within the merge radii; annulus-flagged entries of the box list ignored."""
-    from dsart.x2.search.annulus import annulus_ghosts
+    """Cross ghosts (symmetric since 2026-12-21): a box candidate within the merge radii,
+    within +-1 px of the annulus candidate's column or row, with S/N >= 0.75x the
+    annulus candidate's, and not within 4 px of it on both axes; annulus-flagged entries
+    of the box list ignored."""
+    from dsart.x2.search.annulus import GHOST_FRAC, GHOST_NEAR_PIX, GHOST_PIX, annulus_ghosts
     from dsart.x2.search.candidates import ANNULUS_FLAG as A
+    assert (GHOST_FRAC, GHOST_PIX, GHOST_NEAR_PIX) == (0.75, 1, 4)
     box = [_cand(100, 50, 30.0, 0), _cand(330, 50, 99.0, A)]
     cands = [_cand(330, 50, 12.0, A),                      # column ghost
-             _cand(330, 51, 22.0, A),                      # column +-1, 22 <= 22.5
-             _cand(100, 300, 14.0, A),                     # row ghost, 14 <= 15
-             _cand(330, 50, 23.0, A),                      # too bright for a column ghost
-             _cand(100, 300, 16.0, A),                     # too bright for a row ghost
+             _cand(330, 51, 22.0, A),                      # column +-1
+             _cand(100, 300, 14.0, A),                     # row ghost
+             _cand(330, 50, 23.0, A),                      # column, brighter than 0.75x:
+             _cand(100, 300, 16.0, A),                     # row, brighter than 0.5x: ghosts now
+             _cand(330, 50, 40.0, A),                      # 30 >= 0.75 x 40: still a ghost
+             _cand(330, 50, 41.0, A),                      # 30 < 0.75 x 41: not
              _cand(330, 52, 12.0, A),                      # another column
              _cand(330, 50, 12.0, A, t=1000 + 129),        # outside radius_t
              _cand(330, 50, 12.0, A, f=6)]                 # outside radius_f
     g = annulus_ghosts(cands, box, radius_t=128, radius_f=5)
-    assert g == [(100, 50, 30.0)] * 3 + [None] * 5
+    assert g == [(100, 50, 30.0)] * 6 + [None] * 4
     assert annulus_ghosts(cands[:1], [], radius_t=128, radius_f=5) == [None]
+    # 261220jqjc: annulus (319, 17) and box (201, 17), (82, 17), all ~19 sigma (RFI lobes)
+    lobes = [_cand(201, 17, 19.1, 0), _cand(82, 17, 18.9, 0)]
+    assert annulus_ghosts([_cand(319, 17, 19.4, A)], lobes, radius_t=128, radius_f=5,
+                          n_grid=256) == [(201, 17, 19.1)]
+
+
+def test_annulus_ghosts_near_pairs_and_the_fft_wrap_are_exempt():
+    """A source just outside the box edge, seen at the box edge pixel and in the annulus,
+    is not its own ghost (within 4 px on both axes), nor of its FFT alias at the opposite
+    box edge (``n_grid``: distances modulo the box image size)."""
+    from dsart.x2.search.annulus import annulus_ghosts
+    from dsart.x2.search.candidates import ANNULUS_FLAG as A
+    kw = dict(radius_t=128, radius_f=5)
+    edge = _cand(253, 100, 20.0, 0)                        # box edge pixel
+    assert annulus_ghosts([_cand(256, 100, 15.0, A)], [edge], **kw) == [None]
+    assert annulus_ghosts([_cand(257, 101, 15.0, A)], [edge], **kw) == [None]
+    assert annulus_ghosts([_cand(258, 100, 15.0, A)], [edge], **kw) == [(253, 100, 20.0)]
+    alias = _cand(2, 100, 14.0, 0)                         # (258, 100) wrapped by 256
+    ring = _cand(258, 100, 15.0, A)
+    assert annulus_ghosts([ring], [alias], **kw) == [(2, 100, 14.0)]      # no n_grid: plain
+    assert annulus_ghosts([ring], [alias], n_grid=256, **kw) == [None]
+    assert annulus_ghosts([_cand(100, -110, 15.0, A)], [_cand(101, 144, 9.0, 0)],
+                          n_grid=256, **kw) == [None]                     # m wraps too
+    # a near (exempt) box candidate does not hide a far one in the same column
+    far = _cand(120, 100, 12.0, 0)
+    assert annulus_ghosts([_cand(256, 100, 15.0, A)], [edge, far], n_grid=256,
+                          **kw) == [(120, 100, 12.0)]
+    # a real annulus source's own box lobe in its column at 0.67x (the measured maximum,
+    # test_real_annulus_source_is_not_its_own_ghost) is not a ghost partner
+    assert annulus_ghosts([_cand(328, 87, 20.0, A)], [_cand(221, 87, 13.4, 0)],
+                          n_grid=256, **kw) == [None]
+
+
+@pytest.mark.slow
+def test_real_annulus_source_is_not_its_own_ghost():
+    """A point source in the annulus lights box pixels in its own row / column: its FFT
+    wrap alias (up to ~1.1x its annulus S/N -- the near zone, taken modulo N, exempts it),
+    the alias's and the edge pixel's wings and the arms' grating lobes (beyond the near
+    zone, up to 0.67x measured over 88 positions). Pinned on the production chain (KB
+    1.75, production map) at the worst positions found: every box pixel in the source's
+    row / column (+-1) outside the near zone stays below GHOST_FRAC x the annulus S/N
+    (0.711 of a perfect image at a beam centre), so the ghost rule cannot veto it."""
+    from types import SimpleNamespace
+
+    from dsart.x2.search.annulus import GHOST_FRAC, GHOST_NEAR_PIX, GHOST_PIX
+    from dsart.x2.search.engine import EngineConfig, OwnerEngine
+    from dsart.x2.search.owner_kernel import parse_owner_kernel
+
+    from .owner_kernel_util import image_numpy, k1_matrices, point_source_flat, prod_inputs
+
+    N, lo, hi, ann_snr = 256, 2, 253, 0.711
+    vm, inp = prod_inputs(parse_owner_kernel("kb", "1.75,1.75"))
+    chk = np.where((np.add.outer(np.arange(N), np.arange(N)) & 1) == 1, -1.0, 1.0)
+    mult = chk * OwnerEngine._image_scale(SimpleNamespace(cfg=EngineConfig()), inp)
+    mats = k1_matrices(inp.csr, vm.n_values)
+    ntot = float(sum(int(st.n_contrib.sum()) for st in vm.streams))
+    idx = np.arange(N)
+
+    def cd(a, b):
+        d = np.abs(a - b) % N
+        return np.minimum(d, N - d)
+    inbox = np.zeros((N, N), bool)
+    inbox[lo:hi + 1, lo:hi + 1] = True
+    worst_far, worst_alias = 0.0, 0.0
+    for l_pix, m_pix in ((258, 87), (263, 87), (268, 87), (328, 87), (-2, 169), (-72, 169),
+                         (87, 258), (263, 91), (-14, 132)):
+        z = point_source_flat(vm, l_pix, m_pix)[None, :]
+        uv = (mats[0] @ z.T + mats[1] @ np.conj(z.T)).T
+        img = np.abs(image_numpy(inp.csr, uv)[0] * mult) / np.sqrt(ntot) / ann_snr
+        rowcol = ((np.abs(idx - l_pix)[:, None] <= GHOST_PIX)
+                  | (np.abs(idx - m_pix)[None, :] <= GHOST_PIX))
+        near = ((cd(idx, l_pix)[:, None] <= GHOST_NEAR_PIX)
+                & (cd(idx, m_pix)[None, :] <= GHOST_NEAR_PIX))
+        far = float(np.max(np.where(inbox & rowcol & ~near, img, 0.0)))
+        alias = float(np.max(np.where(inbox & near, img, 0.0)))
+        worst_far, worst_alias = max(worst_far, far), max(worst_alias, alias)
+        assert far < GHOST_FRAC - 0.05, ((l_pix, m_pix), far)
+    print(f"\nreal annulus source: own row/col box response <= {worst_far:.2f} x its "
+          f"annulus S/N; wrap alias up to {worst_alias:.2f}")
+    assert worst_far > 0.6 and worst_alias > 1.0          # the reasons for 0.75 and the wrap
 
 
 @pytest.mark.slow

@@ -465,15 +465,19 @@ class CutoutProducer:
 
     def centre_of(self, req: CutoutRequest) -> Optional[tuple]:
         """The re-centring pixel of an ANNULUS request -- a non-MANUAL request
-        whose pixel lies outside the searched box on either axis (gridkern R6:
+        whose pixel lies outside the searched box (``recentre.box_lo`` of the
+        engine's edge mask: 2 .. N - 3 in production) on either axis (gridkern R6:
         annulus candidates carry such pixels, box candidates never do) -- or
         None (box request: today's cutout). Without exact value positions the
         annulus cutout is built un-centred (logged)."""
-        from .recentre import box_contains
+        from .recentre import BOX_LO, box_contains, box_lo
 
         if not self.recentre_annulus or req.is_manual:
             return None
-        if box_contains(int(req.l_pix), int(req.m_pix), self.eng.cfg.n_grid):
+        cfg = self.eng.cfg
+        eks = getattr(cfg, "edge_kernel_support", None)
+        lo = BOX_LO if eks is None else box_lo(cfg.n_grid, eks)   # the engine's own mask pad
+        if box_contains(int(req.l_pix), int(req.m_pix), cfg.n_grid, lo):
             return None
         if self.value_uv is None:
             _LOG.warning("cutout %s: annulus pixel (%d, %d) but no value positions -- "

@@ -62,7 +62,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import yaml
 
 from ..coinc import wire
-from ..coinc.annulus_policy import AnnulusPolicy, AnnulusPolicyConfig, annulus_only
+from ..coinc.annulus_policy import AnnulusPolicy, AnnulusPolicyConfig, annulus_led
 from ..coinc.archive import (
     EventArchiveWriter,
     c1_window_fields,
@@ -437,8 +437,9 @@ class CoincidencerConfig:
     dm_comb_dm_span_min_pc_cc: float = 300.0
 
     # gridkern Phase R fan-beam annulus (x2/fu-annulus): the C2 cap / hold /
-    # broadband veto for ANNULUS-ONLY rows and clusters (coinc/annulus_policy.py;
-    # YAML block ``coinc.annulus``). Inert until a search half runs --annulus emit.
+    # broadband veto for annulus rows and RING-LED clusters (peak member an
+    # annulus row; coinc/annulus_policy.py; YAML block ``coinc.annulus``).
+    # Inert until a search half runs --annulus emit.
     annulus: AnnulusPolicyConfig = field(default_factory=AnnulusPolicyConfig)
 
     # Event-name allocator config.
@@ -1103,7 +1104,7 @@ class CoincidencerService:
             window_s=config.cluster_rate_window_s,
             max_clusters=config.cluster_rate_max,
         )
-        # Annulus-only rows / clusters (coinc/annulus_policy.py).
+        # Annulus rows / ring-led clusters (coinc/annulus_policy.py).
         self._annulus = AnnulusPolicy(config.annulus)
 
         # 2026-06-14 sidereal (l, m) registry veto.
@@ -1772,8 +1773,12 @@ class CoincidencerService:
         # can trigger a dump) on the very batch it arrived.
         gal_dm = self._current_gal_dm_max_los()
         touched = self._graph.components_touched(survivors + rescued)
-        # Annulus-only clusters are held (coinc/annulus_policy.py) and decided
-        # here once their hold expires; box and mixed clusters are untouched.
+        # Ring-led clusters (peak member an annulus row, annulus-only or mixed)
+        # are held (coinc/annulus_policy.py) and decided here once their hold
+        # expires; box-led clusters (box-only, or a box peak with annulus
+        # ghosts) take the box path, untouched. Until 2026-12-21 only
+        # annulus-ONLY clusters were held: a mixed ring-led cluster bypassed the
+        # ring cap / holdoff / broadband veto and dumped at its ring peak.
         if self._annulus.enabled:
             self._annulus.observe(survivors + rescued)
             await self._run_annulus_due()
@@ -1781,7 +1786,7 @@ class CoincidencerService:
             members = self._graph.component_members(comp_id)
             if not members:
                 continue
-            if self._annulus.enabled and annulus_only(members):
+            if self._annulus.enabled and annulus_led(members):
                 self._annulus.defer(members)
                 continue
             stats = compute_stats(members, gal_dm_max_los=gal_dm)
@@ -1958,7 +1963,7 @@ class CoincidencerService:
         )
 
     async def _run_annulus_due(self) -> None:
-        """Decide the annulus-only clusters whose hold has expired. Runs on every
+        """Decide the ring-led clusters whose hold has expired. Runs on every
         batch, heartbeats included, so a held cluster is decided within a cycle
         of its hold even when no other candidate arrives."""
         if not self._annulus.enabled:
@@ -1972,13 +1977,16 @@ class CoincidencerService:
     async def _decide_annulus_cluster(
         self, members: List[WindowEntry], gal_dm: Optional[float],
     ) -> None:
-        """An annulus-only cluster after its hold: the broadband veto, the
-        trigger criteria, then the annulus fire cap (own holdoff + rate) -- an
-        annulus-only cluster never consumes a trigger class's holdoff, so it
-        cannot block a box trigger. The cap is only CHECKED here; ``_fire``
-        charges it (``on_fire``) once the dump actually goes out, so a cluster
-        that the sidereal / DM-comb vetoes or the rate limits suppress does not
-        burn the ring's budget. Never raises."""
+        """A ring-led cluster (annulus-only, or mixed with an annulus peak) after
+        its hold: the broadband veto, the trigger criteria, then -- for a dump
+        class -- the annulus fire cap (own holdoff + rate). A ring-led cluster
+        never consumes a trigger class's holdoff, so it cannot block a box
+        trigger. The cap is only CHECKED here; ``_fire`` charges it
+        (``on_fire``) once the dump actually goes out, so a cluster that the
+        sidereal / DM-comb vetoes or the rate limits suppress does not burn the
+        ring's budget. A ``log_only`` match is neither checked nor charged (it
+        dumps nothing; checking it inflated ``annulus_fire_eligible`` and let a
+        ring holdoff swallow its CSV row). Never raises."""
         try:
             stats = compute_stats(members, gal_dm_max_los=gal_dm)
             self._counters["components_evaluated"] += 1
@@ -1997,7 +2005,8 @@ class CoincidencerService:
                 return
             prev = snap.get(tc.holdoff_key)
             self._criteria.restore_last_fired_at(tc.holdoff_key, prev)
-            cap = self._annulus.fire_check()
+            cap = (self._annulus.fire_check() if tc.action == "dump_all_gpus"
+                   else None)
             if cap is not None:
                 _LOG.info(
                     "WOULD-FIRE class=%s n=%d snr_max=%.2f dm_med=%.2f "
@@ -2058,7 +2067,7 @@ class CoincidencerService:
     ) -> None:
         """Dispatch on the trigger-class action.
 
-        ``on_fire`` (annulus-only clusters: ``AnnulusPolicy.fire_commit``) is
+        ``on_fire`` (ring-led clusters: ``AnnulusPolicy.fire_commit``) is
         called exactly when a dump broadcast goes out -- after the mute, startup
         grace, dedupe, sidereal and DM-comb vetoes, the cluster-rate limiter,
         the dumps gate and the dump-rate cap -- and never for ``log_only``.

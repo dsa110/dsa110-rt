@@ -39,11 +39,26 @@ from typing import Optional, Sequence
 import numpy as np
 
 __all__ = ["phasors", "split_csr", "recentred_inputs", "combine_uv", "dc_restored",
-           "box_contains", "BOX_LO"]
+           "box_contains", "box_lo", "BOX_LO"]
 
-#: The searched box covers pixels BOX_LO .. N - 1 - BOX_LO on both axes
-#: (``image_mask_npad`` = 3 at kernel support 1; gridkern PLAN §4).
-BOX_LO = 3
+#: The searched box covers pixels BOX_LO .. N - 1 - BOX_LO on both axes: the box image's
+#: edge-mask pad, ``image.imager.image_mask_npad`` = ``kernel_support // 2 + 2`` = 2 at the
+#: search engine's ``EngineConfig.edge_kernel_support`` = 1 (production; :func:`box_lo`
+#: derives it from a config). Until 2026-12-21 this was 3 (from the npad docstring's
+#: ``ceil``), so box candidates at pixel 2 or N - 3 -- searched, and seen in production
+#: event CSVs -- were taken for annulus ones and re-centred. The ANNULUS keeps its own
+#: exclusion box 3 .. N - 4 (``annulus.build_annulus_inputs``), so pixels 2 and N - 3 on an
+#: axis are searched by both; such an annulus candidate is in the box image and gets a
+#: box (un-centred) cutout.
+BOX_LO = 2
+
+
+def box_lo(n_grid: int = 256, edge_kernel_support: int = 1) -> int:
+    """The searched box's first pixel for the box image's edge mask of gridding-kernel
+    support ``edge_kernel_support`` (``image_mask_npad`` with no envelope term, as the
+    search engine builds its mask)."""
+    from ...image.imager import image_mask_npad
+    return int(image_mask_npad(n_grid=int(n_grid), kernel_support=int(edge_kernel_support)))
 
 
 def box_contains(l_pix: int, m_pix: int, n_grid: int, lo: int = BOX_LO) -> bool:

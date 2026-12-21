@@ -502,6 +502,27 @@ def test_faint_misses_do_not_touch_the_miss_streak(tmp_path):
     assert len(att) == 1 and "`a`, `b`" in att[0]["text"]
 
 
+def test_annulus_misses_do_not_touch_the_miss_streak(tmp_path):
+    """Ring shots read ~0.71 x their box target: a ring miss is completeness data (no
+    streak, no alert, no K-doctor suspicion); a ring recovery still clears the streak."""
+    cfg = make_config(tmp_path, miss_alert_streak=2, miss_streak_snr_min=14.0)
+    s = InjectBot(cfg, store=FakeStore(), notifier=FakeNotifier(),
+                  http_post_form=lambda *a: (200, {"ok": True}),
+                  http_get=lambda *a: (200, {"ok": True, "entries": []}),
+                  rng=random.Random(5))
+    miss = Outcome.MISSED_SEARCH_OR_C1
+    s._update_streaks_and_escalate({"outcome": miss, "target_snr": 18.0, "inj_id": "a"})
+    for i in range(5):
+        rec = {"outcome": miss, "target_snr": 20.0, "inj_id": f"r{i}", "annulus": True}
+        assert not s._miss_counts(rec)
+        s._update_streaks_and_escalate(rec)
+    assert s._load_state()["miss_streak"] == 1
+    assert not [t for t in s._notifier.texts if "ATTENTION" in t["text"]]
+    s._update_streaks_and_escalate({"outcome": Outcome.RECOVERED, "target_snr": 20.0,
+                                    "inj_id": "r9", "annulus": True})
+    assert s._load_state()["miss_streak"] == 0
+
+
 def test_summary_reports_completeness_by_target_snr(tmp_path):
     cfg = make_config(tmp_path)
     s = InjectBot(cfg, store=FakeStore(), notifier=FakeNotifier(),

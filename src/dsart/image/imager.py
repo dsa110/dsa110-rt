@@ -64,9 +64,14 @@ def image_mask_npad(
     """Compute the per-side edge-mask pad in pixels (plan §3.5 G11).
 
         npad = max(
-            ceil(kernel_support / 2) + 2,
+            floor(kernel_support / 2) + 2,
             ceil(N_grid/2 - σ_l_pix · sqrt(2 · ln(1/envelope_threshold)))
         )
+
+    The kernel term is ``kernel_support // 2 + 2`` (floor): 2 at support 1 (the
+    2x search's ``EngineConfig.edge_kernel_support``, so its box searches pixels
+    2 .. N - 3), 3 at 3, 4 at 5. Until 2026-12-21 this docstring said ``ceil``
+    (3 at support 1), and ``x2.search.recentre.BOX_LO`` was set from it.
 
     Args:
         n_grid: grid side length.
