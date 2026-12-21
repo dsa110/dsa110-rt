@@ -1148,7 +1148,14 @@ class InjectBot:
 
     def _miss_counts(self, record: Mapping[str, Any]) -> bool:
         """Whether a miss is health evidence: its target S/N is at or
-        above ``miss_streak_snr_min`` (an unknown target counts)."""
+        above ``miss_streak_snr_min`` (an unknown target counts). An
+        annulus (ring) shot never is: its target is the BOX S/N of its
+        fluence and the ring reads ~0.71 x that (no primary beam applied),
+        so most ring shots at the box floor miss the ring emit gate (12)
+        by design -- they are completeness data, like faint shots, and
+        must neither extend the miss streak nor wake the K doctor."""
+        if record.get("annulus"):
+            return False
         t = _as_float(record.get("target_snr"))
         return t is None or t >= self._cfg.miss_streak_snr_min
 
