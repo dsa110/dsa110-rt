@@ -691,3 +691,37 @@ def test_listener_status_reports_valid_dms_and_input_fraction(monkeypatch, tmp_p
     lis._status(req, PARTIAL, 0, n_ok=1, valid_frac=0.75)
     st = sent[-1]
     assert st[2] == PARTIAL and st[8] == 2 and st[9] == 1 and st[10] == pytest.approx(0.75)
+
+
+def test_recentre_box_edge_is_the_engines_mask_pad():
+    """The box searches pixels 2 .. N-3 (edge-mask pad kernel_support // 2 + 2 = 2 at the
+    engine's support 1), so a box candidate at pixel 2 or N-3 is in the box: a box cutout,
+    never re-centred / labelled annulus (until 2026-12-21 BOX_LO was 3)."""
+    from types import SimpleNamespace
+
+    from dsart.image.imager import compute_edge_mask
+    from dsart.x2.search.cutout_service import CutoutProducer
+    from dsart.x2.search.recentre import BOX_LO, box_contains, box_lo
+
+    N = 256
+    cfg = EngineConfig()
+    assert BOX_LO == box_lo(N, cfg.edge_kernel_support) == 2
+    mask = compute_edge_mask(n_grid=N, kernel_support=cfg.edge_kernel_support,
+                             dtype=np.float64)
+    live = np.nonzero(np.abs(mask).sum(axis=1))[0]
+    assert (live[0], live[-1]) == (BOX_LO, N - 1 - BOX_LO)
+    assert box_contains(2, 100, N) and box_contains(100, 253, N) and box_contains(2, 253, N)
+    assert not box_contains(1, 100, N) and not box_contains(100, 254, N)
+    fake = SimpleNamespace(recentre_annulus=True, value_uv=object(),
+                           eng=SimpleNamespace(cfg=cfg))
+
+    def req(l_pix, m_pix):
+        return SimpleNamespace(l_pix=l_pix, m_pix=m_pix, is_manual=False, event_name="t")
+    assert CutoutProducer.centre_of(fake, req(2, 100)) is None          # box edge pixel
+    assert CutoutProducer.centre_of(fake, req(253, 253)) is None
+    assert CutoutProducer.centre_of(fake, req(1, 100)) == (1, 100)      # outside: annulus
+    assert CutoutProducer.centre_of(fake, req(100, 300)) == (100, 300)
+    # an engine config without the field (stubs) keeps the module default
+    fake.eng = SimpleNamespace(cfg=SimpleNamespace(n_grid=N))
+    assert CutoutProducer.centre_of(fake, req(2, 100)) is None
+    assert CutoutProducer.centre_of(fake, req(254, 100)) == (254, 100)

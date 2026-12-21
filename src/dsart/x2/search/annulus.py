@@ -1,6 +1,8 @@
 """Fan-beam annulus search outside the imaged box (docs/x2/gridkern/PLAN.md §4, R1-R5).
 
-The box image (256 x 256 pixels of 45", phase centre pixel 128, searched pixels 3..252)
+The box image (256 x 256 pixels of 45", phase centre pixel 128, searched pixels 2..253:
+edge-mask pad 2 at kernel support 1; the annulus excludes 3..252, so it overlaps the box
+search by one pixel on each edge)
 covers 0.717 of the primary-beam FRB rate; the disc out to the 10 % point (r10 = 230.4
 px = 2.88 deg at 1405 MHz) covers 0.968. This module searches the rest of that disc with
 1-D fan beams of the two arms of the T, detected per arm and co-added per 2-D pixel
