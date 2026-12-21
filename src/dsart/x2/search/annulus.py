@@ -64,7 +64,7 @@ R5 modes (``EngineConfig.annulus_mode``): ``shadow`` detects, logs (node log + J
 ``emit`` also appends the candidates that pass the emit gate to the DM's cycle result (C1;
 the engine merges the box and annulus groups separately, ``engine.merge_c1_split``). Cross
 ghosts (:func:`annulus_ghosts`: an annulus candidate in the column / row of a box
-candidate of the same DM-cycle with >= 0.5x its S/N, not within 4 px of it on both axes)
+candidate of the same DM-cycle with >= 0.75x its S/N, not within 4 px of it on both axes)
 are logged with ``ghost_of`` and never emitted. Host-time caps for RFI storms: 32 decoded entries per DM-cycle, 32 JSONL
 records and 3 node-log lines per cycle.
 
@@ -1235,7 +1235,14 @@ def decode_annulus(vals, idx, pk, beste, *, shape: tuple, ann: AnnulusInputs, c_
 #: the box image is an N-point FFT, so the same source also wraps to the opposite edge
 #: (its alias: the gridding taper barely separates a source a few px outside one edge
 #: from its alias just inside the other, so the alias can match its annulus S/N).
-GHOST_FRAC = 0.5
+#: GHOST_FRAC: a REAL annulus source lights box pixels in its own row / column too -- the
+#: wing of its wrap alias, the box edge pixel, the arms' grating lobes (~107 px in l) --
+#: at up to 0.67 x its annulus S/N beyond the near zone (KB 1.75 production chain, 88
+#: annulus positions, noise-free; median 0.46, 44 % >= 0.5: tests/x2/test_annulus.py),
+#: so 0.5 would veto almost half of the bright real ones (whose lobes clear the box
+#: threshold). 0.75 keeps them and still vetoes 31 of the 34 RFI ring-led mixed dumps of
+#: 12-06..12-21 that 0.5 would (their box partners sit at a median 0.87 x).
+GHOST_FRAC = 0.75
 GHOST_PIX = 1
 GHOST_NEAR_PIX = 4
 
