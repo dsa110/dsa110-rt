@@ -79,7 +79,10 @@ def main(argv=None) -> int:
     dev = torch.device("cuda:0")
 
     def sync():
-        torch.cuda.synchronize(dev)
+        # corr_slow's only per-block sync is pack_bada_block's D2H on the CURRENT stream; the zoom's read-out runs
+        # on a side stream and overlaps the following blocks (back-to-back here: pessimistic vs. the live ring,
+        # where compute ~85 ms < the 134 ms cadence leaves an idle gap)
+        torch.cuda.current_stream(dev).synchronize()
 
     rng = np.random.default_rng(args.seed)
     nbytes = int(np.prod(_FADA_VOLT_SHAPE))
