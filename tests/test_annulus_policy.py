@@ -1,7 +1,8 @@
 """C2 handling of fan-beam annulus candidates (coinc/annulus_policy.py, x2/fu-annulus):
 row cap, hold, broadband veto, own holdoff + fire cap, the coincidencer wiring (box path
-untouched, class holdoff not consumed), and the cluster position of annulus-bearing
-clusters (coinc/stats.py). Torch-free (h23 side)."""
+untouched, class holdoff not consumed), ring-led mixed clusters on the ring path
+(2026-12-21), and the cluster position of annulus-bearing clusters (coinc/stats.py).
+Torch-free (h23 side)."""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +16,7 @@ from dsart.coinc.annulus_policy import (
     ANNULUS_FLAG,
     AnnulusPolicy,
     AnnulusPolicyConfig,
+    annulus_led,
     annulus_only,
     is_mixed,
 )
@@ -100,23 +102,59 @@ def test_hold_then_current_component_once():
     assert p.pop_due(g) == [] and p.snapshot()["pending"] == 0
 
 
-def test_held_cluster_that_became_mixed_or_aged_out_is_dropped():
+def test_annulus_led_is_the_compute_stats_peak():
+    """Ring-led = the max-S/N member (first on a tie, as compute_stats' np.argmax) is an
+    annulus row; that member's position is the cluster's."""
+    ring, box = _e(20.0, l=0.045, m=-0.031), _e(15.0, ann=False, l=0.010, m=-0.031)
+    assert annulus_led([ring]) and annulus_led([ring, _e(12.0)])
+    assert annulus_led([box, ring]) and annulus_led([ring, box])          # mixed, ring peak
+    st = compute_stats([box, ring])
+    assert (st.l_median, st.m_median) == (0.045, -0.031)
+    big = _e(25.0, ann=False, l=0.010, m=0.002)
+    assert not annulus_led([ring, big]) and not annulus_led([big])        # box peak
+    assert not annulus_led([])
+    tie_r, tie_b = _e(18.0), _e(18.0, ann=False)
+    assert annulus_led([tie_r, tie_b]) and not annulus_led([tie_b, tie_r])
+    assert compute_stats([tie_b, tie_r]).l_median == tie_b.l_rad
+
+
+def test_held_cluster_that_became_box_led_or_aged_out_is_dropped():
     clk = _Clock()
     p = AnnulusPolicy(clock=clk)
     g = CoincidenceGraph()
     a = _e()
     g.add(a)
     p.defer([a])
-    box = _e(ann=False, t_s=0.0002)
-    g.add(box)                                            # now mixed: normal path decides
+    box = _e(16.0, ann=False, t_s=0.0002)
+    g.add(box)                                 # brighter box row: box-led, box path decides
     clk.t += 3.0
-    assert p.pop_due(g) == [] and p.counters["held_became_mixed"] == 1
+    assert p.pop_due(g) == [] and p.counters["held_became_box_led"] == 1
     a2 = _e(t_s=10.0)
     g.add(a2)
     p.defer([a2])
     g.remove(a2)
     clk.t += 3.0
     assert p.pop_due(g) == [] and p.counters["held_aged_out"] == 1
+
+
+def test_held_ring_led_cluster_keeps_weaker_box_members():
+    """A weaker box row joining a held ring-led cluster leaves it ring-led: decided once,
+    after the hold, with the box member in it."""
+    clk = _Clock()
+    p = AnnulusPolicy(clock=clk)
+    g = CoincidenceGraph()
+    a = _e(20.0)
+    g.add(a)
+    assert p.defer([a]) is True
+    box = _e(15.0, ann=False, t_s=0.0002)
+    g.add(box)
+    comp = g.component_members(g.component_of(a))
+    assert is_mixed(comp) and annulus_led(comp)
+    assert p.defer(comp) is False                         # the held record absorbs it
+    clk.t += 3.0
+    due = p.pop_due(g)
+    assert len(due) == 1 and {id(x) for x in due[0]} == {id(a), id(box)}
+    assert p.counters["clusters_held"] == 1 and p.counters["held_became_box_led"] == 0
 
 
 def test_broadband_veto_halves_span_and_tail():
@@ -221,16 +259,18 @@ class _StubStore:
         pass
 
 
-def _service(tmp_path: Path):
+def _service(tmp_path: Path, action: str = "dump_all_gpus"):
+    """The coincidencer with a stub ``_fire`` that records each call and, for a dump class,
+    calls ``on_fire`` as the real one does when the broadcast goes out."""
     from dsart.services.coincidencer import CoincidencerConfig, CoincidencerService
     crit = tmp_path / "c.yaml"
-    crit.write_text("""
+    crit.write_text(f"""
 trigger_classes:
   - name: any
     require:
       n_events_min: 1
       snr_max_min: 10.0
-    action: log_only
+    action: {action}
     holdoff_s: 30.0
 """)
     cfg = CoincidencerConfig(
@@ -246,7 +286,7 @@ trigger_classes:
 
     async def _fire(stats, members, tc, *, prev_holdoff=None, on_fire=None):
         fired.append((stats, list(members), tc.name))
-        if on_fire is not None:                                       # the dump "went out"
+        if on_fire is not None and tc.action == "dump_all_gpus":     # the dump "went out"
             on_fire()
     svc._fire = _fire
     return svc, clk, fired
@@ -262,6 +302,20 @@ def _batch(*, snr, flags, node=1, half=0, dm=500.0, mjd=MJD0, n=1):
                                      event_specnum=0, width_samples=4, kernel_id="x2:b4",
                                      flags=flags) for _ in range(n))
     return wire.C1Batch(header=header, candidates=rows)
+
+
+def _batch_rows(rows, *, node=1, half=0, dm=500.0, mjd=MJD0):
+    """One C1 batch of ``rows`` = [(snr, flags, l_rad, m_rad)], all at one time (one
+    cluster)."""
+    header = wire.build_header(cube_id=0, event_specnum_start=0, mjd_start=mjd,
+                               sample_period_specnum=16, sample_period_us=524.288, n_grid=256,
+                               n_fdm_in_cube=34, search_node_id=node, gpu_half=half,
+                               n_candidates=len(rows))
+    cands = tuple(wire.C1CandidateRow(snr=snr, l_rad=l, m_rad=m, l_pix=0, m_pix=0, dm_pc_cc=dm,
+                                      dm_idx_global=0, fine_dm_idx=0, event_specnum=0,
+                                      width_samples=4, kernel_id="x2:b4", flags=flags)
+                  for snr, flags, l, m in rows)
+    return wire.C1Batch(header=header, candidates=cands)
 
 
 def _heartbeat(node=1, half=0):
@@ -373,3 +427,105 @@ def test_coincidencer_annulus_disabled_is_the_old_path(tmp_path):
         await svc._on_batch(_batch(snr=20.0, flags=ANNULUS_FLAG), "ann")
         assert len(fired) == 1                                         # immediate, as before
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# mixed clusters: the PEAK decides the path (2026-12-21)
+# ---------------------------------------------------------------------------
+# 261220jqjc's shape: a ring row and two box rows of one half, one DM, one column.
+RING_LM, BOX1_LM, BOX2_LM = (0.0436, 0.0109), (-0.0120, 0.0109), (0.0590, 0.0109)
+
+
+def test_ring_led_mixed_cluster_is_held_and_ring_capped(tmp_path):
+    """A mixed cluster whose peak is a ring row takes the ring path: held (not dumped on
+    arrival), decided after the hold at the ring position, charged to the ring's own
+    holdoff / rate cap (not the class holdoff), so a second one 10 s later is suppressed
+    by the ring holdoff. Until 2026-12-21 both dumped at once on the box path."""
+    svc, clk, fired = _service(tmp_path)
+
+    async def run():
+        hold_before = svc._criteria.last_fired_at_snapshot()
+        t1 = MJD0 + 100 / 86400.0
+        await svc._on_batch(_batch_rows([(19.4, ANNULUS_FLAG, *RING_LM), (19.1, 0, *BOX1_LM),
+                                         (18.9, 0, *BOX2_LM)], mjd=t1), "mixed")
+        assert fired == [] and svc._annulus.counters["clusters_held"] == 1
+        clk.t += 2.6
+        await svc._on_batch(_heartbeat(), "hb")
+        assert len(fired) == 1
+        st, members, _ = fired[0]
+        assert len(members) == 3 and is_mixed(members) and annulus_led(members)
+        assert (st.l_median, st.m_median) == RING_LM
+        assert svc._annulus.counters["fires"] == 1
+        assert svc._criteria.last_fired_at_snapshot() == hold_before    # class not consumed
+        # the next ring-led mixed cluster inside the ring's 30 s holdoff: held, suppressed
+        t2 = t1 + 10 / 86400.0
+        await svc._on_batch(_batch_rows([(20.0, ANNULUS_FLAG, *RING_LM), (12.0, 0, *BOX1_LM)],
+                                        node=3, mjd=t2), "mixed")
+        clk.t += 2.6
+        await svc._on_batch(_heartbeat(), "hb")
+        assert len(fired) == 1
+        assert svc._annulus.counters["fire_holdoff"] == 1
+        assert svc._annulus.counters["clusters_held"] == 2
+    asyncio.run(run())
+
+
+def test_ring_led_mixed_cluster_is_broadband_vetoed(tmp_path):
+    """The broadband veto now reaches ring-led mixed clusters: ring rows of comparable S/N
+    from 3 halves within 2.5 s (a broadband impulse) veto it even with a box member."""
+    svc, clk, fired = _service(tmp_path)
+
+    async def run():
+        t = MJD0 + 300 / 86400.0
+        await svc._on_batch(_batch_rows([(16.0, ANNULUS_FLAG, *RING_LM), (11.0, 0, *BOX1_LM)],
+                                        node=1, half=0, dm=250.0, mjd=t), "mixed")
+        for node, half, dm in ((2, 1, 620.0), (9, 0, 1960.0)):
+            await svc._on_batch(_batch_rows([(15.0, ANNULUS_FLAG, 0.03, -0.02)], node=node,
+                                            half=half, dm=dm, mjd=t), "ann")
+        clk.t += 3.0
+        await svc._on_batch(_heartbeat(), "hb")
+        assert fired == []
+        assert svc._annulus.counters["vetoed_broadband"] >= 1
+    asyncio.run(run())
+
+
+def test_box_led_mixed_cluster_takes_the_box_path(tmp_path):
+    """A mixed cluster whose peak is a box row (a box source with an annulus ghost) is
+    exactly the old box path: dumped on arrival at the box position, class holdoff consumed,
+    nothing held, the ring's budget untouched."""
+    svc, clk, fired = _service(tmp_path)
+
+    async def run():
+        hold_before = svc._criteria.last_fired_at_snapshot()
+        await svc._on_batch(_batch_rows([(25.0, 0, *BOX1_LM), (14.0, ANNULUS_FLAG, *RING_LM)],
+                                        mjd=MJD0 + 400 / 86400.0), "mixed")
+        assert len(fired) == 1
+        st, members, _ = fired[0]
+        assert is_mixed(members) and not annulus_led(members)
+        assert (st.l_median, st.m_median) == BOX1_LM
+        assert svc._criteria.last_fired_at_snapshot() != hold_before    # box path: consumed
+        clk.t += 3.0
+        await svc._on_batch(_heartbeat(), "hb")
+        assert len(fired) == 1
+        assert svc._annulus.counters["clusters_held"] == 0
+        assert svc._annulus.counters["fires"] == 0
+    asyncio.run(run())
+
+
+def test_held_ring_led_cluster_overtaken_by_a_box_peak_fires_once_on_the_box_path(tmp_path):
+    """A held ring-led cluster that a brighter box row joins becomes box-led: the box path
+    dumps it on that batch (box position) and the expired hold drops it -- one dump."""
+    svc, clk, fired = _service(tmp_path)
+
+    async def run():
+        t = MJD0 + 500 / 86400.0
+        await svc._on_batch(_batch_rows([(20.0, ANNULUS_FLAG, *RING_LM)], node=2, mjd=t), "ann")
+        assert fired == []
+        await svc._on_batch(_batch_rows([(30.0, 0, *BOX1_LM)], node=3, mjd=t), "box")
+        assert len(fired) == 1 and (fired[0][0].l_median, fired[0][0].m_median) == BOX1_LM
+        clk.t += 2.6
+        await svc._on_batch(_heartbeat(), "hb")
+        assert len(fired) == 1
+        assert svc._annulus.counters["held_became_box_led"] == 1
+        assert svc._annulus.counters["fires"] == 0
+    asyncio.run(run())
+
