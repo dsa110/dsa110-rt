@@ -529,3 +529,19 @@ def test_held_ring_led_cluster_overtaken_by_a_box_peak_fires_once_on_the_box_pat
         assert svc._annulus.counters["fires"] == 0
     asyncio.run(run())
 
+
+def test_log_only_ring_match_is_not_ring_capped(tmp_path):
+    """A log_only match dumps nothing: the ring cap is neither checked (no
+    ``fire_eligible`` inflation) nor able to swallow its CSV row during a ring holdoff."""
+    svc, clk, fired = _service(tmp_path, action="log_only")
+
+    async def run():
+        svc._annulus.fire_commit()                         # a ring dump just went out
+        await svc._on_batch(_batch_rows([(20.0, ANNULUS_FLAG, *RING_LM), (12.0, 0, *BOX1_LM)],
+                                        mjd=MJD0 + 600 / 86400.0), "mixed")
+        clk.t += 2.6
+        await svc._on_batch(_heartbeat(), "hb")
+        assert len(fired) == 1 and fired[0][2] == "any"
+        c = svc._annulus.counters
+        assert c["fire_eligible"] == 0 and c["fire_holdoff"] == 0 and c["fires"] == 1
+    asyncio.run(run())

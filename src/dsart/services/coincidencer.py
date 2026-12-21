@@ -1978,12 +1978,15 @@ class CoincidencerService:
         self, members: List[WindowEntry], gal_dm: Optional[float],
     ) -> None:
         """A ring-led cluster (annulus-only, or mixed with an annulus peak) after
-        its hold: the broadband veto, the trigger criteria, then the annulus
-        fire cap (own holdoff + rate) -- a ring-led cluster never consumes a
-        trigger class's holdoff, so it cannot block a box trigger. The cap is
-        only CHECKED here; ``_fire`` charges it (``on_fire``) once the dump
-        actually goes out, so a cluster that the sidereal / DM-comb vetoes or
-        the rate limits suppress does not burn the ring's budget. Never raises."""
+        its hold: the broadband veto, the trigger criteria, then -- for a dump
+        class -- the annulus fire cap (own holdoff + rate). A ring-led cluster
+        never consumes a trigger class's holdoff, so it cannot block a box
+        trigger. The cap is only CHECKED here; ``_fire`` charges it
+        (``on_fire``) once the dump actually goes out, so a cluster that the
+        sidereal / DM-comb vetoes or the rate limits suppress does not burn the
+        ring's budget. A ``log_only`` match is neither checked nor charged (it
+        dumps nothing; checking it inflated ``annulus_fire_eligible`` and let a
+        ring holdoff swallow its CSV row). Never raises."""
         try:
             stats = compute_stats(members, gal_dm_max_los=gal_dm)
             self._counters["components_evaluated"] += 1
@@ -2002,7 +2005,8 @@ class CoincidencerService:
                 return
             prev = snap.get(tc.holdoff_key)
             self._criteria.restore_last_fired_at(tc.holdoff_key, prev)
-            cap = self._annulus.fire_check()
+            cap = (self._annulus.fire_check() if tc.action == "dump_all_gpus"
+                   else None)
             if cap is not None:
                 _LOG.info(
                     "WOULD-FIRE class=%s n=%d snr_max=%.2f dm_med=%.2f "
