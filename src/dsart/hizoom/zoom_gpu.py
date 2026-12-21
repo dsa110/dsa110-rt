@@ -386,7 +386,13 @@ class HiZoom:
 
         # state
         self._active = False
-        self._acc: torch.Tensor | None = None
+        self._acc: torch.Tensor | None = None          # the buffer the main stream accumulates into
+        self._accs: list | None = None                 # double buffer: one accumulating, one being read out
+        self._ai = 0
+        self._acc_ev: list = [None, None]              # side-stream "read out + zeroed" event per buffer
+        # stored fine index j' (sky freq descending) -> raw FFT bin: fftshift then reverse
+        self._jperm = torch.as_tensor([(self.m - 1 - jj + self.m // 2) % self.m for jj in range(self.m)],
+                                      dtype=torch.long, device=self.device)
         self._x: torch.Tensor | None = None
         self._phasor: torch.Tensor | None = None
         self._table: FsTable | None = None
@@ -503,9 +509,12 @@ class HiZoom:
         if self._x is None:
             self._x = torch.empty((self.nchan, self.npol, self.npkt, self.ntpp, self.nant), dtype=torch.complex64,
                                   device=self.device)
-        if self._acc is None:
-            self._acc = torch.zeros((self.nchan, self.npol, self.m, self.nbls), dtype=torch.complex64,
-                                    device=self.device)
+        if self._accs is None:
+            self._accs = [torch.zeros((self.nchan, self.npol, self.m, self.nbls), dtype=torch.complex64,
+                                      device=self.device) for _ in range(2)]
+            self._ai = 0
+            self._acc = self._accs[0]
+            self._acc_ev = [None, None]
         if self._free.qsize() == 0 and self._thread is None:
             for _ in range(self._n_host_buffers):
                 h = torch.empty((self.nbls, self.nfine, self.npol, 2), dtype=torch.float16,
@@ -516,7 +525,8 @@ class HiZoom:
 
     def _activate(self) -> None:
         self._ensure_buffers()
-        self._acc.zero_()
+        for a in self._accs:
+            a.zero_()
         self._active = True
         self._int_open = False
         LOG.info("hizoom: ACTIVE (local channels %d..%d, %d fine, %d baselines, %d-block integrations)",
@@ -530,6 +540,7 @@ class HiZoom:
         # free the big GPU buffers (memory returns to torch's cache, reused by corr_slow)
         self._x = None
         self._acc = None
+        self._accs = None
         self._phasor = None
         self._table = None
         LOG.info("hizoom: INACTIVE (%s)", why)
@@ -613,24 +624,31 @@ class HiZoom:
             self._acc.zero_()
             return
         scale = 1.0 / (n * self.nspec * self.fluff_scale ** 2)
-        # raw FFT order -> fftshift (j: sky freq ascending) -> reverse (stored: sky freq descending)
-        out = torch.fft.fftshift(self._acc, dim=2).flip(2)                  # (c, p, j_stored, bls)
-        out = out.permute(3, 0, 2, 1).contiguous()                          # (bls, c, j_stored, p)
-        out.mul_(scale)
-        h16 = torch.view_as_real(out).to(torch.float16).reshape(self.nbls, self.nfine, self.npol, 2)
-        del out
-        self._acc.zero_()
+        acc = self._acc
+        nxt = self._ai ^ 1
         ev = None
         if self._cuda:
-            self._d2h_stream.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(self._d2h_stream):
+            # Read-out on the side stream so it overlaps the next blocks' main-stream work: the main stream
+            # switches to the other accumulator at once (waiting only for ITS read-out, 96 blocks ago).
+            main = torch.cuda.current_stream(self.device)
+            side = self._d2h_stream
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                h16 = self._readout(acc, scale)
                 host.copy_(h16, non_blocking=True)
+                acc.zero_()
                 ev = torch.cuda.Event()
-                ev.record(self._d2h_stream)
-            h16.record_stream(self._d2h_stream)
+                ev.record(side)
+                del h16
+            acc.record_stream(side)
+            self._acc_ev[self._ai] = ev
+            if self._acc_ev[nxt] is not None:
+                main.wait_event(self._acc_ev[nxt])
         else:
-            host.copy_(h16)
-        del h16
+            host.copy_(self._readout(acc, scale))
+            acc.zero_()
+        self._ai = nxt
+        self._acc = self._accs[nxt]
         tab = self._table if self._table is not None else no_table(None, self.nant)
         meta = {
             "block_first": int(block_first),
@@ -646,6 +664,14 @@ class HiZoom:
                      float(np.median(ms)) if ms.size else float("nan"), float(ms.max()) if ms.size else float("nan"),
                      self.stats.n_blocks_skipped, self.stats.n_int_dropped)
 
+    def _readout(self, acc: torch.Tensor, scale: float) -> torch.Tensor:
+        """(nbls, nfine, npol, 2) float16 in stored order: mean per spectrum in level^2 (scaled in fp32 first)."""
+        sel = acc.index_select(2, self._jperm)                              # (c, p, j_stored, bls)
+        sel.mul_(scale)
+        out = torch.empty((self.nbls, self.nchan, self.m, self.npol, 2), dtype=torch.float16, device=acc.device)
+        out.copy_(torch.view_as_real(sel).permute(3, 0, 2, 1, 4))          # (bls, c, j_stored, p, re/im)
+        return out.view(self.nbls, self.nfine, self.npol, 2)
+
     def _fuse(self, reason: str) -> None:
         self.fused = True
         self.stats.fused = True
@@ -654,6 +680,7 @@ class HiZoom:
         try:
             self._x = None
             self._acc = None
+            self._accs = None
             self._phasor = None
         except Exception:  # noqa: BLE001
             pass
