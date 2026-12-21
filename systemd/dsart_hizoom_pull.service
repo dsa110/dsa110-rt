@@ -1,0 +1,34 @@
+[Unit]
+Description=DSA-110 HI zoom: pull sb06 zoom files from n10 to h23 (rolling window) + latest HI spectrum
+Documentation=file:/home/ubuntu/vikram/dev/dsa110-rt/src/dsart/hizoom/pull.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# systemd --user unit on h23. Every 60 s: rsync (ssh as ubuntu) of n10.pro.pvt:/home/ubuntu/data/hizoom/*.h5 (closed
+# files only; the writer's .h5.part never matches) with --remove-source-files into /dataz/dsa110/hizoom/<date>/,
+# rolling window of 7 days + a 3 TB free-space floor, then /dataz/dsa110/hizoom/latest_spectrum.json for the
+# array-sums page and pull_status.json. casa38 env: it has numpy + h5py + astropy (dsart_h23 has no h5py).
+WorkingDirectory=/dataz/dsa110/hizoom
+ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.hizoom.pull
+Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/src
+Environment=PATH=/home/ubuntu/anaconda3/envs/casa38/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+# casa38's MKL otherwise spins up a thread per core for the 1024x1024 PFB correction
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=OMP_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+Restart=always
+RestartSec=30
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsart_hizoom_pull
+
+[Install]
+WantedBy=default.target

@@ -879,3 +879,23 @@ routines:
   # the mon payload). TTL 7200 s (2 h) >> c3.collect_timeout_s (1800 s),
   # so a legitimate KEEP fragment awaiting C3 collection is never
   # touched. Raise the TTL if c3.collect_timeout_s is raised.
+
+  # ---- hizoom_writer (HI zoom, 2026-12-21) ---------------------------
+  # Writes the sb06 HI-zoom product: consumes corr_slow's spool pairs in
+  # /dev/shm/dsart-hizoom (int_<seq>.json marker + .npy, written only on
+  # n10 while /cnf/hizoom mode == enabled) and appends them to
+  # /home/ubuntu/data/hizoom/<UTC>_sb06_hizoom.h5.part (24 x 12.88 s per
+  # file, renamed .h5 when closed); h23's dsart_hizoom_pull.service
+  # rsyncs the closed files away. Spawned on EVERY corr node and exits 0
+  # at once unless --chgroup is 6 (dsart_rt logs one "exited rc=0" line
+  # and drops it from the mon routines dict; nothing else reacts, like
+  # the xpol test-mode reader). Not a PSRDADA reader: no ring, no r bump,
+  # it can never stall corr_slow (corr_slow drops integrations when > 8
+  # are pending). Disk backstop: evicts the oldest unpulled files beyond
+  # 40 GiB or while < 60 GiB free (voltage staging shares the disk).
+  # CPU: NUMA-0 pair 4,24 (inspected on n10 2026-12-21: nothing pinned
+  # there; corr_slow / corr_fast / merge are unpinned). Same `python` as
+  # corr_slow. Spec: scratch/hizoom/IMPLEMENTATION_SPEC.md.
+  - name: hizoom_writer
+    cmd: taskset
+    args: -c 4,24 python -u -m dsart.services.hizoom_writer --chgroup CHGROUP --log-level INFO
