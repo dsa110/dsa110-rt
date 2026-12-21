@@ -927,6 +927,7 @@ def run(
     xada_key: int | None = None,
     xada_products: str = "cross",
     xada_fuse_sentinel: Path | None = None,
+    hizoom: bool = True,
 ) -> dict[str, Any]:
     """Connect to PSRDADA, run the corr loop, return summary stats.
 
@@ -939,6 +940,11 @@ def run(
     or ``parallel`` (a copy of the bada [XX, YY] block), behind a
     one-way fuse that can never stall this loop. ``None`` (default) =
     exactly the historical behaviour.
+
+    ``hizoom``: allow the HI zoom (``dsart.hizoom.zoom_gpu``) on the HI
+    chgroup (sb06). It only computes while etcd ``/cnf/hizoom`` says
+    ``enabled``; it is fused off on any error and can never stall or
+    alter the bada / xada outputs. Other chgroups never construct it.
     """
     from psrdada import Reader, Writer  # imported lazily so the module loads
                                         # in environments without psrdada.
@@ -959,6 +965,7 @@ def run(
     n_out = 0
     n_drop = 0
     xada: XadaOutput | None = None
+    hz = None
 
     try:
         # 1. Header pass-through (R12: ONCE, not per-block).
@@ -993,6 +1000,10 @@ def run(
         kernel = SlowCorrKernel(device=device)
         LOG.info("kernel ready: nants=%d nchan=%d nbase=%d nbada_pol=%d",
                  kernel.nants, kernel.nchan, kernel._nbase, kernel.nbada_pol)
+
+        # 2-hz. HI zoom (sb06 only; live etcd toggle /cnf/hizoom). Any
+        # construction problem just leaves it off.
+        hz = _maybe_build_hizoom(hizoom, int(chgroup), device, fada_header)
 
         # 2a. Optional RFI flagging (M7.7). OFF by default: slow
         # visibilities have always been emitted raw so cal solutions
@@ -1105,6 +1116,8 @@ def run(
                     if (xada is not None and not xada.fused
                             and xada_products == "cross"):
                         _ = kernel.compute_cross_split(_rv, _iv)
+                    if hz is not None:
+                        hz.warmup(_rv, _iv)
                     del _rv, _iv
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -1226,6 +1239,10 @@ def run(
                         xada._fuse(f"cross-hand compute failed: {exc!r}")
                 else:
                     vis_x = vis
+            if hz is not None:
+                # never raises / blocks; fuses itself off on any error
+                hz.on_block(real_v, imag_v, n_in - 1,
+                            per_block_ms[-1] if per_block_ms else None)
             del real_v, imag_v
 
             # --- WRITE ---
@@ -1266,6 +1283,8 @@ def run(
                          n_in, n_out, n_drop, per_block_ms[-1])
                 if xada is not None:
                     LOG.info("xada: n_out=%d fused=%s", xada.n_out, xada.fused)
+                if hz is not None and n_in % 768 == 0:
+                    LOG.info("hizoom: %s", hz.summary())
 
             if max_blocks is not None and n_in >= max_blocks:
                 LOG.info("hit --max-blocks=%d; stopping", max_blocks)
@@ -1299,6 +1318,9 @@ def run(
         if xada is not None:
             LOG.info("xada summary: %s", xada.stats())
             summary.update(xada.stats())
+        if hz is not None:
+            LOG.info("hizoom summary: %s", hz.summary())
+            summary.update(hz.summary())
         return summary
     finally:
         # Signal bada EOD so any downstream reader (e.g. meridian_fringestop's
@@ -1315,6 +1337,8 @@ def run(
             LOG.exception("bada markEndOfData failed (non-fatal)")
         if xada is not None:
             xada.close()       # never raises, never blocks
+        if hz is not None:
+            hz.close()         # never raises; bounded wait for the spool thread
         try:
             reader.disconnect()
         except Exception:
@@ -1323,6 +1347,30 @@ def run(
             writer.disconnect()
         except Exception:
             LOG.exception("writer.disconnect failed (non-fatal)")
+
+
+def _maybe_build_hizoom(allowed: bool, chgroup: int, device: torch.device,
+                        fada_header: dict) -> Any:
+    """The HI-zoom producer for the HI chgroup, or None (never raises)."""
+    if not allowed:
+        return None
+    try:
+        from dsart.hizoom import constants as hzc
+        if chgroup != hzc.HIZOOM_CHGROUP:
+            return None
+        if device.type != "cuda":
+            LOG.info("hizoom: not on CUDA; disabled")
+            return None
+        from dsart.hizoom.zoom_gpu import HiZoom, HiZoomControl
+        ctl = HiZoomControl()
+        ctl.start()
+        hz = HiZoom(device, control=ctl, fada_header=fada_header)
+        LOG.info("hizoom: ready on chgroup %d (enabled=%s; toggle %s)",
+                 chgroup, ctl.enabled, hzc.ETCD_KEY)
+        return hz
+    except Exception:  # noqa: BLE001
+        LOG.exception("hizoom: construction failed; zoom OFF for this run")
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1416,6 +1464,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="file touched (with a JSON reason) when the xada "
                         "fuse trips; removed at startup. Default "
                         "/tmp/dsart-corr-slow-xpol-fused-<key>.")
+    p.add_argument("--no-hizoom", action="store_true",
+                   help="never construct the HI zoom (default: built on "
+                        "the HI chgroup only, computing only while etcd "
+                        "/cnf/hizoom says enabled).")
     args = p.parse_args(argv)
 
     logging.basicConfig(
@@ -1464,7 +1516,8 @@ def main(argv: list[str] | None = None) -> int:
             rfi_etcd_toggle=not args.rfi_no_etcd_toggle,
             xada_key=xada_int,
             xada_products=args.xada_products,
-            xada_fuse_sentinel=args.xada_fuse_sentinel)
+            xada_fuse_sentinel=args.xada_fuse_sentinel,
+            hizoom=not args.no_hizoom)
     except _StopRequested:
         LOG.info("clean stop")
     except KeyboardInterrupt:
