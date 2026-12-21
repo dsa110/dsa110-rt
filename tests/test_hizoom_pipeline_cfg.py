@@ -83,3 +83,25 @@ def test_helper_patch_is_idempotent():
     assert act4 == "remove" and back == doc
     assert t.parse_mode(None).startswith("disabled") and t.parse_mode(b"{bad").startswith("disabled")
     assert t.parse_mode(b'{"mode": "enabled"}') == "enabled"
+
+
+def test_dsart_rt_reaps_an_immediate_rc0_exit_without_side_effects():
+    """What the 15 non-n10 copies do: exit 0 at once. dsart_rt only logs it and drops it from the routines dict;
+    its state (and so the dashboard's READY / PREPARING / PREPARED roll-up, which keys on corr_fast_ready) is
+    untouched."""
+    import subprocess
+    import threading
+
+    orch = RtOrchestrator.__new__(RtOrchestrator)
+    orch._lock = threading.RLock()
+    orch._state = "running"
+    quick = subprocess.Popen([sys.executable, "-c", "pass"])
+    slow = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        orch._children = {"hizoom_writer": quick, "corr_fast": slow}
+        quick.wait(timeout=30)
+        orch._reap_dead_children()
+        assert list(orch._children) == ["corr_fast"] and orch._state == "running"
+    finally:
+        slow.kill()
+        slow.wait()

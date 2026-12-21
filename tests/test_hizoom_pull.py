@@ -44,6 +44,8 @@ def test_rsync_cmd_pulls_closed_files_only():
     assert "--remove-source-files" in cmd
     assert cmd.index("--include=*.h5") < cmd.index("--exclude=*")
     assert cmd[-2] == "n10.pro.pvt:/home/ubuntu/data/hizoom/" and cmd[-1] == "/x/.landing/"
+    assert "--bwlimit=%d" % pull.BWLIMIT_KBPS in cmd
+    assert not any(c.startswith("--bwlimit") for c in pull.rsync_cmd("h", "/d", Path("/x"), bwlimit_kbps=0))
     assert pull.file_date("2026-12-21T06:26:09_sb06_hizoom.h5") == "2026-12-21"
     assert pull.file_date("2026-12-21T06:26:09_sb06_hizoom_1.h5") == "2026-12-21"
     assert pull.file_date("2026-12-21T06:26:09_sb06_hizoom.h5.part") is None
@@ -140,3 +142,11 @@ def test_spectrum_failure_is_recorded_not_retried(tmp_path):
     p.cycle()
     assert len(calls) == 1
     assert not (tmp_path / "dest" / "latest_spectrum.json").exists()
+
+
+def test_missing_remote_dir_is_benign(tmp_path):
+    def rs(host, remote_dir, landing):
+        return 23, 'rsync: change_dir "/home/ubuntu/data/hizoom" failed: No such file or directory (2)'
+    p = pull.Puller(str(tmp_path / "dest"), rsync=rs, spectrum_fn=lambda q: {}, min_free_bytes=0)
+    st = p.cycle()
+    assert st["remote_dir_missing"] and st["consecutive_failures"] == 0 and st["last_rc"] == 23

@@ -8,8 +8,9 @@ Wants=network-online.target
 Type=simple
 # systemd --user unit on h23. Every 60 s: rsync (ssh as ubuntu) of n10.pro.pvt:/home/ubuntu/data/hizoom/*.h5 (closed
 # files only; the writer's .h5.part never matches) with --remove-source-files into /dataz/dsa110/hizoom/<date>/,
-# rolling window of 7 days + a 3 TB free-space floor, then /dataz/dsa110/hizoom/latest_spectrum.json for the
-# array-sums page and pull_status.json. casa38 env: it has numpy + h5py + astropy (dsart_h23 has no h5py).
+# rsync capped at 50 MB/s (--bwlimit-kbps), rolling window of 7 days + a 3 TB free-space floor, then
+# /dataz/dsa110/hizoom/latest_spectrum.json for the array-sums page and pull_status.json.
+# casa38 env: it has numpy + h5py + astropy (dsart_h23 has no h5py). Needs /dataz/dsa110/hizoom to exist.
 WorkingDirectory=/dataz/dsa110/hizoom
 ExecStart=/home/ubuntu/anaconda3/envs/casa38/bin/python -u -m dsart.hizoom.pull
 Environment=PYTHONPATH=/home/ubuntu/vikram/dev/dsa110-rt/src

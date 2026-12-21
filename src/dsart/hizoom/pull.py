@@ -4,6 +4,8 @@ Every --interval-s (60 s):
   1. rsync the CLOSED files (`*.h5`; the writer's `.h5.part` never matches) from n10.pro.pvt:/home/ubuntu/data/hizoom/
      with --remove-source-files into H23_DATA_DIR/.landing/ (rsync writes a temporary and renames, so whatever is in
      .landing is complete), then move each into H23_DATA_DIR/<YYYY-MM-DD>/ by the UTC date in its name.
+     Rate-capped at --bwlimit-kbps (default 50 MB/s; n10's 10.41 NIC also carries its corner-turn TX, and the
+     product only averages ~3 MB/s). rc 23 "No such file or directory" = the writer never created the node dir: benign.
      If the node name does not resolve (MaaS DNS records vanish after reboots), retry on --fallback-host.
      An unreachable node is logged (rate-limited) and retried next cycle; it never stops the loop.
   2. Rolling window: delete date dirs whose whole day is older than KEEP_DAYS; then, while the file system has
@@ -40,15 +42,23 @@ NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})_sb\d{2}_hizoom(?
 DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-def rsync_cmd(host: str, remote_dir: str, landing: Path) -> List[str]:
-    return ["rsync", "-a", "--remove-source-files", "--timeout=120", "-e", SSH,
-            "--include=*.h5", "--exclude=*", "%s:%s/" % (host, remote_dir.rstrip("/")), str(landing) + "/"]
+#: default rsync rate cap: n10's 10.41 NIC also carries its corner-turn TX; the product averages ~3 MB/s
+BWLIMIT_KBPS = 50000
 
 
-def run_rsync(host: str, remote_dir: str, landing: Path, timeout_s: float = 900.0, runner=subprocess.run) -> tuple:
+def rsync_cmd(host: str, remote_dir: str, landing: Path, bwlimit_kbps: int = BWLIMIT_KBPS) -> List[str]:
+    cmd = ["rsync", "-a", "--remove-source-files", "--timeout=120", "-e", SSH]
+    if bwlimit_kbps and bwlimit_kbps > 0:
+        cmd.append("--bwlimit=%d" % int(bwlimit_kbps))
+    return cmd + ["--include=*.h5", "--exclude=*", "%s:%s/" % (host, remote_dir.rstrip("/")), str(landing) + "/"]
+
+
+def run_rsync(host: str, remote_dir: str, landing: Path, timeout_s: float = 900.0, runner=subprocess.run,
+              bwlimit_kbps: int = BWLIMIT_KBPS) -> tuple:
     """(rc, stderr tail). rc -1 = local timeout."""
     try:
-        p = runner(rsync_cmd(host, remote_dir, landing), capture_output=True, text=True, timeout=timeout_s)
+        p = runner(rsync_cmd(host, remote_dir, landing, bwlimit_kbps), capture_output=True, text=True,
+                   timeout=timeout_s)
         return p.returncode, (p.stderr or "").strip()[-400:]
     except subprocess.TimeoutExpired:
         return -1, "timeout after %.0f s" % timeout_s
@@ -166,7 +176,9 @@ class Puller:
             used = self.fallback_host
         moved = file_landed(self.landing, self.dest)      # also files a previous cycle left half-moved
         st["last_rc"], st["last_err"], st["last_host"] = rc, err, used
-        if rc == 0:
+        # rc 23 + "No such file or directory": the writer has not created the node dir yet (never ran): benign
+        st["remote_dir_missing"] = rc == 23 and "No such file or directory" in err
+        if rc == 0 or st["remote_dir_missing"]:
             st["last_ok_utc"] = st["last_attempt_utc"]
             if st["consecutive_failures"]:
                 LOG.info("%s reachable again after %d failed cycles", used, st["consecutive_failures"])
@@ -241,6 +253,7 @@ def main(argv=None) -> int:
     ap.add_argument("--interval-s", type=float, default=60.0)
     ap.add_argument("--keep-days", type=float, default=C.KEEP_DAYS)
     ap.add_argument("--min-free-tb", type=float, default=C.MIN_FREE_BYTES_H23 / 1e12)
+    ap.add_argument("--bwlimit-kbps", type=int, default=BWLIMIT_KBPS, help="rsync --bwlimit (KB/s); 0 = none")
     ap.add_argument("--no-spectrum", action="store_true")
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--log-level", default="INFO")
@@ -248,7 +261,8 @@ def main(argv=None) -> int:
     logging.basicConfig(stream=sys.stdout, level=getattr(logging, a.log_level.upper(), logging.INFO),
                         format="%(asctime)s %(levelname)s hizoom_pull %(message)s")
     p = Puller(a.dest, host=a.host, remote_dir=a.remote_dir, fallback_host=a.fallback_host or None,
-               keep_days=a.keep_days, min_free_bytes=int(a.min_free_tb * 1e12), spectrum=not a.no_spectrum)
+               keep_days=a.keep_days, min_free_bytes=int(a.min_free_tb * 1e12), spectrum=not a.no_spectrum,
+               rsync=lambda h, r, ld: run_rsync(h, r, ld, bwlimit_kbps=a.bwlimit_kbps))
 
     def _stop(*_x):
         p.stop = True
