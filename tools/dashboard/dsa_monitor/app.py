@@ -480,11 +480,13 @@ def _clamp_chgroup(s: Optional[str], snap) -> int:
 def array_sums():
     """Array-burst detector: the core and arm autocorrelation sums,
     presented as extra antennas. See array_sum_view for why."""
+    import hizoom_panel                                           # local
     snap = store.snapshot()
     chgroup = _clamp_chgroup(request.args.get("chgroup"), snap)
     view = build_array_sum_view(snap, chgroup=chgroup)
     return render_template(
         "arraysum.html", active_tab="arraysum", view=view,
+        hizoom=hizoom_panel.status_payload(control_store),
     )
 
 
@@ -507,6 +509,125 @@ def plot_array_burst_arms():
 @app.route("/plot/array_burst_spec.png")
 def plot_array_burst_spec():
     return _png_response(render_array_burst_spectrum(store.snapshot()))
+
+
+# --- HI zoom (sb06): latest spectrum + /cnf/hizoom switch (2026-12-21) ------
+@app.route("/plot/hizoom_spectrum.png")
+def plot_hizoom_spectrum():
+    """Latest HI autocorrelation spectrum; ``?frame=lsrk|topo``."""
+    import hizoom_panel                                           # local
+    from plot_render import render_hizoom_spectrum                # local
+    frame = (request.args.get("frame") or "lsrk").strip().lower()
+    if frame not in hizoom_panel.VELOCITY_FRAMES:
+        frame = "lsrk"
+    return _png_response(render_hizoom_spectrum(
+        hizoom_panel.load_latest_spectrum(), frame=frame,
+    ))
+
+
+@app.route("/api/hizoom/status")
+def api_hizoom_status():
+    """HI zoom mode + latest-spectrum metadata (JSON, for the page and
+    for monitoring). ``?arrays=1`` adds the plotted arrays (% above
+    baseline, velocities in km/s). Always 200; ``ok`` is False and
+    ``mode`` is ``"unknown"`` when etcd cannot be read."""
+    import hizoom_panel                                           # local
+    want_arrays = (request.args.get("arrays") or "").lower() in (
+        "1", "true", "yes", "on")
+    return _no_store(jsonify(hizoom_panel.status_payload(
+        control_store, include_arrays=want_arrays,
+    )))
+
+
+@app.route("/control/hizoom", methods=["GET", "POST"])
+def control_hizoom():
+    """Read or flip the HI zoom switch (``/cnf/hizoom``).
+
+    ``corr_slow`` on cn 10 (sb06, h10) polls the key every ~10 s and
+    starts or stops the zoom without a restart. Missing key = disabled.
+
+    GET  -> ``{"mode", "enabled", "updated_utc", "updated_by", "note",
+             "default", "unrecognised"}``.
+    POST form fields:
+      ``mode``     ``enabled`` / ``disabled`` (on / off accepted) (required).
+      ``confirm``  literal ``enable`` when enabling, ``disable`` when
+                   disabling.
+      ``note``     optional free text, max 240 chars (audited).
+    """
+    import hizoom_panel                                           # local
+
+    if request.method == "GET":
+        try:
+            state = hizoom_panel.get_hizoom_state(control_store)
+        except Exception as exc:                                  # noqa: BLE001
+            LOG.exception("get_hizoom_state failed")
+            return jsonify({"ok": False, "error": str(exc)}), 500
+        return jsonify({"ok": True, **state})
+
+    f = request.form
+    try:
+        new_mode = hizoom_panel.normalise_mode(f.get("mode"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    expected_confirm = hizoom_panel.confirm_word(new_mode)
+    confirm_raw = (f.get("confirm") or "").strip().lower()
+    if confirm_raw != expected_confirm:
+        return jsonify({
+            "ok": False,
+            "error": (
+                f"confirm={confirm_raw!r} does not match the requested "
+                f"direction — send the literal word {expected_confirm!r} "
+                f"to set HI zoom {new_mode}"
+            ),
+        }), 400
+
+    note_raw = (f.get("note") or "").strip()
+    if len(note_raw) > hizoom_panel.MAX_NOTE_LEN:
+        return jsonify({
+            "ok": False,
+            "error": (
+                f"note too long: {len(note_raw)} chars (max "
+                f"{hizoom_panel.MAX_NOTE_LEN})"
+            ),
+        }), 400
+
+    actor = f.get("user") or request.remote_addr or "anon"
+    try:
+        new_state = hizoom_panel.set_hizoom_state(
+            control_store, mode=new_mode, note=note_raw, actor=actor,
+        )
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:                                       # noqa: BLE001
+        LOG.exception("set_hizoom_state failed")
+        try:
+            audit_log(
+                control_store, namespace="control.hizoom",
+                cn_target="h10", cmd="hizoom_set",
+                val={"mode": new_mode}, ok=False,
+                note=f"exception: {exc!r}", user=actor,
+            )
+        except Exception:                                          # noqa: BLE001
+            LOG.exception("audit_log fallback also failed (continuing)")
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    return jsonify({"ok": True, **new_state})
+
+
+@app.route("/control/hizoom_audit", methods=["GET"])
+def control_hizoom_audit():
+    """Most recent HI zoom toggle audit rows (JSON), newest first."""
+    import hizoom_panel                                           # local
+    try:
+        limit = max(1, min(int(request.args.get("limit", "5")), 100))
+    except ValueError:
+        limit = 5
+    try:
+        rows = hizoom_panel.list_recent_changes(control_store, limit=limit)
+    except Exception as exc:                                       # noqa: BLE001
+        LOG.exception("hizoom list_recent_changes failed")
+        return jsonify({"ok": False, "error": str(exc), "rows": []}), 500
+    return jsonify({"ok": True, "rows": rows})
 
 
 @app.route("/sefds")

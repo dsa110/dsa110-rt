@@ -54,6 +54,10 @@ auto-refresh, no caching.
 | `/plot/array_burst_arms.png?chgroup=<n>` | E-W vs N-S arm excess scatter |
 | `/plot/array_burst_spec.png` | Gain-normalised group spectra, full band |
 | `/control/slow_rfi` (GET/POST) | Slow-correlator RFI flagging toggle (etcd `/cnf/corr_slow_rfi`) |
+| `/arraysum#hizoom` | HI zoom panel: latest sb06 HI spectrum + on/off switch |
+| `/plot/hizoom_spectrum.png?frame=lsrk\|topo` | Latest HI autocorrelation spectrum (`latest_spectrum.json`; path override `DSA_MONITOR_HIZOOM_SPECTRUM`) |
+| `/control/hizoom` (GET/POST) | HI zoom switch (etcd `/cnf/hizoom`; POST `mode`, `confirm`=enable/disable, `note`) |
+| `/api/hizoom/status` | JSON: HI zoom mode + spectrum freshness/metadata (`?arrays=1` adds the arrays) |
 | `/api/status` | JSON: per-cn ring sizes, last seq, last fetch time |
 
 ## Deployment on h23
