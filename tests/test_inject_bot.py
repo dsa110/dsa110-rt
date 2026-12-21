@@ -2056,3 +2056,19 @@ def test_summary_survives_malformed_miss_records(tmp_path):
     assert s.verdict == "CHECK"
     assert "0.5° away, no cause found" in s.text
     assert s.text.count("• 0") == 2 and "1 of 3 recovered" in s.text
+
+
+def test_live_2x_config_ring_injection_band():
+    """2026-12-21 (user): 10% ring shots, inner edge 0.033 rad (clear of the box-alias band), outer 0.045."""
+    import yaml
+    from pathlib import Path
+    import random
+    from dsart.inject.bot import InjectBotConfig, sample_annulus_lm
+    p = Path(__file__).resolve().parents[1] / "configs" / "opoints" / "2x" / "dsart_search_rt.yaml"
+    cfg = InjectBotConfig.from_dict(yaml.safe_load(p.read_text())["inject_bot"])
+    assert cfg.annulus_frac == 0.1
+    assert cfg.annulus_lm_min_rad == 0.033 and cfg.annulus_lm_max_rad == 0.045
+    r = random.Random(1)
+    for _ in range(2000):
+        l, m = sample_annulus_lm(r, cfg.annulus_lm_min_rad, cfg.annulus_lm_max_rad)
+        assert max(abs(l), abs(m)) > 0.033 and l * l + m * m <= 0.045 ** 2

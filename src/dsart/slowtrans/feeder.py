@@ -48,6 +48,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -65,6 +66,7 @@ VERSION = "feeder 2026-12-12"
 
 FINAL = {"sent", "done", "failed", "failed_send", "skipped_sun", "skipped_ateam", "skipped_slew", "skipped_lag", "incomplete"}
 SENT_LIKE = ("sent", "done", "failed")
+VPRUNE_EVERY_S = 3600.0          # V product retention sweep cadence (h23)
 V_SUFFIX = "_V"                 # V bundle / job naming: out/<date>/<key>_V/, incoming/<key>/job_v.json
 JD_MJD = 2400000.5
 MJD_UNIX0 = 40587.0
@@ -376,6 +378,7 @@ class Feeder:
         except sqlite3.Error:
             pass
         self.prev_running = None
+        self.last_vprune = 0.0
 
     # ------------------------------------------------------------------ errors
     def err(self, msg: str, exc: BaseException | None = None):
@@ -855,6 +858,12 @@ class Feeder:
             self.err("pull back", e)
         hb = self.heartbeat(st)
         self.prune(now)
+        if now - self.last_vprune > VPRUNE_EVERY_S:
+            self.last_vprune = now
+            try:
+                self.prune_v_products(now)
+            except Exception as e:  # noqa: BLE001
+                self.err("V product retention", e)
         return hb
 
     def prune(self, now: float, keep_s: float = 86400.0):
@@ -863,6 +872,51 @@ class Feeder:
         for s in old:
             for dct in (self.info, self.first_seen, self.decisions, self.logged, self.attempts):
                 dct.pop(s, None)
+
+    def prune_v_products(self, now: float) -> dict:
+        """Rolling window for Stokes V bundles on h23 (user decision 2026-12-21): delete products/<date>/<key>_V/
+        older than ``retention.h23_v_product_days`` (by chunk stamp; 0 / absent = keep forever). Stokes I bundles
+        are untouched, and so are user saves (``saved/`` holds copies). A bundle still listed in the h20 snapshot
+        (DONE in the last 48 h) is never deleted: without its .ingested marker the feeder would pull and ingest it
+        again. Without a snapshot nothing is deleted. DB rows are kept; the web card simply lists no files."""
+        days = float((self.cfg.get("retention") or {}).get("h23_v_product_days") or 0)
+        res = {"n_deleted": 0, "bytes": 0, "kept_on_h20": 0}
+        if days <= 0 or self.dry or self.snap is None:
+            return res
+        root = os.path.realpath(self.h23["products"])
+        recent = set((self.snap or {}).get("done") or {})
+        cutoff = now - days * 86400.0
+        for date in sorted(os.listdir(root)):
+            ddir = os.path.join(root, date)
+            if not (len(date) == 10 and date[4] == "-" and date[7] == "-" and os.path.isdir(ddir)):
+                continue
+            for key in sorted(os.listdir(ddir)):
+                if not key.endswith(V_SUFFIX):
+                    continue
+                try:
+                    t = stamp_unix(key[:-len(V_SUFFIX)])
+                except ValueError:
+                    continue
+                if t > cutoff:
+                    continue
+                if key in recent:
+                    res["kept_on_h20"] += 1
+                    continue
+                path = os.path.join(ddir, key)
+                if os.path.islink(path) or not os.path.realpath(path).startswith(root + os.sep):
+                    continue
+                for dp, _dn, fns in os.walk(path):
+                    for fn in fns:
+                        try:
+                            res["bytes"] += os.lstat(os.path.join(dp, fn)).st_size
+                        except OSError:
+                            pass
+                shutil.rmtree(path, ignore_errors=True)
+                res["n_deleted"] += 1
+        if res["n_deleted"]:
+            LOG.info("V retention (%.1f d): deleted %d V bundle dir(s), %.1f MB, from %s", days, res["n_deleted"],
+                     res["bytes"] / 1e6, root)
+        return res
 
     def run_chunks(self, st: dict, now: float):
         lo = self.window_lo(st, now)

@@ -755,3 +755,43 @@ def test_snapshot_reports_v_jobs_and_bundles(tmp_path, monkeypatch):
     assert snap["done"] == {k1: date, k1 + "_V": date}
     assert feeder.h20_queue(snap, now, 2.0) == sorted([k2, k3])      # I queue unchanged by the V files
     assert feeder.h20_vqueue(snap, now, 2.0) == [k2]                 # k1's V bundle is DONE, k3 has no V job
+
+
+def test_prune_v_products_rolling_window(env):
+    """Stokes V bundles older than retention.h23_v_product_days go; I bundles, fresh V, V still listed on h20 stay."""
+    fd = env.fd
+    root = Path(fd.h23["products"])
+    now = _dt.datetime(2026, 12, 21, 12, 0, 0, tzinfo=_dt.timezone.utc).timestamp()
+
+    def bundle(key):
+        date = f"{key[:10]}"
+        p = root / date / key
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "chunk.json").write_text("{}")
+        (p / ".ingested").write_text("x\n")
+        return p
+
+    old_v = bundle("2026-12-12T073000_V")
+    old_i = bundle("2026-12-12T073000")
+    on_h20 = bundle("2026-12-13T010000_V")
+    new_v = bundle("2026-12-20T000332_V")
+    (root / "2026-12-12" / "notastamp_V").mkdir()
+    fd.cfg["retention"] = dict(fd.cfg.get("retention") or {}, h23_v_product_days=7)
+    fd.snap = {"done": {"2026-12-13T010000_V": "2026-12-13"}}
+    res = fd.prune_v_products(now)
+    assert res["n_deleted"] == 1 and res["kept_on_h20"] == 1 and res["bytes"] > 0
+    assert not old_v.exists() and old_i.exists() and on_h20.exists() and new_v.exists()
+    assert (root / "2026-12-12" / "notastamp_V").exists()
+    # no h20 snapshot -> nothing deleted; retention 0 -> nothing deleted
+    fd.snap = None
+    assert fd.prune_v_products(now)["n_deleted"] == 0 and on_h20.exists()
+    fd.snap = {"done": {}}
+    fd.cfg["retention"]["h23_v_product_days"] = 0
+    assert fd.prune_v_products(now)["n_deleted"] == 0 and on_h20.exists()
+    fd.cfg["retention"]["h23_v_product_days"] = 7
+    assert fd.prune_v_products(now)["n_deleted"] == 1 and not on_h20.exists()
+
+
+def test_live_config_sets_v_retention():
+    cfg = common.load_config(str(REPO / "configs" / "slowtrans.yaml"))
+    assert float(cfg["retention"]["h23_v_product_days"]) == 7.0

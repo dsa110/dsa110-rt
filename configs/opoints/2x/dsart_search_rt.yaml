@@ -1322,6 +1322,12 @@ inject_bot:
   # same fluence (no primary beam applied), so ring shots miss more often
   # than box shots by design.
   annulus_frac: 0.1
+  # 2026-12-21 (user): ring shots start at max(|l|,|m|) > 0.033 rad, not the
+  # 0.0279 box edge. Just outside the edge a ring shot's box alias (0.0558 rad
+  # away, outside both injection-match windows) can pass C1/C2 while its ring
+  # row misses the emit gate, and would be treated as real sky (Slack card +
+  # voltages); ~1 per 4 weeks at annulus_frac 0.1. Outer edge stays 0.045.
+  annulus_lm_min_rad: 0.033
   # 3 days, raised from 1 when multi-width injection landed. With
   # 4 DMs x 6 widths = 24 buckets and ~24 cycles/day a bucket is
   # revisited about once a day, so a 24 h limit forced a recalibration
