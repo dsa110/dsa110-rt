@@ -177,7 +177,7 @@ class Puller:
             if st["consecutive_failures"] == 1 or t - self._last_fail_log > 600:
                 self._last_fail_log = t
                 LOG.warning("rsync from %s failed rc=%s (%d in a row): %s", used, rc, st["consecutive_failures"],
-                            err.splitlines()[-1] if err else "")
+                            " | ".join(err.splitlines()[:2]) if err else "")
         if moved:
             st["n_pulled_total"] += len(moved)
             LOG.info("pulled %d file(s): %s", len(moved), ", ".join(p.name for p in moved))

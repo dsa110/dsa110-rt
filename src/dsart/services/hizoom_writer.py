@@ -124,7 +124,7 @@ class ZoomFile:
         self.run_key = run_key_of(meta)
         self.n = 0
         self.last_block_first = None
-        self.f = h5py.File(str(path_part), "w", libver="latest")
+        self.f = h5py.File(str(path_part), "w")   # default libver: readable by h23 casa38 (h5py 3.6)
         f = self.f
         f.create_dataset("vis", shape=(0, nbls, nfine, npol, 2), maxshape=(None, nbls, nfine, npol, 2),
                          dtype=np.float16, chunks=(1, 194 if nbls % 194 == 0 else min(nbls, 256), nfine, npol, 2))
@@ -296,6 +296,7 @@ class HizoomWriter:
         self.cur: Optional[ZoomFile] = None
         self.stop = False
         self._anchor_cache: dict = {}
+        self._lag_warned: set = set()
         self._t_stats = time.monotonic()
         self._t_orphan = 0.0
         self.data.mkdir(parents=True, exist_ok=True)
@@ -470,9 +471,11 @@ class HizoomWriter:
             lag = jpath.stat().st_mtime - t_end_unix
         except OSError:
             lag = float("nan")
-        if np.isfinite(lag) and abs(lag) > 300.0:
+        if np.isfinite(lag) and abs(lag) > 300.0 and run_key_of(meta) not in self._lag_warned:
+            self._lag_warned.add(run_key_of(meta))             # once per run: it would repeat every integration
             LOG.warning("seq %s: marker written %.0f s after the integration end implied by mjd_start (%s): "
-                        "check the time anchor", meta.get("seq"), lag, source)
+                        "check the time anchor (wallclock_lag_s records it per integration)",
+                        meta.get("seq"), lag, source)
         cur = self.cur
         if cur is not None:
             if cur.run_key != run_key_of(meta):

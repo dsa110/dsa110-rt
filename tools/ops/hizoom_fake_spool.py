@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     run_file = spool / ("run_%s.npz" % run_id)
     ant1, ant2 = C.baseline_antennas(nant)
     tmp = run_file.with_name(run_file.name + ".tmp.npz")
-    np.savez(tmp, bw_mid_m=rng.uniform(-30, 30, nbls).astype(np.float64), antenna_order=np.arange(1, nant + 1),
+    np.savez(tmp, bw_mid_m=np.zeros(nbls), antenna_order=np.arange(1, nant + 1),       # zeros: fringestop "none"
              a_idx=ant2, b_idx=ant1, fake=True)
     os.replace(tmp, run_file)
 
