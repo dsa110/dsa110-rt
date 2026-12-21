@@ -204,6 +204,7 @@
         <li><a href="#panel-dump-control">Dump control (C2 dumps / voltage dumps / reject mode)</a></li>
         <li><a href="#panel-slow-rfi">Slow-correlator RFI flagging</a></li>
         <li><a href="#panel-spectral-line">Spectral-line mode (SPL)</a></li>
+        <li><a href="#panel-hizoom">HI zoom (sb06 line zoom on/off)</a></li>
         <li><a href="#panel-elcal">Elevation calibration (pointing offsets)</a></li>
         <li><a href="#panel-antenna">Antenna control (elevation / noise diode)</a></li>
         <li><a href="#panel-snap">SNAP control (arm / prog / delay / level)</a></li>
@@ -1848,6 +1849,18 @@ document.addEventListener("DOMContentLoaded", function () {
 });
 </script>
 
+
+<div class="panel" style="margin-top: 24px;" id="panel-hizoom">
+    <h3>HI zoom (sb06)</h3>
+    <p class="muted">
+        Turns the HI zoom product on or off: <code>corr_slow</code> on h10
+        re-channelises the 32 coarse channels around HI into 1024 fine bins
+        (0.2&nbsp;km/s) and the puller lands them under
+        <code>/dataz/dsa110/hizoom/</code>. Latest spectrum:
+        <a href="/arraysum#hizoom">Array sums &rarr; HI zoom</a>.
+    </p>
+    {% include "_hizoom_control.html" %}
+</div>
 
 <!-- 2026-12-03: the 'Clear sidereal (l,m) dump vetos' panel was removed with the veto
      itself (coinc.sidereal_veto_enabled: false); POST /control/clear_sidereal_vetos remains. -->

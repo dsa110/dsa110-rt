@@ -1,0 +1,191 @@
+{#- HI zoom on/off switch (/cnf/hizoom) + data freshness.
+    Included by arraysum.html (beside the spectrum, with a server-side
+    initial `hizoom` payload) and control.html (compact, JS-filled).
+    Refreshes from /api/hizoom/status every 60 s; if the page also has
+    the spectrum panel (#hz-img), it swaps the PNG when the data changes. -#}
+{% set hz = hizoom if hizoom is defined and hizoom else none %}
+{% set hz_mode = hz.mode if hz else 'unknown' %}
+<style>
+    .hz-ctl .hz-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+    .hz-pill { font-weight: 700; padding: 4px 10px; border-radius: 4px; color: #ffffff; background: #7f8c8d; white-space: nowrap; }
+    .hz-pill.hz-enabled { background: #27ae60; }
+    .hz-pill.hz-unknown { background: #d4a017; }
+    .hz-ctl .hz-line { font-size: 12px; margin: 4px 0; }
+    .hz-ctl .hz-stale { color: #d63031; font-weight: 600; }
+    .hz-ctl input[type=text] { padding: 4px 8px; border: 1px solid #b2bec3; border-radius: 4px; font-size: 12px; width: 100%; max-width: 360px; }
+    .hz-ctl button:disabled { opacity: 0.45; cursor: default; }
+</style>
+<div class="hz-ctl" id="hz-ctl">
+    <div class="hz-row">
+        <span id="hz-pill" class="hz-pill hz-{{ hz_mode }}">
+            HI zoom: {% if hz_mode == 'enabled' %}ON{% elif hz_mode == 'disabled' %}OFF{% else %}…{% endif %}
+        </span>
+        <button type="button" class="btn" id="hz-btn-on" onclick="hzSet('enabled');"
+                {% if hz_mode == 'enabled' %}disabled{% endif %}>Turn ON</button>
+        <button type="button" class="btn" id="hz-btn-off" onclick="hzSet('disabled');"
+                {% if hz_mode == 'disabled' %}disabled{% endif %}>Turn OFF</button>
+    </div>
+    <div class="hz-line muted" id="hz-explain">
+        {{ hz.explain if hz else 'Takes effect within ~20 s while observing (corr_slow on h10 polls the key); sb06 / h10 only, ±100 km/s around HI, XX+YY.' }}
+    </div>
+    <div class="hz-line muted" id="hz-setby">
+        {% if hz and hz.state and hz.state.updated_utc %}
+            set {{ hz.state.mode }} {{ hz.state.updated_utc }} by {{ hz.state.updated_by }}{% if hz.state.note %} — {{ hz.state.note }}{% endif %}
+        {% elif hz and hz.state and hz.state.default %}
+            <code>/cnf/hizoom</code> not set (reads as disabled)
+        {% elif hz and hz.state_error %}
+            cannot read <code>/cnf/hizoom</code>: {{ hz.state_error }}
+        {% endif %}
+    </div>
+    <div class="hz-line" id="hz-fresh">
+        {% if hz %}
+            {% set s = hz.spectrum %}
+            <span class="{% if s.status in ('stale', 'unreadable') %}hz-stale{% endif %}">{{ s.message }}</span>
+            {% if s.file_age_s is not none %}
+            <span class="muted">· latest_spectrum.json written {{ s.file_age_s_human }} ago</span>
+            {% endif %}
+        {% else %}
+            <span class="muted">loading…</span>
+        {% endif %}
+    </div>
+    <div class="hz-row" style="margin-top:6px;">
+        <input type="text" id="hz-note" maxlength="240" autocomplete="off"
+               placeholder="note (optional, audited)" />
+    </div>
+    <div class="hz-line muted">
+        Writes <code>/cnf/hizoom</code> after a confirm dialog; audited to
+        <code>/mon/audit/control/hizoom/&lt;unix_ms&gt;</code>.
+    </div>
+    <div class="hz-line" id="hz-resp"></div>
+</div>
+<script>
+(function () {
+    const REFRESH_MS = 60000;
+    let hzMode = {{ hz_mode|tojson }};
+    let hzImgKey = null;
+
+    function setText(id, txt) {
+        const el = document.getElementById(id);
+        if (el) { el.textContent = txt; }
+    }
+
+    function hzImgSrc(spec) {
+        const sel = document.getElementById("hz-frame");
+        const frame = sel ? sel.value : "lsrk";
+        const key = [frame, spec ? spec.file_mtime_utc : "", spec ? spec.status : ""].join("|");
+        return {key: key, src: "/plot/hizoom_spectrum.png?frame=" + encodeURIComponent(frame) +
+                                "&v=" + encodeURIComponent(key)};
+    }
+
+    function hzRender(j) {
+        hzMode = j.mode || "unknown";
+        const pill = document.getElementById("hz-pill");
+        if (pill) {
+            pill.className = "hz-pill hz-" + hzMode;
+            pill.textContent = "HI zoom: " + (hzMode === "enabled" ? "ON" :
+                                              hzMode === "disabled" ? "OFF" : "unknown");
+        }
+        const on = document.getElementById("hz-btn-on");
+        const off = document.getElementById("hz-btn-off");
+        if (on) { on.disabled = (hzMode === "enabled"); }
+        if (off) { off.disabled = (hzMode === "disabled"); }
+        const st = j.state || {};
+        let setby = "";
+        if (j.state_error) {
+            setby = "cannot read /cnf/hizoom: " + j.state_error;
+        } else if (st.updated_utc) {
+            setby = "set " + st.mode + " " + st.updated_utc + " by " + (st.updated_by || "?") +
+                    (st.note ? " — " + st.note : "");
+        } else if (st.default) {
+            setby = "/cnf/hizoom not set (reads as disabled)";
+        } else if (st.unrecognised) {
+            setby = "/cnf/hizoom is not a valid mode (reads as disabled)";
+        }
+        setText("hz-setby", setby);
+
+        const s = j.spectrum || {};
+        const fresh = document.getElementById("hz-fresh");
+        if (fresh) {
+            fresh.textContent = "";
+            const a = document.createElement("span");
+            a.textContent = s.message || "";
+            if (s.status === "stale" || s.status === "unreadable") { a.className = "hz-stale"; }
+            fresh.appendChild(a);
+            if (s.file_age_s !== null && s.file_age_s !== undefined) {
+                const b = document.createElement("span");
+                b.className = "muted";
+                b.textContent = " · latest_spectrum.json written " + s.file_age_s_human + " ago";
+                fresh.appendChild(b);
+            }
+        }
+        // Spectrum panel (Array sums page only).
+        setText("hz-status-line", s.message || "");
+        const img = document.getElementById("hz-img");
+        if (img) {
+            const want = hzImgSrc(s);
+            if (want.key !== hzImgKey) { hzImgKey = want.key; img.src = want.src; }
+        }
+    }
+
+    async function hzRefresh() {
+        try {
+            const r = await fetch("/api/hizoom/status", {cache: "no-store"});
+            hzRender(await r.json());
+        } catch (e) {
+            setText("hz-setby", "status refresh failed: " + e);
+        }
+    }
+
+    window.hzFrameChanged = function () {
+        hzImgKey = null;
+        hzRefresh();
+    };
+
+    window.hzSet = async function (mode) {
+        const turningOn = (mode === "enabled");
+        const msg = turningOn
+            ? "Turn HI zoom ON?\n\ncorr_slow on h10 (sb06) starts the ±100 km/s XX+YY zoom " +
+              "within ~20 s while observing, and the puller copies it to h23."
+            : "Turn HI zoom OFF?\n\ncorr_slow on h10 (sb06) stops the zoom within ~20 s.";
+        if (!window.confirm(msg)) { return false; }
+        const resp = document.getElementById("hz-resp");
+        const fd = new FormData();
+        fd.set("mode", mode);
+        fd.set("confirm", turningOn ? "enable" : "disable");
+        const noteEl = document.getElementById("hz-note");
+        fd.set("note", noteEl ? noteEl.value : "");
+        ["hz-btn-on", "hz-btn-off"].forEach(function (id) {
+            const b = document.getElementById(id); if (b) { b.disabled = true; }
+        });
+        if (resp) { resp.textContent = "saving…"; resp.className = "hz-line muted"; }
+        let j = null;
+        try {
+            const r = await fetch("/control/hizoom", {method: "POST", body: fd});
+            j = await r.json();
+        } catch (e) {
+            j = {ok: false, error: "network error: " + e};
+        }
+        if (resp) {
+            if (j && j.ok) {
+                resp.className = "hz-line muted";
+                resp.textContent = "OK: /cnf/hizoom = " + j.mode + " (" + j.updated_utc + ")";
+                if (noteEl) { noteEl.value = ""; }
+            } else {
+                resp.className = "hz-line hz-stale";
+                resp.textContent = "FAILED: " + ((j && j.error) || "unknown error");
+            }
+        }
+        await hzRefresh();
+        return false;
+    };
+
+    document.addEventListener("DOMContentLoaded", function () {
+        // The server already rendered the current PNG: adopt its key so
+        // the first refresh does not re-render the same spectrum.
+        const img = document.getElementById("hz-img");
+        if (img && img.dataset) { hzImgKey = img.dataset.key || null; }
+        hzRefresh();
+        setInterval(hzRefresh, REFRESH_MS);
+    });
+})();
+</script>

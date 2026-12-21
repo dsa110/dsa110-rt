@@ -734,3 +734,98 @@ def render_array_burst_arms(snap: StoreSnapshot, *, chgroup: int) -> bytes:
     ax.grid(alpha=0.25, lw=0.5)
     ax.set_aspect("equal")
     return _fig_to_png_bytes(fig)
+
+
+# ---------------------------------------------------------------------------
+# HI zoom: latest sb06 autocorrelation spectrum (2026-12-21)
+# ---------------------------------------------------------------------------
+#
+# One hue for the whole figure: the bands are the spread ACROSS INPUTS
+# (96 ants x XX/YY, dead inputs dropped), so they are magnitude, not
+# identity, and get lighter as they get wider. Text stays in neutral
+# inks; the coloured marks carry identity through the legend.
+
+_HIZOOM_MEDIAN = "#1b64be"
+_HIZOOM_IQR = "#84b9f3"
+_HIZOOM_P10_90 = "#cce3fd"
+_INK_PRIMARY = "#191919"
+_INK_SECONDARY = "#666666"
+_GRID = "#e7e7e7"
+_BASELINE = "#c2c2c2"
+
+
+def _fmt_signed(v, spec: str) -> str:
+    return "?" if v is None else (spec % v)
+
+
+def render_hizoom_spectrum(spec: dict, *, frame: str = "lsrk") -> bytes:
+    """Median + p25-p75 + p10-p90 across inputs against radio velocity.
+
+    ``spec`` is :func:`hizoom_panel.load_latest_spectrum`'s result. The
+    y axis is % above each input's own baseline (outer 64 fine channels
+    on each side), so 0 is "no line" by construction.
+    """
+    meta = spec.get("meta") or {}
+    arrays = spec.get("arrays") or {}
+    status = meta.get("status")
+    if status not in ("ok", "stale") or not arrays:
+        return _placeholder_png(
+            str(meta.get("message") or "no HI zoom data yet")
+        )
+    frames = list(meta.get("frames") or [])
+    if frame not in frames:
+        frame = frames[0] if frames else "lsrk"
+    v = arrays.get("v_lsrk_kms" if frame == "lsrk" else "v_topo_kms")
+    if v is None:
+        return _placeholder_png("HI zoom spectrum has no velocity axis")
+    order = np.argsort(v)
+    v = v[order]
+    med = arrays["median"][order]
+    p10, p25 = arrays["p10"][order], arrays["p25"][order]
+    p75, p90 = arrays["p75"][order], arrays["p90"][order]
+
+    fig = plt.figure(figsize=(11, 4.2))
+    ax = fig.add_subplot(111)
+    ax.fill_between(v, p10, p90, color=_HIZOOM_P10_90, lw=0, step="mid",
+                    label="p10\u2013p90 across inputs", zorder=1)
+    ax.fill_between(v, p25, p75, color=_HIZOOM_IQR, lw=0, step="mid",
+                    label="p25\u2013p75 across inputs", zorder=2)
+    ax.plot(v, med, color=_HIZOOM_MEDIAN, lw=1.6, drawstyle="steps-mid",
+            label="median across inputs", zorder=3)
+    ax.axhline(0.0, color=_BASELINE, lw=0.8, zorder=0)
+    ax.axvline(0.0, color=_BASELINE, lw=0.8, ls=":", zorder=0)
+    ax.set_xlim(float(v[0]), float(v[-1]))
+
+    frame_label = {"lsrk": "LSRK", "topo": "topocentric"}.get(frame, frame)
+    ax.set_xlabel("radio velocity, %s [km/s]" % frame_label,
+                  color=_INK_SECONDARY)
+    ax.set_ylabel("% above baseline", color=_INK_SECONDARY)
+    ax.tick_params(colors=_INK_SECONDARY, labelsize=9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(_BASELINE)
+    ax.grid(True, color=_GRID, lw=0.6)
+    ax.set_axisbelow(True)
+
+    stale = status == "stale"
+    title = "HI autocorrelation, sb06 \u2014 %s UTC%s" % (
+        meta.get("utc") or meta.get("file_mtime_utc") or "?",
+        "   [STALE]" if stale else "",
+    )
+    n_in = meta.get("n_inputs")
+    sub = "dec %s\u00b0   l = %s\u00b0  b = %s\u00b0   %s inputs   %s" % (
+        _fmt_signed(meta.get("dec_deg"), "%+.2f"),
+        _fmt_signed(meta.get("glon"), "%.2f"),
+        _fmt_signed(meta.get("glat"), "%+.2f"),
+        "?" if n_in is None else n_in,
+        meta.get("file") or "?",
+    )
+    ax.set_title(title + "\n" + sub, loc="left", fontsize=10,
+                 color=_INK_PRIMARY)
+    handles, labels = ax.get_legend_handles_labels()
+    leg = ax.legend(handles[::-1], labels[::-1], loc="upper right",
+                    fontsize=8, frameon=False)       # median first
+    for t in leg.get_texts():
+        t.set_color(_INK_SECONDARY)
+    return _fig_to_png_bytes(fig)

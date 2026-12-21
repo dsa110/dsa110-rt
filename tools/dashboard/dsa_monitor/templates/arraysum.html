@@ -187,6 +187,42 @@
     </div>
 </div>
 
+{% set hzs = hizoom.spectrum %}
+<div class="plot-card" id="hizoom">
+    <h2>HI zoom — latest sb06 autocorrelation spectrum</h2>
+    <div style="display:flex; gap:20px; align-items:flex-start; flex-wrap:wrap;">
+        <div style="flex: 3 1 640px; min-width: 0;">
+            <form class="controls" style="margin-bottom:8px;" onsubmit="return false;">
+                <label for="hz-frame">velocity frame</label>
+                <select id="hz-frame" onchange="hzFrameChanged();">
+                    <option value="lsrk" selected>LSRK</option>
+                    <option value="topo">topocentric</option>
+                </select>
+                <span class="muted" id="hz-status-line">{{ hzs.message }}</span>
+            </form>
+            <img id="hz-img"
+                 src="/plot/hizoom_spectrum.png?frame=lsrk&v={{ ('lsrk|' ~ (hzs.file_mtime_utc or '') ~ '|' ~ hzs.status)|urlencode }}"
+                 data-key="lsrk|{{ hzs.file_mtime_utc or '' }}|{{ hzs.status }}"
+                 alt="HI zoom spectrum: median and percentile bands across inputs">
+            <div class="muted" style="margin-top:6px;">
+            One 12.9&nbsp;s integration (the last of the newest file pulled
+            from h10): autocorrelations of every live input (96 antennas
+            &times; XX/YY), quantisation floor removed, PFB response
+            corrected, each input divided by the median of its outer 64 fine
+            channels on each side. The line is the median across inputs; the
+            bands are the 25–75th and 10–90th percentiles. 1024 fine bins of
+            0.95&nbsp;kHz (0.2&nbsp;km/s). Refreshes every 60&nbsp;s; a new
+            spectrum lands about every 5&nbsp;min while the zoom is on. JSON:
+            <a href="/api/hizoom/status">/api/hizoom/status</a>.
+            </div>
+        </div>
+        <div style="flex: 1 1 300px;">
+            <h3 style="margin-top:0;">HI zoom switch</h3>
+            {% include "_hizoom_control.html" %}
+        </div>
+    </div>
+</div>
+
 <div class="card">
     <h3>Fleet</h3>
     <table class="metric">
