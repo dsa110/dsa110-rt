@@ -26,6 +26,15 @@ nothing alarmed: the readiness signals (corr_fast "ready sentinel", search
    is short (a corr-side loss) or a search node is not reporting, and it
    **warns** when some DMs are short on some nodes.
 
+3. **Data disk** (user request 2026-12-21). ``/dataz`` on the dashboard
+   host (h23) holds the candidates, voltage dumps, calibration MSs, C1/C2
+   cluster output, HI zoom and slow-transient products. It is checked on
+   every poll, armed or not. At or above :data:`DISK_MAJOR_PCT` used (``df``'s
+   rounded-up Use%), or if it is unmounted or read-only, the result carries a
+   **major warning** (``major_warnings``) that the banner shows in red. That
+   does not change the arm verdict beyond lifting ``pass`` to ``warn``: the arm
+   itself is fine, but the data has nowhere to go.
+
 Verdicts: ``pass`` / ``warn`` / ``fail``; ``pending`` while the arm is younger
 than ``settle_s`` and not yet passing; ``idle`` when the corr fleet is not
 running or has not been armed since its last start. Read-only: nothing here
@@ -34,6 +43,7 @@ writes etcd or sends a verb.
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Callable, Iterable, Optional
 
@@ -58,6 +68,67 @@ DEFAULT_SAMPLES: int = 3
 DEFAULT_INTERVAL_S: float = 2.0
 #: Corr orchestrator heartbeat older than this == node not reporting (s).
 CORR_STALE_S: float = 25.0
+#: The h23 data disk (one ZFS dataset, no children, so statvfs == df).
+DATA_DISK_PATH: str = "/dataz"
+#: Major warning at or above this Use% (user 2026-12-21: ">= 95% full").
+DISK_MAJOR_PCT: int = 95
+
+
+def _tib(nbytes: int) -> str:
+    return f"{nbytes / float(1 << 40):.1f} TiB"
+
+
+def check_data_disk(
+    path: str = DATA_DISK_PATH,
+    *,
+    major_pct: float = DISK_MAJOR_PCT,
+    statvfs: Callable[[str], Any] = os.statvfs,
+    ismount: Callable[[str], bool] = os.path.ismount,
+) -> dict[str, Any]:
+    """Use% / free space of the data disk, as ``df`` reports them.
+
+    ``level`` is ``ok``, ``major`` (>= ``major_pct`` used, read-only, or not
+    mounted) or ``error`` (could not stat it). ``label`` is the short form for
+    the banner chip and ``summary`` the long form. Never raises.
+    """
+    out: dict[str, Any] = {
+        "path": path, "major_pct": major_pct, "level": "ok", "used_pct": None,
+        "free_bytes": None, "size_bytes": None, "read_only": None,
+    }
+    try:
+        if not ismount(path):
+            out.update(level="major", label=f"{path} NOT MOUNTED",
+                       summary=f"{path} is not mounted: anything written there "
+                               "lands on the root disk")
+            return out
+        s = statvfs(path)
+    except OSError as exc:
+        out.update(level="error", label=f"{path} unreadable",
+                   summary=f"{path}: cannot read disk usage ({exc})")
+        return out
+    frsize = int(s.f_frsize or s.f_bsize)
+    used = (int(s.f_blocks) - int(s.f_bfree)) * frsize
+    free = int(s.f_bavail) * frsize
+    denom = used + free
+    pct = -(-used * 100 // denom) if denom > 0 else 100   # df's Use%, rounded up
+    ro = bool(int(s.f_flag) & os.ST_RDONLY)
+    out.update(used_pct=int(pct), free_bytes=free,
+               size_bytes=int(s.f_blocks) * frsize, read_only=ro)
+    problems = []
+    if pct >= major_pct:
+        problems.append(f"{pct}% FULL")
+    if ro:
+        problems.append("READ-ONLY")
+    if problems:
+        out.update(
+            level="major", label=f"{path} " + ", ".join(problems),
+            summary=(f"{path} " + ", ".join(problems) + f": {_tib(free)} free "
+                     "(candidates, voltage dumps and calibration are written here)"))
+    else:
+        out.update(label=f"{path} {pct}%",
+                   summary=f"{path} {pct}% used, {_tib(free)} free")
+    return out
+
 
 def _node(cn: int) -> str:
     """corr cn_id -> short host name used in messages (cn 10 -> n10)."""
@@ -264,8 +335,38 @@ def check_post_arm(
     ports: Iterable[int] = CAPTURE_UDP_PORTS,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
+    disk_check: Optional[Callable[[], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """The full post-arm check; JSON-ready."""
+    """The full post-arm check plus the data-disk check; JSON-ready."""
+    disk = (disk_check or check_data_disk)()
+    out = _check_arm(store, samples=samples, interval_s=interval_s,
+                     settle_s=settle_s, corr_cn_ids=corr_cn_ids,
+                     search_cn_ids=search_cn_ids, ports=ports, now=now, sleep=sleep)
+    out["disk"] = disk
+    major = disk.get("level") == "major"
+    out["major_warnings"] = [disk.get("label", disk.get("path", "disk"))] if major else []
+    parts = [p for p in (out.get("summary"), disk.get("summary")) if p]
+    if major:
+        parts.reverse()                     # the disk problem leads
+    out["summary"] = "; ".join(parts)
+    if disk.get("level") in ("major", "error") and out.get("verdict") == "pass":
+        out["verdict"] = "warn"
+    return out
+
+
+def _check_arm(
+    store: ControlStore,
+    *,
+    samples: int,
+    interval_s: float,
+    settle_s: float,
+    corr_cn_ids: Iterable[int],
+    search_cn_ids: Iterable[int],
+    ports: Iterable[int],
+    now: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> dict[str, Any]:
+    """Captures + search fan-in (items 1-2 of the module docstring)."""
     corr_cn_ids = tuple(corr_cn_ids)
     t0 = now()
     arm = _arm_reference(store)

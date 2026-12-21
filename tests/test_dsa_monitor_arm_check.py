@@ -113,6 +113,22 @@ def _run(store, clock, **kw):
     return arm_check.check_post_arm(store, now=clock.now, sleep=clock.sleep, **kw)
 
 
+def _disk(level="ok", pct=70):
+    return {"path": "/dataz", "major_pct": 95, "level": level, "used_pct": pct,
+            "label": f"/dataz {pct}%" + (" FULL" if level == "major" else ""),
+            "summary": f"/dataz {pct}% " + ("FULL: 1.0 TiB free" if level == "major"
+                                            else "used, 18.1 TiB free")}
+
+
+_real_check_data_disk = arm_check.check_data_disk   # before the autouse stub
+
+
+@pytest.fixture(autouse=True)
+def _healthy_disk(monkeypatch):
+    """Keep the arm tests independent of the test host's /dataz."""
+    monkeypatch.setattr(arm_check, "check_data_disk", lambda: _disk())
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -279,6 +295,84 @@ def test_samples_are_spaced_by_interval():
     assert store.sample == 3
     assert r["elapsed_s"] == pytest.approx(6.0)
     assert all(d["n"] == 4 for d in r["streams"]["dms"])
+
+
+# ---------------------------------------------------------------------------
+# /dataz check (user 2026-12-21: major warning at >= 95% full)
+# ---------------------------------------------------------------------------
+
+
+class _Vfs:
+    def __init__(self, used_frac, *, blocks=1_000_000, ro=False, frsize=131072):
+        free = blocks - int(round(used_frac * blocks))
+        self.f_blocks, self.f_bfree, self.f_bavail = blocks, free, free
+        self.f_frsize, self.f_bsize = frsize, frsize
+        self.f_flag = os.ST_RDONLY if ro else 0
+
+
+def _dd(vfs, mounted=True):
+    return _real_check_data_disk(
+        "/dataz", statvfs=lambda p: vfs, ismount=lambda p: mounted)
+
+
+def test_disk_ok_matches_df_rounding():
+    r = _dd(_Vfs(0.6927))
+    assert r["level"] == "ok" and r["used_pct"] == 70          # df rounds up
+    assert r["summary"].startswith("/dataz 70% used")
+
+
+@pytest.mark.parametrize("frac,level", [(0.94, "ok"), (0.9401, "major"),
+                                        (0.95, "major"), (0.999, "major")])
+def test_disk_major_at_95_percent(frac, level):
+    r = _dd(_Vfs(frac))
+    assert r["level"] == level, r
+    if level == "major":
+        assert "FULL" in r["label"] and "FULL" in r["summary"]
+
+
+def test_disk_read_only_and_unmounted_are_major():
+    assert _dd(_Vfs(0.5, ro=True))["label"] == "/dataz READ-ONLY"
+    r = _dd(_Vfs(0.5), mounted=False)
+    assert r["level"] == "major" and "NOT MOUNTED" in r["label"]
+
+
+def test_disk_stat_error_is_not_fatal():
+    def boom(p):
+        raise OSError(5, "Input/output error")
+    r = _real_check_data_disk("/dataz", statvfs=boom, ismount=lambda p: True)
+    assert r["level"] == "error" and "cannot read" in r["summary"]
+
+
+def test_full_disk_lifts_pass_to_warn_with_major_warning():
+    clk = Clock(T0)
+    r = _run(FakeStore(_fleet(clk), clk), clk,
+             disk_check=lambda: _disk("major", 96))
+    assert r["verdict"] == "warn"
+    assert r["major_warnings"] == ["/dataz 96% FULL"]
+    assert r["summary"].startswith("/dataz 96% FULL")          # leads the summary
+    assert "32/32" in r["summary"]
+
+
+def test_full_disk_shown_when_not_armed_and_keeps_fail():
+    clk = Clock(T0)
+    docs = _fleet(clk)
+    for cn in CORR_CN_IDS:
+        docs[f"/mon/corr_rt/{cn}"]["state"] = "stopped"
+    r = _run(FakeStore(docs, clk), clk, disk_check=lambda: _disk("major", 97))
+    assert r["verdict"] == "idle" and r["major_warnings"] == ["/dataz 97% FULL"]
+    docs = _fleet(clk, cap_state=lambda cn, p: (("WAITING_FOR_ARM", 0) if cn == 10
+                                                else ("WRITING", SEQ)))
+    r = _run(FakeStore(docs, clk, dm_fn=lambda sid, d, i: 60), clk,
+             disk_check=lambda: _disk("major", 97))
+    assert r["verdict"] == "fail" and r["major_warnings"]
+
+
+def test_healthy_disk_adds_usage_to_summary_only():
+    clk = Clock(T0)
+    r = _run(FakeStore(_fleet(clk), clk), clk)
+    assert r["verdict"] == "pass" and r["major_warnings"] == []
+    assert r["summary"].endswith("/dataz 70% used, 18.1 TiB free")
+    assert r["disk"]["used_pct"] == 70
 
 
 # ---------------------------------------------------------------------------
