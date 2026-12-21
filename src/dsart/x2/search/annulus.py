@@ -61,9 +61,9 @@ R5 modes (``EngineConfig.annulus_mode``): ``shadow`` detects, logs (node log + J
 ``EngineConfig.annulus_dir``) and counts (:meth:`AnnulusEngine.status`), never emitting;
 ``emit`` also appends the candidates that pass the emit gate to the DM's cycle result (C1;
 the engine merges the box and annulus groups separately, ``engine.merge_c1_split``). Cross
-ghosts of bright box sources (:func:`annulus_ghosts`: an annulus candidate in the column /
-row of a much brighter box candidate of the same DM-cycle) are logged with ``ghost_of`` and
-never emitted. Host-time caps for RFI storms: 32 decoded entries per DM-cycle, 32 JSONL
+ghosts (:func:`annulus_ghosts`: an annulus candidate in the column / row of a box
+candidate of the same DM-cycle with >= 0.5x its S/N, not within 4 px of it on both axes)
+are logged with ``ghost_of`` and never emitted. Host-time caps for RFI storms: 32 decoded entries per DM-cycle, 32 JSONL
 records and 3 node-log lines per cycle.
 
 Emit gate (:class:`AnnulusEmitRules`, :class:`AnnulusEmitGate`; evaluated in BOTH modes, so
@@ -1220,32 +1220,63 @@ def decode_annulus(vals, idx, pk, beste, *, shape: tuple, ann: AnnulusInputs, c_
 
 #: Cross ghosts. A box source of image S/N I lights EW fan beam = its column (arm S/N
 #: ~0.57 I) and NS fan beam = its row (~0.42 I), so every annulus pixel in that column
-#: scores ~aw * 0.57 I = 0.46 I and in that row ~bw * 0.42 I = 0.25 I. An annulus
-#: candidate within the merge radii (t, fine DM) of a box candidate, within GHOST_PIX of
-#: its column (row) and at most GHOST_COL (GHOST_ROW) times its S/N is such a ghost (the
-#: margins cover the max over the other arm's ~200 noise beams: a column ghost at the
-#: 9.55 threshold is ~0.59 of its box source).
-GHOST_COL = 0.75
-GHOST_ROW = 0.5
+#: scores ~aw * 0.57 I = 0.46 I and in that row ~bw * 0.42 I = 0.25 I. Rows / columns lit
+#: by RFI (grating-lobe patterns) put box and annulus entries of comparable S/N along one
+#: row or column, e.g. 261220jqjc: annulus (319, 17), box (201, 17) and (82, 17), all ~19
+#: sigma, one DM -- the old one-sided rule (annulus <= 0.75x a box candidate in its
+#: column, <= 0.5x in its row) let such lobes through as ring triggers (81 mixed dumps
+#: 12-06..12-21, all C3-REJECTed). Symmetric since 2026-12-21: an annulus candidate is a
+#: ghost if a box candidate within the merge radii (t, fine DM) lies within GHOST_PIX of
+#: its column or row with S/N >= GHOST_FRAC x the annulus candidate's -- unless the two are
+#: NEAR (within GHOST_NEAR_PIX on both axes, distances modulo the box image size N): a
+#: source just outside the box edge shows at the box edge pixel AND in the annulus, and
+#: the box image is an N-point FFT, so the same source also wraps to the opposite edge
+#: (its alias: the gridding taper barely separates a source a few px outside one edge
+#: from its alias just inside the other, so the alias can match its annulus S/N).
+GHOST_FRAC = 0.5
 GHOST_PIX = 1
+GHOST_NEAR_PIX = 4
+
+
+def _near_wrapped(d: int, n_grid: Optional[int]) -> int:
+    """``|d|``, or its distance to the nearest multiple of ``n_grid`` (the box image's
+    FFT period) when given."""
+    d = abs(int(d))
+    if n_grid:
+        n = int(n_grid)
+        d %= n
+        d = min(d, n - d)
+    return d
 
 
 def annulus_ghosts(cands: List[Candidate2x], box: List[Candidate2x], *, radius_t: int,
-                   radius_f: int) -> list:
+                   radius_f: int, n_grid: Optional[int] = None) -> list:
     """Per annulus candidate: ``None`` or ``(l, m, snr)`` of the box candidate (same
-    DM-cycle; ``ANNULUS_FLAG`` ones are ignored) it is a cross ghost of (the brightest)."""
+    DM-cycle; ``ANNULUS_FLAG`` ones are ignored) it is a cross ghost of (the brightest):
+    one within ``radius_t`` / ``radius_f`` (t, fine DM), within :data:`GHOST_PIX` of the
+    annulus candidate's row or column, with S/N >= :data:`GHOST_FRAC` x its S/N and not
+    within :data:`GHOST_NEAR_PIX` of it on both axes (``n_grid``: the box image size;
+    the near test then also takes the box image's FFT wrap, so the alias of a source
+    just outside one box edge, at the opposite edge, does not veto it)."""
     box = [b for b in box if not (int(b.flags) & ANNULUS_FLAG)]
     out = []
     for c in cands:
         best = None
+        cl, cm, cs = int(c.l), int(c.m), float(c.snr)
         for b in box:
             if abs(int(c.t_tier) - int(b.t_tier)) > radius_t or \
                     abs(int(c.fdm_local) - int(b.fdm_local)) > radius_f:
                 continue
-            col = abs(int(c.m) - int(b.m)) <= GHOST_PIX and c.snr <= GHOST_COL * b.snr
-            row = abs(int(c.l) - int(b.l)) <= GHOST_PIX and c.snr <= GHOST_ROW * b.snr
-            if (col or row) and (best is None or b.snr > best[2]):
-                best = (int(b.l), int(b.m), round(float(b.snr), 2))
+            bl, bm = int(b.l), int(b.m)
+            if abs(cm - bm) > GHOST_PIX and abs(cl - bl) > GHOST_PIX:
+                continue                                    # neither its column nor row
+            if float(b.snr) < GHOST_FRAC * cs:
+                continue
+            if (_near_wrapped(cl - bl, n_grid) <= GHOST_NEAR_PIX
+                    and _near_wrapped(cm - bm, n_grid) <= GHOST_NEAR_PIX):
+                continue                                    # the source itself / its alias
+            if best is None or b.snr > best[2]:
+                best = (bl, bm, round(float(b.snr), 2))
         out.append(best)
     return out
 
@@ -1772,7 +1803,7 @@ class AnnulusEngine:
             flags=self._flags(warming, res.valid_fraction), max_entries=self.MAX_DECODE_PER_DM)
         if cands:
             ghost = annulus_ghosts(cands, res.candidates, radius_t=cfg.radius_t,
-                                   radius_f=cfg.radius_f)
+                                   radius_f=cfg.radius_f, n_grid=cfg.n_grid)
             if self._pend and self._pend_k != k:
                 self._conclude(self._pend_k)      # a stale cycle (an earlier DM failed)
             self._pend_k = k
